@@ -83,6 +83,49 @@ func (s *redisClusterQueryStore) AdjustChannelSubscriptions(ctx context.Context,
 	).Err()
 }
 
+// AdjustChannelSubscriptionsBatch applies the per-channel net deltas of one
+// projection flush (S1M-18, design §3.4:353) as ONE TxPipeline: one
+// adjustment invocation per non-zero delta, the whole batch committed in a
+// single MULTI/EXEC round trip. The queued command is the unchanged
+// adjustment script sent as full EVAL (not EVALSHA) so a script the server
+// has not cached yet cannot fail the pipeline — go-redis's Script.Run
+// NOSCRIPT fallback cannot fire inside a pipeline, and re-sending the tiny
+// script body once per flush is cheaper than a fallback round trip.
+func (s *redisClusterQueryStore) AdjustChannelSubscriptionsBatch(ctx context.Context, deltas map[string]int64, ttl time.Duration) error {
+	if len(deltas) == 0 {
+		return nil
+	}
+	ttlSeconds := int64(math.Ceil(ttl.Seconds()))
+	if ttlSeconds <= 0 {
+		ttlSeconds = 1
+	}
+	key := s.ownerProjectionKey()
+	channels := make([]string, 0, len(deltas))
+	for channel := range deltas {
+		if channel == "" || deltas[channel] == 0 {
+			continue
+		}
+		channels = append(channels, channel)
+	}
+	if len(channels) == 0 {
+		return nil
+	}
+	sort.Strings(channels)
+	pipe := s.client.TxPipeline()
+	for _, channel := range channels {
+		_ = adjustChannelSubscriptionsScript.Eval(
+			ctx,
+			pipe,
+			[]string{key},
+			channel,
+			strconv.FormatInt(deltas[channel], 10),
+			strconv.FormatInt(ttlSeconds, 10),
+		)
+	}
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
 func (s *redisClusterQueryStore) ReplaceNodeChannels(ctx context.Context, channels map[string]int64, ttl time.Duration) error {
 	key := s.ownerProjectionKey()
 	if key == "" {

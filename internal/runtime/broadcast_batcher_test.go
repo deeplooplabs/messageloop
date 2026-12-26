@@ -491,12 +491,15 @@ func TestBatcher_EndToEndThroughBroker(t *testing.T) {
 	assert.Equal(t, "game.room1-2", msgs[1].GetId())
 }
 
-// TestBatcher_DisabledByDefault pins the opt-in contract: without
-// server.broadcast the batcher stays nil and Node.Run wires the direct hub
-// path.
-func TestBatcher_DisabledByDefault(t *testing.T) {
-	assert.Nil(t, NewNode(nil).batcher)
-	assert.Nil(t, NewNode(&config.Server{}).batcher)
+// TestBatcher_EnabledByDefault pins the S1M-18 opt-out contract (design
+// §3.4:351): batching is ON without any server.broadcast block — the batcher
+// exists with the documented defaults — and only an explicit
+// `enabled: false` leaves it nil so Node.Run wires the direct hub path.
+func TestBatcher_EnabledByDefault(t *testing.T) {
+	assert.NotNil(t, NewNode(nil).batcher)
+	assert.NotNil(t, NewNode(&config.Server{}).batcher)
+	off := false
+	assert.Nil(t, NewNode(&config.Server{Broadcast: &config.BatchingConfig{Enabled: &off}}).batcher)
 }
 
 // waitForBatchFrames polls the transport until at least n frames arrived.

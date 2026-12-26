@@ -359,10 +359,27 @@ func (r *clusterRepairer) repairOnce(ctx context.Context) error {
 // repairProjections republishes this node's local channel projections and
 // reaps owner projections whose node lease has expired (without reaping they
 // linger until the projection TTL and keep phantom channels visible).
+//
+// S1M-18 consistency with the projection batch flush (design §3.4:353): the
+// node's dirty deltas are absorbed (taken and cleared) BEFORE the hub
+// snapshot, so every in-flight increment the snapshot already reflects is
+// never re-applied on top of the replace. The absorbed pair is atomic under
+// the dirty set's own mutex, but the hub commit and the delta mark of an
+// in-flight saga are two steps — a delta marked between the take and the
+// snapshot read can double-count for one flush interval (bounded), and one
+// marked after the snapshot read is correctly re-applied by the flush loop.
+// The minimum invariant holds: after this replace — and, for the narrow
+// interleave, after the NEXT one — the projection converges on the hub
+// truth. On a replace failure the deltas are merged back so the flush loop
+// and the next repair round retry them (不丢变化).
 func (r *clusterRepairer) repairProjections(ctx context.Context) error {
 	if r.node == nil || r.store == nil {
 		return nil
 	}
+	// Absorb the in-flight dirty increments first (see the doc comment for
+	// the interleaving analysis and the lock-order note: this takes the
+	// projection mutex alone, never a subLock — no ABBA with the sagas).
+	absorbed := r.node.takeProjectionDeltas()
 	channels := r.node.Hub().GetActiveChannels()
 	counts := make(map[string]int64, len(channels))
 	for _, channel := range channels {
@@ -372,6 +389,7 @@ func (r *clusterRepairer) repairProjections(ctx context.Context) error {
 		counts[channel.Name] = int64(channel.Subscribers)
 	}
 	if err := r.store.ReplaceNodeChannels(ctx, counts, defaultClusterQueryProjectionTTL); err != nil {
+		r.node.mergeProjectionDeltas(absorbed)
 		if r.node.metrics != nil {
 			r.node.metrics.ClusterProjectionRepairFailures.Inc()
 		}

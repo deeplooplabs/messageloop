@@ -98,6 +98,15 @@ type ClusterConfig struct {
 	// write stays (a 0 deployment's intent is to shed the periodic Redis
 	// load, not to remove the offsets' only persistence point).
 	OffsetFlushInterval string `yaml:"offset_flush_interval" json:"offset_flush_interval" mapstructure:"offset_flush_interval"`
+	// ProjectionFlushInterval is the period of the shared channel projection
+	// batch flush (S1M-18, design §3.4:353): per-subscription adjustments
+	// accumulate into a node-local dirty set and are flushed once per
+	// interval as one pipeline, so GetChannels counts lag at most one
+	// interval. Duration string; omitted → the runtime default (1s); explicit
+	// values must parse and be non-negative. 0 disables the batch flush and
+	// falls back to one round trip per subscription adjustment (the test /
+	// direct-mode escape hatch).
+	ProjectionFlushInterval string `yaml:"projection_flush_interval" json:"projection_flush_interval" mapstructure:"projection_flush_interval"`
 	// LeaveRate caps the synthetic presence leaves of the cleanup phase 2
 	// (S1M-11), per second. Omitted → the runtime default (2000); explicit
 	// values must be non-negative (0 applies the default).
@@ -183,12 +192,15 @@ type Server struct {
 	// allow lists / deny_all / Effects. It replaces the old server.acl and
 	// server.channels blocks.
 	Authorizer AuthorizerConfig `yaml:"authorizer" json:"authorizer" mapstructure:"authorizer"`
-	// Broadcast configures broadcast delivery batching. Nil (the default)
-	// disables batching entirely: every publication fans out immediately,
-	// one frame per subscriber. When set, channels with at least
-	// BatchingDefaults.MinSubscribers local subscribers batch their
-	// publications into one multi-message frame per flush window; a channel
-	// policy (server.authorizer effects batching) overrides per pattern.
+	// Broadcast configures broadcast delivery batching. Batching is ON by
+	// default (S1M-18, design §3.4:351): a nil block constructs the batcher
+	// with the documented defaults, and channels with at least
+	// min_subscribers local subscribers batch their publications into one
+	// multi-message frame per flush window; a channel policy
+	// (server.authorizer effects batching) overrides per pattern. An explicit
+	// `enabled: false` disables batching entirely: the batcher is not
+	// constructed and every publication fans out immediately, one frame per
+	// subscriber.
 	Broadcast *BatchingConfig `yaml:"broadcast" json:"broadcast" mapstructure:"broadcast"`
 	// ACL and Channels are removed in PR-KA-A4 (KD-K31: no compatibility
 	// period). The fields stay declared so YAML still parses and Validate can
@@ -359,10 +371,17 @@ const (
 	maxBatchMaxDelay = 500 * time.Millisecond
 )
 
-// BatchingConfig is the server.broadcast block. A nil block disables
-// broadcast batching; presence enables it with these parameters (zero fields
-// take the documented defaults at Resolve time).
+// BatchingConfig is the server.broadcast block. Batching is on by default
+// (S1M-18, design §3.4:351): a nil block means the documented defaults, and
+// zero fields take the documented defaults at Resolve time. Only an explicit
+// `enabled: false` turns batching off.
 type BatchingConfig struct {
+	// Enabled is the batching switch (S1M-18): nil (omitted) keeps the
+	// default ON, an explicit false disables batching entirely (the batcher
+	// is not constructed; every publication fans out immediately). When
+	// batching is off the remaining keys still parse and validate — they
+	// stand as static documentation of the (inactive) batching parameters.
+	Enabled *bool `yaml:"enabled" json:"enabled" mapstructure:"enabled"`
 	// MaxDelay is the collection window: a buffered publication waits at
 	// most this long before its batch is flushed. Duration string;
 	// default 8ms, must be in (0, 500ms].
@@ -1015,6 +1034,19 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	// cluster.projection_flush_interval (S1M-18, design §3.4:353): the same
+	// 0-is-meaningful duration family as offset_flush_interval — 0 disables
+	// the batch flush and falls back to one round trip per adjustment.
+	if c.Cluster.ProjectionFlushInterval != "" {
+		d, err := time.ParseDuration(c.Cluster.ProjectionFlushInterval)
+		if err != nil {
+			return fmt.Errorf("invalid duration for cluster.projection_flush_interval: %w", err)
+		}
+		if d < 0 {
+			return fmt.Errorf("cluster.projection_flush_interval must be >= 0 (0 disables the batch flush, per-adjustment round trips), got %q", c.Cluster.ProjectionFlushInterval)
+		}
+	}
+
 	// cluster.* control-plane periods and windows (S1M-11, design §3.3 检测 /
 	// §3.2 自审): explicit values must parse and be positive — a zero or
 	// negative lease TTL would make every peer instantly "dead", and a
@@ -1066,8 +1098,11 @@ func (c *Config) Validate() error {
 	// keeps a full batch under the outbound frame cap for every wire
 	// encoding: accumulated raw payload bytes inflate on the JSON wire
 	// (base64 for binary payloads, protojson escaping), so the budget times
-	// the inflation factor must fit max_message_size.
-	if c.Server.Broadcast != nil {
+	// the inflation factor must fit max_message_size. An explicit
+	// `enabled: false` skips the gate: with the batcher not constructed the
+	// remaining keys are static documentation and their values are inert
+	// (S1M-18); the bounds apply again the moment batching is turned back on.
+	if c.Server.Broadcast != nil && (c.Server.Broadcast.Enabled == nil || *c.Server.Broadcast.Enabled) {
 		s, err := c.Server.Broadcast.Resolve()
 		if err != nil {
 			return err

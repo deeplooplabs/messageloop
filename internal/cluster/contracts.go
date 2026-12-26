@@ -108,6 +108,14 @@ type ClusterNodeProjection struct {
 type ClusterQueryStore interface {
 	ClusterLifecycle
 	AdjustChannelSubscriptions(ctx context.Context, channel string, delta int64, ttl time.Duration) error
+	// AdjustChannelSubscriptionsBatch applies a map of per-channel net deltas
+	// in ONE round trip (S1M-18, design §3.4:353 — the projection flush
+	// pipeline): each non-zero delta goes through the same per-channel
+	// adjustment as AdjustChannelSubscriptions (HGET + net increment +
+	// delete-at-zero + EXPIRE), the whole batch lands as one transaction.
+	// Net-zero channels must be omitted by the caller (no write, no TTL
+	// refresh). The per-channel script is unchanged.
+	AdjustChannelSubscriptionsBatch(ctx context.Context, deltas map[string]int64, ttl time.Duration) error
 	ReplaceNodeChannels(ctx context.Context, channels map[string]int64, ttl time.Duration) error
 	ListChannels(ctx context.Context) ([]ClusterChannelInfo, error)
 	// ListNodeProjections returns the node:incarnation pairs with stored

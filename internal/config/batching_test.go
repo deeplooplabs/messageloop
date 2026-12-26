@@ -33,6 +33,36 @@ func TestBatchingConfig_ResolveDefaults(t *testing.T) {
 	assert.Equal(t, DefaultBatchIdleReap, s.IdleReap)
 }
 
+// S1M-18: the enabled switch is orthogonal to Resolve — a nil pointer and an
+// explicit true/false both resolve the same way, because the on/off decision
+// is made by the construction gate (NewNode) and Validate, not by the
+// parameter parser.
+func TestBatchingConfig_ResolveIgnoresEnabledSwitch(t *testing.T) {
+	off := false
+	on := true
+
+	for name, cfg := range map[string]*BatchingConfig{
+		"nil switch":  {},
+		"explicit on": {Enabled: &on},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, err := cfg.Resolve()
+			require.NoError(t, err)
+			assert.Equal(t, DefaultBatchMaxDelay, s.MaxDelay)
+			assert.Equal(t, DefaultBatchMinSubscribers, s.MinSubscribers)
+		})
+	}
+
+	// An explicit false still parses its parameters normally — they just
+	// never reach a batcher.
+	t.Run("explicit off", func(t *testing.T) {
+		s, err := (&BatchingConfig{Enabled: &off, MaxDelay: "15ms", MinSubscribers: 100}).Resolve()
+		require.NoError(t, err)
+		assert.Equal(t, 15*time.Millisecond, s.MaxDelay)
+		assert.Equal(t, 100, s.MinSubscribers)
+	})
+}
+
 func TestBatchingConfig_ResolveOverrides(t *testing.T) {
 	s, err := (&BatchingConfig{
 		MaxDelay:       "15ms",
@@ -100,6 +130,25 @@ func TestValidate_BroadcastBatching(t *testing.T) {
 		err := cfg.Validate()
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "max_message_size")
+	})
+
+	// S1M-18: an explicit `enabled: false` turns the block inert — the
+	// remaining keys are static documentation and skip the bounds/frame
+	// gate entirely; the same values error again the moment the switch
+	// flips back on (or is omitted).
+	t.Run("enabled false skips bounds gate", func(t *testing.T) {
+		off := false
+		on := true
+		inert := &BatchingConfig{Enabled: &off, MaxDelay: "bogus", MaxMessages: 1, MaxBatchBytes: 512}
+		assert.NoError(t, batchingConfig(inert).Validate())
+
+		same := *inert
+		same.Enabled = &on
+		assert.Error(t, batchingConfig(&same).Validate())
+
+		omitted := *inert
+		omitted.Enabled = nil
+		assert.Error(t, batchingConfig(&omitted).Validate())
 	})
 
 	// The gate measures the explicit max_message_size, not the default.

@@ -186,6 +186,13 @@ func (noopClusterQueryStore) AdjustChannelSubscriptions(context.Context, string,
 	return nil
 }
 
+// AdjustChannelSubscriptionsBatch on the noop store applies nothing and
+// succeeds: there is no remote projection behind the call (S1M-18), so the
+// flush tick reads as a clean no-op and never retries.
+func (noopClusterQueryStore) AdjustChannelSubscriptionsBatch(context.Context, map[string]int64, time.Duration) error {
+	return nil
+}
+
 func (noopClusterQueryStore) ReplaceNodeChannels(context.Context, map[string]int64, time.Duration) error {
 	return nil
 }
@@ -510,8 +517,20 @@ func (n *Node) deleteClusterSessionState(ctx context.Context, sessionID, namespa
 	return directory.DeleteSessionSnapshot(ctx, sessionID)
 }
 
+// adjustClusterChannelSubscriptions is the single funnel of every shared
+// channel projection adjustment (subscribe/unsubscribe saga, resume restore,
+// fence). S1M-18 (design §3.4:353): with the batch flush enabled (interval >
+// 0) the delta lands in the node-local dirty set — infallible, applied by
+// the flush loop within one interval as one pipeline — and interval 0 keeps
+// the pre-S1M-18 per-call direct path (the test / direct-mode escape hatch).
+// Both paths preserve the eventual-write contract: the increment reaches
+// Redis, at most one flush interval later on the batched path.
 func (n *Node) adjustClusterChannelSubscriptions(ctx context.Context, channel string, delta int64) error {
 	if !n.ClusterEnabled() || channel == "" || delta == 0 {
+		return nil
+	}
+	if n.projectionFlushInterval > 0 {
+		n.markProjectionDirty(channel, delta)
 		return nil
 	}
 	return n.clusterQueryStore().AdjustChannelSubscriptions(ctx, channel, delta, defaultClusterQueryProjectionTTL)

@@ -72,6 +72,15 @@ func main() {
 		if d, err := time.ParseDuration(cfg.Cluster.OffsetFlushInterval); err == nil {
 			node.SetOffsetFlushInterval(d)
 		}
+		// cluster.projection_flush_interval (S1M-18): the shared channel
+		// projection batch flush period the node's dirty-set loop ticks at.
+		// NewNode defaults it to 1s; an explicit value overrides, and an
+		// explicit 0 disables the batch flush (per-adjustment round trips —
+		// the direct-mode escape hatch). Same parse rule as the offsets key:
+		// a configured 0 must reach the node.
+		if d, err := time.ParseDuration(cfg.Cluster.ProjectionFlushInterval); err == nil {
+			node.SetProjectionFlushInterval(d)
+		}
 		// S1M-14 resume storm limits (design §3.3 resume): the node-level
 		// resume concurrency ceiling and the shared replay budget. NewNode
 		// already defaults both (2000 / 50000); the cluster keys override,

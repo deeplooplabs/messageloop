@@ -49,6 +49,9 @@ func (phaseAQueryStore) Shutdown(context.Context) error { return nil }
 func (phaseAQueryStore) AdjustChannelSubscriptions(context.Context, string, int64, time.Duration) error {
 	return nil
 }
+func (phaseAQueryStore) AdjustChannelSubscriptionsBatch(context.Context, map[string]int64, time.Duration) error {
+	return nil
+}
 func (phaseAQueryStore) ReplaceNodeChannels(context.Context, map[string]int64, time.Duration) error {
 	return nil
 }

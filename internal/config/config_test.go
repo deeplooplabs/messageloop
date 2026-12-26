@@ -1134,6 +1134,42 @@ func TestValidate_ClusterOffsetFlushInterval(t *testing.T) {
 	assert.ErrorContains(t, cfg.Validate(), "invalid duration for cluster.offset_flush_interval")
 }
 
+// S1M-18 (design §3.4:353): cluster.projection_flush_interval follows the
+// 0-is-meaningful duration family of offset_flush_interval — an explicit 0
+// disables the batch flush and falls back to per-adjustment round trips.
+func TestValidate_ClusterProjectionFlushInterval(t *testing.T) {
+	base := func() *Config {
+		return &Config{
+			Transport: validTransport(),
+			Server:    validServer(),
+			Broker: BrokerConfig{
+				Type:  "redis",
+				Redis: RedisConfig{Addr: "localhost:6379", StreamApproximate: true},
+			},
+			Cluster: ClusterConfig{Enabled: true, NodeID: "node-a", Backend: "redis", HMACKey: "0123456789abcdef0123456789abcdef"},
+		}
+	}
+
+	cfg := base()
+	assert.NoError(t, cfg.Validate(), "an omitted projection_flush_interval is valid (runtime default applies)")
+
+	cfg = base()
+	cfg.Cluster.ProjectionFlushInterval = "500ms"
+	assert.NoError(t, cfg.Validate(), "an explicit positive interval is valid")
+
+	cfg = base()
+	cfg.Cluster.ProjectionFlushInterval = "0s"
+	assert.NoError(t, cfg.Validate(), "an explicit 0 disables the batch flush (per-adjustment fallback)")
+
+	cfg = base()
+	cfg.Cluster.ProjectionFlushInterval = "-1s"
+	assert.ErrorContains(t, cfg.Validate(), "cluster.projection_flush_interval must be >= 0")
+
+	cfg = base()
+	cfg.Cluster.ProjectionFlushInterval = "garbage"
+	assert.ErrorContains(t, cfg.Validate(), "invalid duration for cluster.projection_flush_interval")
+}
+
 // S1M-11 (design §3.3 检测 / §3.2 自审): the control-plane period and window
 // keys parse as durations and must be positive; leave_rate is a non-negative
 // int. Omitted keys keep the runtime defaults.

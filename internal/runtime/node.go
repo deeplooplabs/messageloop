@@ -130,6 +130,25 @@ type Node struct {
 	// defaults it to DefaultNodeLeaseTTL; cmd wiring overrides it via
 	// SetNodeLeaseTTL.
 	nodeLeaseTTL time.Duration
+
+	// --- S1M-18 projection batch flush (design §3.4:353) ---
+	// projectionFlushInterval is the dirty-set flush period
+	// (cluster.projection_flush_interval). NewNode defaults it to
+	// DefaultProjectionFlushInterval; cmd wiring overrides it via
+	// SetProjectionFlushInterval. 0 disables the batch flush entirely and
+	// routes every adjustment through the per-call direct path (the test /
+	// direct-mode escape hatch).
+	projectionFlushInterval time.Duration
+	// projectionDirty accumulates the per-channel net subscription deltas
+	// between flush ticks (projectionMu guards the map alone; see
+	// markProjectionDirty for the lock-order note).
+	projectionMu    sync.Mutex
+	projectionDirty map[string]int64
+	// projectionFlushMu guards the flush loop's start/stop handles (the
+	// offsetFlushMu shape).
+	projectionFlushMu     sync.Mutex
+	projectionFlushCancel context.CancelFunc
+	projectionFlushWG     sync.WaitGroup
 }
 
 const (
@@ -159,16 +178,18 @@ func NewNode(cfg *config.Server) *Node {
 	}
 
 	node := &Node{
-		hub:                 session.NewHub(0, limits.MaxConnectionsPerUser),
-		rpcTimeout:          proxy.DefaultRPCTimeout,
-		limits:              limits,
-		surveys:             make(map[string]*Survey),
-		presence:            NewMemoryPresenceStore(),
-		requireAuth:         cfg != nil && cfg.RequireAuth,
-		resumeWindow:        DefaultResumeWindow,
-		offsetFlushInterval: DefaultOffsetFlushInterval,
-		offsetFlushTable:    newFlushedOffsets(),
-		recentClaims:        newRecentClaims(),
+		hub:                     session.NewHub(0, limits.MaxConnectionsPerUser),
+		rpcTimeout:              proxy.DefaultRPCTimeout,
+		limits:                  limits,
+		surveys:                 make(map[string]*Survey),
+		presence:                NewMemoryPresenceStore(),
+		requireAuth:             cfg != nil && cfg.RequireAuth,
+		resumeWindow:            DefaultResumeWindow,
+		offsetFlushInterval:     DefaultOffsetFlushInterval,
+		offsetFlushTable:        newFlushedOffsets(),
+		recentClaims:            newRecentClaims(),
+		projectionFlushInterval: DefaultProjectionFlushInterval,
+		projectionDirty:         make(map[string]int64),
 	}
 
 	// S1M-14 admission control (design §3.3 准入控制): the connect token
@@ -242,13 +263,21 @@ func NewNode(cfg *config.Server) *Node {
 
 	node.broker = NewMemoryBroker(MemoryBrokerOptions{})
 
-	// Broadcast batching (server.broadcast). A nil block keeps the batcher
-	// nil: the broker handler stays the direct hub call. Resolve failures
-	// cannot normally happen (config.Validate rejects invalid values before
-	// startup), but NewNode must not fail the server over one — warn and
-	// stay disabled, matching the authorizer fallback discipline.
+	// Broadcast batching (server.broadcast). Default ON since S1M-18 (design
+	// §3.4:351): a nil block — or a block without an explicit
+	// `enabled: false` — constructs the batcher with the documented default
+	// settings, so the M4 delivery-p99 gate holds for stock deployments.
+	// An explicit `enabled: false` keeps the batcher nil: the broker handler
+	// stays the direct hub call. Resolve failures cannot normally happen
+	// (config.Validate rejects invalid values before startup), but NewNode
+	// must not fail the server over one — warn and stay disabled, matching
+	// the authorizer fallback discipline.
+	broadcastCfg := &config.BatchingConfig{}
 	if cfg != nil && cfg.Broadcast != nil {
-		if settings, err := cfg.Broadcast.Resolve(); err != nil {
+		broadcastCfg = cfg.Broadcast
+	}
+	if broadcastCfg.Enabled == nil || *broadcastCfg.Enabled {
+		if settings, err := broadcastCfg.Resolve(); err != nil {
 			log.WarnContext(context.Background(), "broadcast batching disabled: invalid configuration", "error", err)
 		} else {
 			node.batcher = newPublicationBatcher(node, settings)
@@ -330,6 +359,11 @@ func (n *Node) Run(ctx context.Context) error {
 	// a directory implementing the write face (see startOffsetFlushLoop).
 	n.startOffsetFlushLoop(ctx)
 
+	// S1M-18: the shared channel projection batch flush rides the same
+	// lifecycle — cluster enabled + positive interval (see
+	// startProjectionFlushLoop).
+	n.startProjectionFlushLoop(ctx)
+
 	// Broker failures are funneled through an error channel instead of a
 	// panic: a broker that fails to start (e.g. Redis unreachable) must
 	// surface as a Run error so the caller (lynx) can react, rather than
@@ -399,6 +433,9 @@ func (n *Node) Shutdown() {
 		// shuts down — the loop writes through the directory's Redis client,
 		// which the cluster shutdown closes.
 		n.stopOffsetFlushLoop()
+		// S1M-18: same discipline for the projection flush — bounded stop,
+		// then one bounded final drain of the dirty set (stop 排空).
+		n.stopProjectionFlushLoop()
 		// The control plane gets its own budget: reusing the drain ctx would
 		// hand it an already-expired deadline exactly when the drain timed
 		// out, turning an orderly shutdown into "cancel everything at once".
@@ -1099,6 +1136,23 @@ func (n *Node) SetOffsetFlushInterval(interval time.Duration) {
 // disabled.
 func (n *Node) OffsetFlushInterval() time.Duration {
 	return n.offsetFlushInterval
+}
+
+// SetProjectionFlushInterval overrides the shared channel projection batch
+// flush period (late injection, the SetOffsetFlushInterval precedent): cmd
+// wiring applies cluster.projection_flush_interval here; NewNode defaults it
+// to DefaultProjectionFlushInterval. 0 disables the batch flush entirely —
+// every subscription adjustment goes through the per-call direct path again
+// (the test / direct-mode escape hatch).
+func (n *Node) SetProjectionFlushInterval(interval time.Duration) {
+	n.projectionFlushInterval = interval
+}
+
+// ProjectionFlushInterval returns the shared channel projection batch flush
+// period (cluster.projection_flush_interval, S1M-18). 0 means the batch
+// flush is disabled and adjustments apply per call.
+func (n *Node) ProjectionFlushInterval() time.Duration {
+	return n.projectionFlushInterval
 }
 
 // --- S1M-14: admission control and resume storm control ---

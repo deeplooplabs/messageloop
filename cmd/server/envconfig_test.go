@@ -415,6 +415,7 @@ func TestBindConfigWithEnvClusterControlPlaneKeys(t *testing.T) {
 	t.Setenv("MESSAGELOOP_CLUSTER_RECONCILE_INTERVAL", "45s")
 	t.Setenv("MESSAGELOOP_CLUSTER_PRESENCE_GRACE", "90s")
 	t.Setenv("MESSAGELOOP_CLUSTER_OFFSET_FLUSH_INTERVAL", "120s")
+	t.Setenv("MESSAGELOOP_CLUSTER_PROJECTION_FLUSH_INTERVAL", "5s")
 	t.Setenv("MESSAGELOOP_CLUSTER_LEAVE_RATE", "5000")
 
 	source := newTestConfigSource(t, `
@@ -430,6 +431,7 @@ cluster:
   reconcile_interval: 30s
   presence_grace: 60s
   offset_flush_interval: 60s
+  projection_flush_interval: 2s
   leave_rate: 2000
 `)
 	var cfg config.Config
@@ -439,5 +441,31 @@ cluster:
 	assert.Equal(t, "45s", cfg.Cluster.ReconcileInterval)
 	assert.Equal(t, "90s", cfg.Cluster.PresenceGrace)
 	assert.Equal(t, "120s", cfg.Cluster.OffsetFlushInterval, "S1M-13: the offsets flush period is env-bindable")
+	assert.Equal(t, "5s", cfg.Cluster.ProjectionFlushInterval, "S1M-18: the projection flush period is env-bindable")
 	assert.Equal(t, 5000, cfg.Cluster.LeaveRate)
+}
+
+// S1M-18: server.broadcast.enabled is env-bindable so container deployments
+// can switch batching off without a config-file change (MESSAGELOOP_
+// SERVER_BROADCAST_ENABLED). The bare key only exists when a broadcast block
+// exists, so the YAML seeds an empty one and the env binds into it.
+func TestBindConfigWithEnvBroadcastEnabled(t *testing.T) {
+	t.Setenv("MESSAGELOOP_SERVER_BROADCAST_ENABLED", "false")
+
+	source := newTestConfigSource(t, `
+transport:
+  websocket:
+    addr: ":9080"
+    path: "/ws"
+broker:
+  type: memory
+server:
+  broadcast:
+    max_delay: 8ms
+`)
+	var cfg config.Config
+	require.NoError(t, source.Unmarshal(&cfg))
+	require.NotNil(t, cfg.Server.Broadcast, "the broadcast block must parse")
+	require.NotNil(t, cfg.Server.Broadcast.Enabled, "the enabled switch must bind from env")
+	assert.False(t, *cfg.Server.Broadcast.Enabled, "the env override wins over the file value")
 }

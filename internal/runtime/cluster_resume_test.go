@@ -74,6 +74,17 @@ func (s *projectionQueryStore) AdjustChannelSubscriptions(_ context.Context, cha
 	s.deltas[channel] += delta
 	return nil
 }
+
+// AdjustChannelSubscriptionsBatch mirrors the single-adjustment accumulation:
+// the S1M-18 flush loop applies the whole tick's net deltas as one call.
+func (s *projectionQueryStore) AdjustChannelSubscriptionsBatch(_ context.Context, deltas map[string]int64, _ time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for channel, delta := range deltas {
+		s.deltas[channel] += delta
+	}
+	return nil
+}
 func (s *projectionQueryStore) ReplaceNodeChannels(context.Context, map[string]int64, time.Duration) error {
 	return nil
 }
@@ -174,6 +185,10 @@ func TestNode_EvictSessionForTakeover_AdjustsSharedProjection(t *testing.T) {
 
 	node := NewNode(nil)
 	node.SetCluster(runtime)
+	// S1M-18: the node never runs its flush loop here, and the test reads the
+	// projection synchronously — use the interval-0 per-adjustment direct
+	// path instead of waiting out the batch flush.
+	node.SetProjectionFlushInterval(0)
 
 	clientA, _, err := NewClient(context.Background(), node, noopTransport{}, JSONMarshaler{})
 	require.NoError(t, err)
@@ -217,6 +232,9 @@ func TestNode_RestoreSessionSubscriptions_AdjustsSharedProjection(t *testing.T) 
 
 	node := NewNode(nil)
 	node.SetCluster(runtime)
+	// S1M-18: interval 0 keeps the per-adjustment direct path — the test
+	// reads the projection synchronously without a flush loop.
+	node.SetProjectionFlushInterval(0)
 
 	client, _, err := NewClient(context.Background(), node, noopTransport{}, JSONMarshaler{})
 	require.NoError(t, err)

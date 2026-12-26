@@ -25,6 +25,9 @@ func (s *repairTestQueryStore) Shutdown(context.Context) error { return nil }
 func (s *repairTestQueryStore) AdjustChannelSubscriptions(context.Context, string, int64, time.Duration) error {
 	return nil
 }
+func (s *repairTestQueryStore) AdjustChannelSubscriptionsBatch(context.Context, map[string]int64, time.Duration) error {
+	return nil
+}
 func (s *repairTestQueryStore) ReplaceNodeChannels(_ context.Context, channels map[string]int64, _ time.Duration) error {
 	if s.err != nil {
 		return s.err
