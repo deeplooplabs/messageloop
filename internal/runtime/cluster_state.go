@@ -49,6 +49,13 @@ func (noopSessionDirectory) GetSessionLease(context.Context, string) (*ClusterSe
 	return nil, nil
 }
 
+// GetSessionLeases on the noop directory returns only nils, positionally
+// aligned with the input (SessionLeaseBatchGetter): there is no remote
+// directory behind the call, so every lease reads as absent.
+func (noopSessionDirectory) GetSessionLeases(_ context.Context, sessionIDs []string) ([]*ClusterSessionLease, error) {
+	return make([]*ClusterSessionLease, len(sessionIDs)), nil
+}
+
 func (noopSessionDirectory) DeleteSessionLease(context.Context, string) error {
 	return nil
 }

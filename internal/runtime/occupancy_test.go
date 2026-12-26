@@ -36,11 +36,16 @@ func TestOccupancy_GenZeroOrNilEventDropped(t *testing.T) {
 }
 
 // TestOccupancy_ErrLateOccupancyIsASentinel pins the exported sentinel used
-// to count late events on the receiver.
+// to count late events on the receiver. Since S1M-03 the applied-gen state
+// lives on the subject session, so the subject is attached as a real local
+// session for the dedup path to have state to compare against.
 func TestOccupancy_ErrLateOccupancyIsASentinel(t *testing.T) {
 	node := NewNode(nil)
 
 	const ch = "late.sentinel.ch"
+	subject := newTestClient(t, "sess-late", "U")
+	require.NoError(t, node.AddClient(subject))
+
 	base := OccupancyEvent{
 		Event: &clientpb.PresenceEvent{Channel: ch, Action: "join",
 			Info: &clientpb.PresenceInfo{SessionId: "sess-late"}},
@@ -53,13 +58,16 @@ func TestOccupancy_ErrLateOccupancyIsASentinel(t *testing.T) {
 // TestOccupancy_LateEventCountsGenDiscard verifies D3: a late occupancy event
 // (an equal or older generation already applied for the session) increments
 // occupancy_gen_discard_total instead of the retired presence_failures late
-// op.
+// op. The subject session is local since S1M-03 (state lives on the session).
 func TestOccupancy_LateEventCountsGenDiscard(t *testing.T) {
 	node := NewNode(nil)
 	metrics := NewMetrics(prometheus.NewRegistry())
 	node.SetMetrics(metrics)
 
 	const ch = "late.metric.ch"
+	subject := newTestClient(t, "sess-late", "U")
+	require.NoError(t, node.AddClient(subject))
+
 	base := OccupancyEvent{
 		Event: &clientpb.PresenceEvent{Channel: ch, Action: "join",
 			Info: &clientpb.PresenceInfo{SessionId: "sess-late"}},
@@ -69,6 +77,90 @@ func TestOccupancy_LateEventCountsGenDiscard(t *testing.T) {
 	err := node.onOccupancy(ch, OccupancyEvent{Event: base.Event, Gen: 10})
 	require.ErrorIs(t, err, ErrLateOccupancy)
 	require.Equal(t, float64(1), testutil.ToFloat64(metrics.OccupancyGenDiscards))
+}
+
+// TestOccupancy_RemoteSubjectIsAppliedWithoutDedup pins the S1M-03 boundary:
+// an event about a session this node does not host has no applied-gen state
+// to compare against and is always applied (clients dedupe by gen, design
+// §3.4) — the node must not fabricate node-level state for remote subjects.
+func TestOccupancy_RemoteSubjectIsAppliedWithoutDedup(t *testing.T) {
+	node := NewNode(nil)
+	metrics := NewMetrics(prometheus.NewRegistry())
+	node.SetMetrics(metrics)
+
+	const ch = "remote.subject.ch"
+	base := OccupancyEvent{
+		Event: &clientpb.PresenceEvent{Channel: ch, Action: "join",
+			Info: &clientpb.PresenceInfo{SessionId: "sess-elsewhere"}},
+	}
+	require.NoError(t, node.onOccupancy(ch, OccupancyEvent{Event: base.Event, Gen: 11}))
+	require.NoError(t, node.onOccupancy(ch, OccupancyEvent{Event: base.Event, Gen: 10}),
+		"a remote subject has no session state, so the late event cannot be deduped")
+	require.Equal(t, float64(0), testutil.ToFloat64(metrics.OccupancyGenDiscards))
+}
+
+// TestOccupancy_UnsubscribeClearsSessionGenEntry pins the S1M-03 cleanup:
+// UntrackChannel (exact subscription removal) deletes the channel's
+// applied-gen entry, so a re-join starts with no stale state and the entry
+// cannot accumulate over the session's lifetime.
+func TestOccupancy_UnsubscribeClearsSessionGenEntry(t *testing.T) {
+	node := NewNode(nil)
+
+	const ch = "untrack.cleanup.ch"
+	subject := newTestClient(t, "sess-untrack", "U")
+	require.NoError(t, node.AddClient(subject))
+
+	base := OccupancyEvent{
+		Event: &clientpb.PresenceEvent{Channel: ch, Action: "join",
+			Info: &clientpb.PresenceInfo{SessionId: "sess-untrack"}},
+	}
+	require.NoError(t, node.onOccupancy(ch, OccupancyEvent{Event: base.Event, Gen: 11}))
+	require.ErrorIs(t, node.onOccupancy(ch, OccupancyEvent{Event: base.Event, Gen: 10}), ErrLateOccupancy)
+
+	// Exact unsubscribe removes the channel entry: the same older gen applies
+	// again because there is no last-applied state left for the channel.
+	subject.UntrackChannel(ch)
+	require.NoError(t, node.onOccupancy(ch, OccupancyEvent{Event: base.Event, Gen: 10}),
+		"the entry must be gone after UntrackChannel")
+
+	// Other channels are untouched by the removal.
+	const other = "untrack.cleanup.other"
+	require.NoError(t, node.onOccupancy(other, OccupancyEvent{Event: base.Event, Gen: 3}))
+	require.ErrorIs(t, node.onOccupancy(other, OccupancyEvent{Event: base.Event, Gen: 2}), ErrLateOccupancy)
+	require.ErrorIs(t, node.onOccupancy(ch, OccupancyEvent{Event: base.Event, Gen: 9}), ErrLateOccupancy,
+		"the re-applied gen 10 must still guard the channel")
+}
+
+// TestOccupancy_CloseClearsSessionGenTable pins the S1M-03 cleanup: Close
+// drops the whole applied-gen table. A session that emitted on several
+// channels leaves no state behind on the node.
+func TestOccupancy_CloseClearsSessionGenTable(t *testing.T) {
+	node := NewNode(nil)
+
+	subject := newTestClient(t, "sess-closegen", "U")
+	require.NoError(t, node.AddClient(subject))
+
+	evtFor := func(ch string, gen uint64) OccupancyEvent {
+		return OccupancyEvent{
+			Event: &clientpb.PresenceEvent{Channel: ch, Action: "join",
+				Info: &clientpb.PresenceInfo{SessionId: "sess-closegen"}},
+			Gen: gen,
+		}
+	}
+	require.NoError(t, node.onOccupancy("close.table.a", evtFor("close.table.a", 5)))
+	require.NoError(t, node.onOccupancy("close.table.b", evtFor("close.table.b", 6)))
+	require.ErrorIs(t, node.onOccupancy("close.table.a", evtFor("close.table.a", 4)), ErrLateOccupancy)
+
+	require.NoError(t, subject.Close(Disconnect{}))
+
+	// The session package pins the table drop directly (internal/session
+	// occupancy_gen_test.go); through the receiver path the closed session is
+	// also unregistered from the hub, so every event applies as if never
+	// seen — no state survives the session in any form.
+	require.NoError(t, node.onOccupancy("close.table.a", evtFor("close.table.a", 1)),
+		"the applied-gen table must not survive Close")
+	require.NoError(t, node.onOccupancy("close.table.b", evtFor("close.table.b", 1)),
+		"the applied-gen table must not survive Close")
 }
 
 // TestOccupancy_NoForbiddenProductionRemnants pins B2 §8.1 at source level:

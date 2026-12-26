@@ -141,7 +141,15 @@ type Session struct {
 	heartbeatDisconnectOnce atomic.Bool
 
 	// Tracks channels this session is subscribed to, for presence cleanup.
-	subscribedChannels  map[string]struct{}
+	subscribedChannels map[string]struct{}
+	// occupancyGen records, per channel, the highest occupancy generation
+	// already applied for an event ABOUT this session (S1M-03; formerly the
+	// node-level lastApplied table, which grew with channels × sessions and
+	// was never cleaned). It lives here so exact unsubscribes drop the
+	// channel entry and Close drops the whole map; wildcard-covered channels
+	// (no per-channel subscription entry) fall back to the session lifetime.
+	// Guarded by mu, like subscribedChannels.
+	occupancyGen        map[string]uint64
 	clusterLeaseVersion uint64
 
 	// Rate limiter for publish operations.
@@ -503,6 +511,11 @@ func (s *Session) Close(reason Disconnect) error {
 	s.stopHeartbeatLocked()
 	s.stopWriterLocked()
 	s.cancelOperationsLocked(errSessionClosed)
+	// S1M-03: the closed session can never emit occupancy again, so its
+	// per-channel generation table is dropped with the rest of the
+	// connection-scoped state (wildcard-covered entries have no other
+	// cleanup trigger).
+	s.occupancyGen = nil
 	channels := make([]string, 0, len(s.subscribedChannels))
 	for ch := range s.subscribedChannels {
 		channels = append(channels, ch)
@@ -839,4 +852,24 @@ func (s *Session) TransportLabel() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return MetricsTransportLabel(s.protocol)
+}
+
+// AdvanceOccupancyGen applies the occupancy generation gen of an event about
+// this session on ch (S1M-03). The stale check (gen <= last applied) and the
+// advance are one atomic step under the session lock, so concurrent
+// deliveries can neither double-apply a generation nor lose an update. It
+// returns false when the caller must drop the event as late or duplicated.
+// Cleanup rides the lifecycle: UntrackChannel deletes the channel entry,
+// Close drops the table.
+func (s *Session) AdvanceOccupancyGen(ch string, gen uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.occupancyGen == nil {
+		s.occupancyGen = make(map[string]uint64)
+	}
+	if last, ok := s.occupancyGen[ch]; ok && gen <= last {
+		return false
+	}
+	s.occupancyGen[ch] = gen
+	return true
 }

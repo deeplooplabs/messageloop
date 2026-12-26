@@ -232,6 +232,9 @@ func TestGRPCProxy_RPC(t *testing.T) {
 type mockGRPCServer struct {
 	proxypb.UnimplementedProxyServiceServer
 	handler func(context.Context, *proxypb.RPCRequest) (*proxypb.RPCResponse, error)
+	// authHandler backs Authenticate (nil = not implemented); used by the
+	// auth_timeout selection tests to delay the auth answer.
+	authHandler func(context.Context, *proxypb.AuthenticateRequest) (*proxypb.AuthenticateResponse, error)
 }
 
 func (m *mockGRPCServer) RPC(ctx context.Context, req *proxypb.RPCRequest) (*proxypb.RPCResponse, error) {
@@ -242,6 +245,9 @@ func (m *mockGRPCServer) RPC(ctx context.Context, req *proxypb.RPCRequest) (*pro
 }
 
 func (m *mockGRPCServer) Authenticate(ctx context.Context, req *proxypb.AuthenticateRequest) (*proxypb.AuthenticateResponse, error) {
+	if m.authHandler != nil {
+		return m.authHandler(ctx, req)
+	}
 	return nil, fmt.Errorf("not implemented")
 }
 
@@ -351,4 +357,141 @@ func TestFromProtoReply_Nil(t *testing.T) {
 	assert.NotNil(t, resp)
 	assert.Nil(t, resp.Payload)
 	assert.Nil(t, resp.Error)
+}
+
+// TestHTTPProxy_AuthTimeoutSelection pins the S1M-03 timeout split: the
+// $authenticate call is bounded by auth_timeout while the RPC call keeps the
+// (longer) timeout. A backend that answers after the auth window but within
+// the RPC window is reachable by RPC and times Authenticate out.
+func TestHTTPProxy_AuthTimeoutSelection(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(250 * time.Millisecond)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+
+	cfg := &ProxyConfig{
+		Name:        "test-auth-timeout",
+		Endpoint:    server.URL,
+		Timeout:     2 * time.Second,
+		AuthTimeout: 50 * time.Millisecond,
+		HTTP:        &HTTPProxyConfig{},
+	}
+	p, err := NewHTTPProxy(cfg)
+	require.NoError(t, err)
+	defer func() { _ = p.Close() }()
+
+	ctx := context.Background()
+
+	authReq := &AuthenticateProxyRequest{ClientID: "client-1", Token: "tok"}
+	_, err = p.Authenticate(ctx, authReq)
+	require.Error(t, err, "authenticate must hit the auth_timeout deadline")
+
+	s, _ := structpb.NewStruct(map[string]interface{}{"input": "data"})
+	rpcReq := &RPCProxyRequest{
+		ID:      "req-auth-split",
+		Channel: "test",
+		Method:  "test",
+		Payload: &sharedv2.Payload{Data: &sharedv2.Payload_Json{Json: s}},
+	}
+	resp, err := p.RPC(ctx, rpcReq)
+	require.NoError(t, err, "rpc must keep the longer timeout")
+	require.NotNil(t, resp)
+}
+
+// TestHTTPProxy_DefaultAuthTimeout pins the default resolution: an
+// unconfigured auth_timeout (zero) resolves to DefaultAuthTimeout at
+// construction, and an explicit value is kept.
+func TestHTTPProxy_DefaultAuthTimeout(t *testing.T) {
+	defaultCfg := &ProxyConfig{Name: "p-default", Endpoint: "http://example.com/rpc", HTTP: &HTTPProxyConfig{}}
+	p, err := NewHTTPProxy(defaultCfg)
+	require.NoError(t, err)
+	defer func() { _ = p.Close() }()
+	assert.Equal(t, DefaultAuthTimeout, p.authTimeout, "zero auth_timeout resolves to the default")
+
+	explicit := &ProxyConfig{Name: "p-explicit", Endpoint: "http://example.com/rpc", AuthTimeout: 3 * time.Second, HTTP: &HTTPProxyConfig{}}
+	p, err = NewHTTPProxy(explicit)
+	require.NoError(t, err)
+	defer func() { _ = p.Close() }()
+	assert.Equal(t, 3*time.Second, p.authTimeout)
+}
+
+// TestProxyConfig_ValidateRejectsNegativeAuthTimeout pins the S1M-03
+// validation: a negative auth_timeout is a Validate error, zero (unconfigured)
+// and positive values pass.
+func TestProxyConfig_ValidateRejectsNegativeAuthTimeout(t *testing.T) {
+	negative := &ProxyConfig{Name: "p-neg", Endpoint: "127.0.0.1:1", AuthTimeout: -time.Second}
+	err := negative.Validate()
+	require.ErrorContains(t, err, "auth_timeout must be positive")
+
+	assert.NoError(t, (&ProxyConfig{Name: "p-zero", Endpoint: "127.0.0.1:1"}).Validate())
+	assert.NoError(t, (&ProxyConfig{Name: "p-pos", Endpoint: "127.0.0.1:1", AuthTimeout: time.Second}).Validate())
+}
+
+// TestGRPCProxy_AuthTimeoutSelection pins the same S1M-03 split on the gRPC
+// transport: Authenticate rides the auth_timeout deadline, RPC keeps the
+// longer timeout.
+func TestGRPCProxy_AuthTimeoutSelection(t *testing.T) {
+	mock := &mockGRPCServer{
+		authHandler: func(ctx context.Context, req *proxypb.AuthenticateRequest) (*proxypb.AuthenticateResponse, error) {
+			time.Sleep(250 * time.Millisecond)
+			return &proxypb.AuthenticateResponse{}, nil
+		},
+		handler: func(ctx context.Context, req *proxypb.RPCRequest) (*proxypb.RPCResponse, error) {
+			return &proxypb.RPCResponse{Id: req.Id}, nil
+		},
+	}
+	lis, err := net.Listen("tcp", "localhost:0")
+	require.NoError(t, err)
+	s := grpc.NewServer()
+	proxypb.RegisterProxyServiceServer(s, mock)
+	go func() { _ = s.Serve(lis) }()
+	defer s.Stop()
+
+	cfg := &ProxyConfig{
+		Name:        "test-grpc-auth-timeout",
+		Endpoint:    lis.Addr().String(),
+		Timeout:     2 * time.Second,
+		AuthTimeout: 50 * time.Millisecond,
+		GRPC: &GRPCProxyConfig{
+			Insecure: true,
+		},
+	}
+	p, err := NewGRPCProxy(cfg)
+	require.NoError(t, err)
+	defer func() { _ = p.Close() }()
+
+	ctx := context.Background()
+	_, err = p.Authenticate(ctx, &AuthenticateProxyRequest{ClientID: "client-1", Token: "tok"})
+	require.Error(t, err, "authenticate must hit the auth_timeout deadline")
+
+	reqPayload, _ := structpb.NewStruct(map[string]interface{}{"input": "grpc-data"})
+	resp, err := p.RPC(ctx, &RPCProxyRequest{
+		ID:      "req-grpc-auth-split",
+		Channel: "test",
+		Method:  "test",
+		Payload: &sharedv2.Payload{Data: &sharedv2.Payload_Json{Json: reqPayload}},
+	})
+	require.NoError(t, err, "rpc keeps the longer timeout")
+	require.NotNil(t, resp)
+}
+
+// TestServiceProxy_WithAuthTimeout pins the S1M-03 acceptance follow-up: the
+// service-type proxy applies the authenticate-specific auth_timeout the same
+// way HTTPProxy/GRPCProxy do — bounded when the caller has no deadline,
+// untouched when it already has one.
+func TestServiceProxy_WithAuthTimeout(t *testing.T) {
+	assert := assert.New(t)
+	p := &ServiceProxy{authTimeout: 50 * time.Millisecond}
+
+	ctx, cancel := p.withAuthTimeout(context.Background())
+	defer cancel()
+	_, ok := ctx.Deadline()
+	assert.True(ok, "no-deadline context gets the auth timeout")
+
+	bounded, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	kept, keepCancel := p.withAuthTimeout(bounded)
+	defer keepCancel()
+	assert.Equal(bounded, kept, "an existing deadline is not replaced")
 }

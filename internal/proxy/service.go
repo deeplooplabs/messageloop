@@ -41,11 +41,15 @@ var ErrNoHealthyInstance = errors.New("no healthy instance for service")
 //   - round_robin / random: every method, RPC included, uses the strategy's
 //     unkeyed picker over the snapshot; key extraction is skipped entirely.
 type ServiceProxy struct {
-	name     string
-	service  string
-	timeout  time.Duration
-	routing  RoutingConfig
-	resolver *registry.Resolver
+	name    string
+	service string
+	timeout time.Duration
+	// authTimeout bounds only the $authenticate call (S1M-03), mirroring
+	// HTTPProxy/GRPCProxy: a reconnect storm must not pin the 30s RPC
+	// timeout on every auth attempt.
+	authTimeout time.Duration
+	routing     RoutingConfig
+	resolver    *registry.Resolver
 	// keyed is non-nil only under the consistent_hash strategy.
 	keyed registry.KeyedPicker
 	// unkeyed serves the unkeyed strategies (round_robin / random) for all
@@ -85,14 +89,20 @@ func NewServiceProxy(cfg *ProxyConfig, resolver *registry.Resolver) (*ServicePro
 		timeout = DefaultRPCTimeout
 	}
 
+	authTimeout := cfg.AuthTimeout
+	if authTimeout == 0 {
+		authTimeout = DefaultAuthTimeout
+	}
+
 	p := &ServiceProxy{
-		name:     cfg.Name,
-		service:  cfg.Service,
-		timeout:  timeout,
-		routing:  cfg.Routing,
-		resolver: resolver,
-		grpcCfg:  cfg.GRPC,
-		conns:    make(map[string]*grpc.ClientConn),
+		name:        cfg.Name,
+		service:     cfg.Service,
+		timeout:     timeout,
+		authTimeout: authTimeout,
+		routing:     cfg.Routing,
+		resolver:    resolver,
+		grpcCfg:     cfg.GRPC,
+		conns:       make(map[string]*grpc.ClientConn),
 	}
 	switch cfg.Routing.Strategy {
 	case "", RoutingStrategyConsistentHash:
@@ -135,6 +145,9 @@ func (p *ServiceProxy) RPC(ctx context.Context, req *RPCProxyRequest) (*RPCProxy
 // family: any healthy instance can answer, so the call round-robins even
 // under the keyed strategy.
 func (p *ServiceProxy) Authenticate(ctx context.Context, req *AuthenticateProxyRequest) (*AuthenticateProxyResponse, error) {
+	ctx, cancelAuth := p.withAuthTimeout(ctx)
+	defer cancelAuth()
+
 	client, ctx, cancel, err := p.clientFor(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -500,6 +513,17 @@ func (p *ServiceProxy) observeMembership(ctx context.Context, event, instanceID,
 		return
 	}
 	p.metrics.ProxyServiceMembershipEventsTotal.WithLabelValues(p.service, event).Inc()
+}
+
+// withAuthTimeout applies the authenticate-specific auth_timeout (S1M-03)
+// if not already set in context. The caller must defer the returned
+// CancelFunc.
+func (p *ServiceProxy) withAuthTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	_, hasDeadline := ctx.Deadline()
+	if !hasDeadline {
+		return context.WithTimeout(ctx, p.authTimeout)
+	}
+	return ctx, func() {}
 }
 
 // withTimeout applies the proxy timeout if not already set in context.

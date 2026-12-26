@@ -57,13 +57,13 @@ type Node struct {
 	// whose auth proxy returns none (config.Server.Namespace).
 	serverNamespace string
 	healthCheck     func(context.Context) error
-	// occupancy tracking (B2): lastApplied records the highest applied gen
-	// per (channel, session) so late/replayed occupancy events are dropped;
-	// occGens is the in-process per-channel gen fallback for presence
-	// adapters without a gen source.
-	occMu       sync.Mutex
-	lastApplied map[string]map[string]uint64 // ch -> session -> last applied gen
-	occGens     map[string]uint64            // ch -> fallback gen counter
+	// occupancy tracking (B2/S1M-03): the per-(channel, session) applied-gen
+	// dedup table moved onto the subject Session (Session.AdvanceOccupancyGen,
+	// cleaned by UntrackChannel/Close). occGens is the remaining node-level
+	// state: the in-process per-channel gen fallback for presence adapters
+	// without a gen source, guarded by its own small mutex.
+	occGenMu sync.Mutex
+	occGens  map[string]uint64 // ch -> fallback gen counter
 
 	// gapSlots bounds concurrent gap-notice fan-outs. The notices run off the
 	// broker's catch-up goroutine, so a burst of gapped channels must not put
@@ -1581,8 +1581,8 @@ func (n *Node) nextOccupancyGen(ch string) uint64 {
 		}
 		return gen
 	}
-	n.occMu.Lock()
-	defer n.occMu.Unlock()
+	n.occGenMu.Lock()
+	defer n.occGenMu.Unlock()
 	if n.occGens == nil {
 		n.occGens = make(map[string]uint64)
 	}
@@ -1591,9 +1591,16 @@ func (n *Node) nextOccupancyGen(ch string) uint64 {
 }
 
 // onOccupancy is the LiveBus occupancy receiver (registered as the broker's
-// occupancy handler). It dedupes by generation per (channel, session) and
-// fans the event out to every locally covered subscriber except the event
+// occupancy handler). It dedupes by generation per (channel, subject session)
+// and fans the event out to every locally covered subscriber except the event
 // subject itself (self-join/leave). It never touches the publication path.
+//
+// Since S1M-03 the applied-gen table lives on the subject Session
+// (AdvanceOccupancyGen; cleaned by UntrackChannel/Close), so dedup covers
+// exactly the local subjects. An event about a session this node does not
+// host has no state to compare against and is applied directly — duplicate
+// bus deliveries for remote subjects are deduplicated client-side by the
+// event gen (design §3.4).
 func (n *Node) onOccupancy(ch string, evt OccupancyEvent) error {
 	if evt.Gen == 0 || evt.Event == nil {
 		log.WarnContext(context.Background(), "dropping invalid occupancy event", "channel", ch, "gen", evt.Gen)
@@ -1606,24 +1613,14 @@ func (n *Node) onOccupancy(ch string, evt OccupancyEvent) error {
 	}
 	evt.Event.Channel = ch
 
-	n.occMu.Lock()
-	if n.lastApplied == nil {
-		n.lastApplied = make(map[string]map[string]uint64)
-	}
-	bySession := n.lastApplied[ch]
-	if bySession == nil {
-		bySession = make(map[string]uint64)
-		n.lastApplied[ch] = bySession
-	}
-	if last, ok := bySession[sid]; ok && evt.Gen <= last {
-		n.occMu.Unlock()
-		if n.metrics != nil {
-			n.metrics.OccupancyGenDiscards.Inc()
+	if subject := n.hub.LookupSession(sid); subject != nil {
+		if !subject.AdvanceOccupancyGen(ch, evt.Gen) {
+			if n.metrics != nil {
+				n.metrics.OccupancyGenDiscards.Inc()
+			}
+			return ErrLateOccupancy
 		}
-		return ErrLateOccupancy
 	}
-	bySession[sid] = evt.Gen
-	n.occMu.Unlock()
 
 	n.deliverPresenceEvent(ch, evt.Event, evt.Gen, sid)
 	return nil

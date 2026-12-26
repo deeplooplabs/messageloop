@@ -1054,3 +1054,78 @@ func TestClusterRedis_CrossUserResumeDeniedKeepsIndex(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, ids)
 }
+
+// TestClusterRedis_ExpandUserSessionsUsesBatchLeases pins the S1M-03 batch
+// expansion end to end on the Redis directory: the user index resolves to
+// leases with ONE MGET (the directory implements the optional
+// SessionLeaseBatchGetter), and the expansion keeps the per-lease filter
+// semantics — only sessions whose stored lease still carries the requested
+// (namespace, user) identity survive.
+func TestClusterRedis_ExpandUserSessionsUsesBatchLeases(t *testing.T) {
+	redisCfg := requireClusterRedis(t, clusterRedisIntegrationDB)
+	ctx := context.Background()
+
+	directory := redisbroker.NewSessionDirectory(redisCfg)
+	t.Cleanup(func() { _ = directory.Shutdown(ctx) })
+	batch, ok := directory.(clusterpkg.SessionLeaseBatchGetter)
+	require.True(t, ok, "the redis directory must implement SessionLeaseBatchGetter")
+
+	lease := func(sid, userID, namespace string) *clusterpkg.ClusterSessionLease {
+		return &clusterpkg.ClusterSessionLease{
+			SessionID:     sid,
+			NodeID:        "node-expand",
+			IncarnationID: "inc-expand",
+			UserID:        userID,
+			Namespace:     namespace,
+			LeaseVersion:  1,
+			ExpiresAt:     time.Now().Add(time.Minute),
+		}
+	}
+	for _, l := range []*clusterpkg.ClusterSessionLease{
+		lease("sess-expand-1", "user-u", clusterIntegrationNamespace),
+		lease("sess-expand-2", "user-u", clusterIntegrationNamespace),
+		lease("sess-expand-foreign-user", "user-x", clusterIntegrationNamespace),
+		lease("sess-expand-foreign-ns", "user-u", "other"),
+	} {
+		won, err := directory.CompareAndSwapSessionLease(ctx, nil, l, time.Minute)
+		require.NoError(t, err)
+		require.True(t, won)
+	}
+	// A stale index member whose lease is gone must not leak into the batch
+	// read (the MGET answers nil for it).
+	require.NoError(t, directory.AddUserSession(ctx, clusterIntegrationNamespace, "user-u", "sess-expand-stale", time.Minute))
+	for _, sid := range []string{"sess-expand-1", "sess-expand-2", "sess-expand-foreign-user", "sess-expand-foreign-ns"} {
+		require.NoError(t, directory.AddUserSession(ctx, clusterIntegrationNamespace, "user-u", sid, time.Minute))
+	}
+
+	// The batch read itself: positionally aligned, missing lease nil.
+	ids, err := directory.ListUserSessions(ctx, clusterIntegrationNamespace, "user-u")
+	require.NoError(t, err)
+	require.Len(t, ids, 5)
+	leases, err := batch.GetSessionLeases(ctx, ids)
+	require.NoError(t, err)
+	require.Len(t, leases, len(ids))
+	for i, sid := range ids {
+		if sid == "sess-expand-stale" {
+			require.Nil(t, leases[i], "the expired member's lease must read as absent")
+			continue
+		}
+		require.NotNil(t, leases[i])
+		require.Equal(t, sid, leases[i].SessionID)
+	}
+
+	// The expansion through the node wires the same directory and applies the
+	// identity filter: the foreign-user and foreign-namespace leases are
+	// rejected, the two owned sessions survive.
+	node := runtime.NewNode(nil)
+	clusterRuntime, err := runtime.NewCluster(clusterpkg.ClusterOptions{
+		Enabled: true,
+		NodeID:  "node-expand",
+		Backend: "redis",
+	}, runtime.ClusterDependencies{SessionDirectory: directory})
+	require.NoError(t, err)
+	node.SetCluster(clusterRuntime)
+
+	expanded := node.ExpandUserSessions(ctx, clusterIntegrationNamespace, "user-u")
+	require.Equal(t, []string{"sess-expand-1", "sess-expand-2"}, expanded)
+}

@@ -231,10 +231,14 @@ func (s *Session) ForceTrackChannel(ch string) {
 	s.mu.Unlock()
 }
 
-// UntrackChannel drops ch from the session's subscribed set.
+// UntrackChannel drops ch from the session's subscribed set and removes the
+// channel's occupancy-generation entry (S1M-03): after an exact unsubscribe a
+// stale entry would never be cleaned otherwise. Deleting from a nil map is a
+// no-op.
 func (s *Session) UntrackChannel(ch string) {
 	s.mu.Lock()
 	delete(s.subscribedChannels, ch)
+	delete(s.occupancyGen, ch)
 	s.mu.Unlock()
 }
 

@@ -529,6 +529,60 @@ func TestProxyConfig_ToProxyConfig_InvalidTimeout(t *testing.T) {
 	assert.ErrorContains(t, err, "invalid timeout")
 }
 
+// TestProxyConfig_ToProxyConfig_AuthTimeout pins the S1M-03 auth_timeout
+// parsing: a configured duration string parses, an empty one stays zero (the
+// proxy layer resolves it to DefaultAuthTimeout), and a garbage string fails
+// conversion.
+func TestProxyConfig_ToProxyConfig_AuthTimeout(t *testing.T) {
+	pc := &ProxyConfig{Name: "p", Endpoint: "127.0.0.1:1", AuthTimeout: "5s"}
+	got, err := pc.ToProxyConfig()
+	require.NoError(t, err)
+	assert.Equal(t, 5*time.Second, got.AuthTimeout)
+
+	empty := &ProxyConfig{Name: "p", Endpoint: "127.0.0.1:1"}
+	got, err = empty.ToProxyConfig()
+	require.NoError(t, err)
+	assert.Equal(t, time.Duration(0), got.AuthTimeout, "unconfigured auth_timeout stays zero at this layer")
+
+	bad := &ProxyConfig{Name: "p", Endpoint: "127.0.0.1:1", AuthTimeout: "not-a-duration"}
+	_, err = bad.ToProxyConfig()
+	assert.ErrorContains(t, err, "invalid auth_timeout")
+}
+
+// TestProxyConfig_ToProxyConfig_AuthTimeoutEnvOverride pins the
+// MESSAGELOOP_PROXY_AUTH_TIMEOUT environment override (S1M-03): the env value
+// wins over the file's per-entry auth_timeout and also fills entries that
+// configure none. The proxy section is a list of structs, so the env layer
+// cannot address elements — config resolution consumes the override in
+// ToProxyConfig instead (see envProxyAuthTimeout).
+func TestProxyConfig_ToProxyConfig_AuthTimeoutEnvOverride(t *testing.T) {
+	t.Setenv("MESSAGELOOP_PROXY_AUTH_TIMEOUT", "7s")
+
+	file := &ProxyConfig{Name: "p", Endpoint: "127.0.0.1:1", AuthTimeout: "9s"}
+	got, err := file.ToProxyConfig()
+	require.NoError(t, err)
+	assert.Equal(t, 7*time.Second, got.AuthTimeout, "environment values win over the file")
+
+	unconfigured := &ProxyConfig{Name: "p", Endpoint: "127.0.0.1:1"}
+	got, err = unconfigured.ToProxyConfig()
+	require.NoError(t, err)
+	assert.Equal(t, 7*time.Second, got.AuthTimeout, "the override reaches entries without auth_timeout")
+
+	t.Setenv("MESSAGELOOP_PROXY_AUTH_TIMEOUT", "not-a-duration")
+	_, err = unconfigured.ToProxyConfig()
+	assert.ErrorContains(t, err, "invalid auth_timeout", "a bad override fails like a bad file value")
+}
+
+// TestProxyConfig_ToProxyConfig_AuthTimeoutValidateNegative pins the
+// sign validation: a negative auth_timeout survives parsing (it is a valid
+// duration) and is rejected by proxy.ProxyConfig.Validate.
+func TestProxyConfig_ToProxyConfig_AuthTimeoutValidateNegative(t *testing.T) {
+	pc := &ProxyConfig{Name: "p", Endpoint: "127.0.0.1:1", AuthTimeout: "-1s"}
+	got, err := pc.ToProxyConfig()
+	require.NoError(t, err)
+	assert.ErrorContains(t, got.Validate(), "auth_timeout must be positive")
+}
+
 func boolPtr(v bool) *bool { return &v }
 func intPtr(v int) *int    { return &v }
 

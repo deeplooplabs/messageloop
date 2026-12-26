@@ -76,6 +76,11 @@ type HTTPProxy struct {
 	client   *http.Client
 	headers  map[string]string
 	timeout  time.Duration
+	// authTimeout bounds only the Authenticate call (S1M-03). The
+	// http.Client.Timeout stays at the RPC timeout as the hard backstop, so
+	// an auth_timeout larger than timeout would still be capped by it —
+	// auth_timeout exists to shorten the wait, not to extend it.
+	authTimeout time.Duration
 }
 
 // NewHTTPProxy creates a new HTTP proxy instance.
@@ -89,10 +94,22 @@ func NewHTTPProxy(cfg *ProxyConfig) (*HTTPProxy, error) {
 		timeout = DefaultRPCTimeout
 	}
 
+	authTimeout := cfg.AuthTimeout
+	if authTimeout == 0 {
+		authTimeout = DefaultAuthTimeout
+	}
+
+	// Connection pool sized for the auth/RPC call rate (S1M-03): the
+	// http.Transport defaults keep only 2 idle connections per host, so every
+	// burst of authentications paid a fresh TCP+TLS handshake. The existing
+	// TLS configuration is untouched.
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: cfg.HTTP.TLS != nil && cfg.HTTP.TLS.InsecureSkipVerify,
 		},
+		MaxIdleConnsPerHost: 100,
+		MaxIdleConns:        256,
+		IdleConnTimeout:     90 * time.Second,
 	}
 
 	if cfg.HTTP.TLS != nil && cfg.HTTP.TLS.ServerName != "" {
@@ -115,8 +132,9 @@ func NewHTTPProxy(cfg *ProxyConfig) (*HTTPProxy, error) {
 			Transport: transport,
 			Timeout:   timeout,
 		},
-		headers: headers,
-		timeout: timeout,
+		headers:     headers,
+		timeout:     timeout,
+		authTimeout: authTimeout,
 	}, nil
 }
 
@@ -166,9 +184,10 @@ func (p *HTTPProxy) RPC(ctx context.Context, req *RPCProxyRequest) (*RPCProxyRes
 	return result.(*RPCProxyResponse), nil
 }
 
-// Authenticate implements Proxy.Authenticate.
+// Authenticate implements Proxy.Authenticate. It applies the
+// authenticate-specific auth_timeout (S1M-03) instead of the RPC timeout.
 func (p *HTTPProxy) Authenticate(ctx context.Context, req *AuthenticateProxyRequest) (*AuthenticateProxyResponse, error) {
-	ctx, cancel := p.withTimeout(ctx)
+	ctx, cancel := p.withAuthTimeout(ctx)
 	defer cancel()
 
 	protoReq := req.ToProtoRequest()
@@ -486,6 +505,15 @@ func (p *HTTPProxy) doRequest(ctx context.Context, httpReq *http.Request, method
 func (p *HTTPProxy) withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		return context.WithTimeout(ctx, p.timeout)
+	}
+	return ctx, func() {}
+}
+
+// withAuthTimeout applies the authenticate-specific auth_timeout (S1M-03) if
+// not already set in context. The caller must defer the returned CancelFunc.
+func (p *HTTPProxy) withAuthTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		return context.WithTimeout(ctx, p.authTimeout)
 	}
 	return ctx, func() {}
 }

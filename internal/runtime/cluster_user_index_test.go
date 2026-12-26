@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -63,6 +64,103 @@ func TestExpandUserSessions_LocalOnlyWithoutCluster(t *testing.T) {
 		"Client.UserID is authoritative even for local hub entries")
 
 	assert.Empty(t, node.ExpandUserSessions(ctx, "", ""), "empty user ID must not scan anything")
+}
+
+// batchSessionDirectory wraps fakeSessionDirectory with the
+// SessionLeaseBatchGetter extension (S1M-03) and records each batch call, so
+// the expansion is proven to take the one-round-trip path and to keep the
+// per-lease filter semantics (lease exists, UserID/Namespace match).
+type batchSessionDirectory struct {
+	*fakeSessionDirectory
+	batchCalls [][]string
+	// batchErr makes GetSessionLeases fail so the fallback path can be driven.
+	batchErr error
+}
+
+func (d *batchSessionDirectory) GetSessionLeases(_ context.Context, sessionIDs []string) ([]*ClusterSessionLease, error) {
+	d.mu.Lock()
+	d.batchCalls = append(d.batchCalls, append([]string(nil), sessionIDs...))
+	batchErr := d.batchErr
+	d.mu.Unlock()
+	if batchErr != nil {
+		return nil, batchErr
+	}
+	leases := make([]*ClusterSessionLease, len(sessionIDs))
+	for i, sid := range sessionIDs {
+		lease, err := d.GetSessionLease(context.Background(), sid)
+		if err != nil {
+			continue
+		}
+		leases[i] = lease
+	}
+	return leases, nil
+}
+
+// TestExpandUserSessions_BatchLeaseLookup pins the S1M-03 batch expansion:
+// the directory's GetSessionLeases is preferred, the result is filtered by
+// exactly the per-lease semantics (missing lease, user mismatch, namespace
+// mismatch are skipped), and one batch call covers the whole index.
+func TestExpandUserSessions_BatchLeaseLookup(t *testing.T) {
+	ctx := context.Background()
+	directory := &batchSessionDirectory{fakeSessionDirectory: &fakeSessionDirectory{
+		userSessions: map[string][]string{
+			"\x00U": {"sess-ok", "sess-poisoned", "sess-ns", "sess-gone"},
+		},
+		leases: map[string]*ClusterSessionLease{
+			"sess-ok":       {SessionID: "sess-ok", UserID: "U", Namespace: ""},
+			"sess-poisoned": {SessionID: "sess-poisoned", UserID: "X", Namespace: ""},
+			"sess-ns":       {SessionID: "sess-ns", UserID: "U", Namespace: "other"},
+			// sess-gone intentionally has no lease.
+		},
+	}}
+	runtime, err := NewCluster(ClusterOptions{Enabled: true, NodeID: "node-a", IncarnationID: "inc-a", Backend: "memory"}, ClusterDependencies{
+		SessionDirectory: directory,
+		CommandBus:       &fakeClusterCommandBus{},
+		QueryStore:       fakeQueryStore{},
+	})
+	require.NoError(t, err)
+	node := NewNode(nil)
+	node.SetCluster(runtime)
+
+	expanded := node.ExpandUserSessions(ctx, "", "U")
+	assert.Equal(t, []string{"sess-ok"}, expanded,
+		"only the lease that still carries the requested identity survives")
+
+	require.Len(t, directory.batchCalls, 1, "the whole index must be resolved in one batch call")
+	assert.ElementsMatch(t, []string{"sess-ok", "sess-poisoned", "sess-ns", "sess-gone"}, directory.batchCalls[0])
+
+	// Batch failures degrade to the per-session reads without changing the
+	// result.
+	directory.batchErr = errors.New("mget unavailable")
+	expanded = node.ExpandUserSessions(ctx, "", "U")
+	assert.Equal(t, []string{"sess-ok"}, expanded, "the fallback must apply the same filter")
+	require.Len(t, directory.batchCalls, 2, "each expansion attempts the batch path first")
+}
+
+// TestExpandUserSessions_FallsBackWithoutBatchGetter pins the interface
+// assertion: a directory without SessionLeaseBatchGetter is expanded with the
+// per-session reads (the plain fake implements only SessionDirectory).
+func TestExpandUserSessions_FallsBackWithoutBatchGetter(t *testing.T) {
+	ctx := context.Background()
+	directory := &fakeSessionDirectory{
+		userSessions: map[string][]string{
+			"\x00U": {"sess-ok", "sess-poisoned"},
+		},
+		leases: map[string]*ClusterSessionLease{
+			"sess-ok":       {SessionID: "sess-ok", UserID: "U"},
+			"sess-poisoned": {SessionID: "sess-poisoned", UserID: "X"},
+		},
+	}
+	runtime, err := NewCluster(ClusterOptions{Enabled: true, NodeID: "node-a", IncarnationID: "inc-a", Backend: "memory"}, ClusterDependencies{
+		SessionDirectory: directory,
+		CommandBus:       &fakeClusterCommandBus{},
+		QueryStore:       fakeQueryStore{},
+	})
+	require.NoError(t, err)
+	node := NewNode(nil)
+	node.SetCluster(runtime)
+
+	assert.Equal(t, []string{"sess-ok"}, node.ExpandUserSessions(ctx, "", "U"))
 }
 
 // repairListerDirectory backs the repairer test with lease enumeration.

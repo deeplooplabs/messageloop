@@ -464,12 +464,26 @@ type ProxyConfig struct {
 	// entry may claim it — a second assignment is a Validate error. It stays
 	// config-layer only: proxy.ProxyConfig deliberately does not carry it,
 	// the Server API auth wiring reads the assignment from here.
-	APIAuth bool                   `yaml:"api_auth" json:"api_auth" mapstructure:"api_auth"`
-	Timeout string                 `yaml:"timeout" json:"timeout" mapstructure:"timeout"` // duration string
-	HTTP    *proxy.HTTPProxyConfig `yaml:"http" json:"http" mapstructure:"http"`
-	GRPC    *proxy.GRPCProxyConfig `yaml:"grpc" json:"grpc" mapstructure:"grpc"`
-	Routes  []proxy.RouteConfig    `yaml:"routes" json:"routes" mapstructure:"routes"`
+	APIAuth bool   `yaml:"api_auth" json:"api_auth" mapstructure:"api_auth"`
+	Timeout string `yaml:"timeout" json:"timeout" mapstructure:"timeout"` // duration string
+	// AuthTimeout bounds only the $authenticate call (S1M-03): a duration
+	// string like timeout. Empty means unconfigured (the proxy layer applies
+	// its 5s default).
+	AuthTimeout string                 `yaml:"auth_timeout" json:"auth_timeout" mapstructure:"auth_timeout"`
+	HTTP        *proxy.HTTPProxyConfig `yaml:"http" json:"http" mapstructure:"http"`
+	GRPC        *proxy.GRPCProxyConfig `yaml:"grpc" json:"grpc" mapstructure:"grpc"`
+	Routes      []proxy.RouteConfig    `yaml:"routes" json:"routes" mapstructure:"routes"`
 }
+
+// envProxyAuthTimeout is the MESSAGELOOP_-prefixed environment override for
+// proxy[].auth_timeout (S1M-03), named exactly as cmd/server/envconfig.go's
+// BindEnv entry ("proxy.auth_timeout" under the MESSAGELOOP prefix and the
+// dots-to-underscores replacer) renders it. The proxy section is a list of
+// structs and the env layer cannot merge a value into list ELEMENTS (lynx
+// decodes the whole list from the file's raw tree), so config resolution
+// consumes the value here directly: one knob that overrides every entry's
+// auth_timeout, environment values winning over the file as usual.
+const envProxyAuthTimeout = "MESSAGELOOP_PROXY_AUTH_TIMEOUT"
 
 // ToProxyConfig converts the config YAML struct to proxy.ProxyConfig.
 // The timeout duration string is parsed here so callers do not need to
@@ -490,6 +504,21 @@ func (c *ProxyConfig) ToProxyConfig() (*proxy.ProxyConfig, error) {
 			return nil, fmt.Errorf("invalid timeout: %w", err)
 		}
 		pc.Timeout = timeout
+	}
+	// auth_timeout (S1M-03): the MESSAGELOOP_PROXY_AUTH_TIMEOUT environment
+	// override wins over the file value; otherwise the per-entry string
+	// parses like timeout. Zero stays zero — the proxy layer resolves it to
+	// DefaultAuthTimeout, and a negative value is rejected by Validate.
+	authTimeoutSrc := c.AuthTimeout
+	if env := os.Getenv(envProxyAuthTimeout); env != "" {
+		authTimeoutSrc = env
+	}
+	if authTimeoutSrc != "" {
+		authTimeout, err := time.ParseDuration(authTimeoutSrc)
+		if err != nil {
+			return nil, fmt.Errorf("invalid auth_timeout: %w", err)
+		}
+		pc.AuthTimeout = authTimeout
 	}
 	return pc, nil
 }

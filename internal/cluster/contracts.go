@@ -139,6 +139,20 @@ type ClusterSessionLeaseLister interface {
 	ListSessionLeases(ctx context.Context) ([]*ClusterSessionLease, error)
 }
 
+// SessionLeaseBatchGetter is the optional bulk-read extension of
+// SessionDirectory (S1M-03): a backend with a multi-key read (Redis MGET)
+// implements it so a user-index expansion resolves N leases in one round
+// trip instead of N GETs. Callers detect it by interface assertion and fall
+// back to per-session GetSessionLease when the directory does not implement
+// it (fakes, noop).
+type SessionLeaseBatchGetter interface {
+	// GetSessionLeases returns the session leases positionally aligned with
+	// sessionIDs: element i is the lease of sessionIDs[i], or nil when that
+	// lease is absent (never stored or expired). An error fails the whole
+	// batch; callers fall back to per-session reads.
+	GetSessionLeases(ctx context.Context, sessionIDs []string) ([]*ClusterSessionLease, error)
+}
+
 // ClusterNodeLeaseLister enumerates every node lease stored in the directory;
 // only a lease-capable backend (e.g. Redis with SCAN) implements it. The
 // repairer uses it to detect node incarnations that left the cluster.

@@ -694,8 +694,8 @@ func TestPresence_OccupancyNotPublication(t *testing.T) {
 
 // TestPresence_OccupancyGenOrderingAndDedupe pins B2 §5.3/§7.5: an explicit
 // leave takes a fresh gen greater than the join it follows, and a receiver
-// drops a replayed/late event with gen <= last_applied[ch][session]
-// (counting it as ErrLateOccupancy).
+// drops a replayed/late event with gen <= the subject session's last applied
+// gen for the channel (counting it as ErrLateOccupancy).
 func TestPresence_OccupancyGenOrderingAndDedupe(t *testing.T) {
 	ctx := context.Background()
 
@@ -724,9 +724,14 @@ func TestPresence_OccupancyGenOrderingAndDedupe(t *testing.T) {
 	}()
 	require.Greater(t, leaveGen, joinGen, "an explicit leave must take a fresh gen")
 
-	// Receiver side: a replayed older gen is dropped by last_applied.
+	// Receiver side: a replayed older gen is dropped by the applied-gen state,
+	// which since S1M-03 lives on the subject session — the event subject is
+	// attached as a real local session (it stays a non-recipient: the events
+	// are excluded from the subject and delivered to client-a only).
 	recv := NewNode(nil)
 	require.NoError(t, recv.Run(ctx))
+	subject := newTestClient(t, "sess-z", "U")
+	require.NoError(t, recv.AddClient(subject))
 	_, transportA := connectAndSubscribe(t, recv, "client-a", &clientpb.Subscription{Channel: ch})
 	transportA.messages = nil
 	evt := func(gen uint64, action string) OccupancyEvent {

@@ -22,6 +22,8 @@ type GRPCProxy struct {
 	client   proxypb.ProxyServiceClient
 	conn     *grpc.ClientConn
 	timeout  time.Duration
+	// authTimeout bounds only the Authenticate call (S1M-03).
+	authTimeout time.Duration
 }
 
 // grpcDialOptions builds the gRPC client dial options shared by the static
@@ -61,17 +63,23 @@ func NewGRPCProxy(cfg *ProxyConfig) (*GRPCProxy, error) {
 		timeout = DefaultRPCTimeout
 	}
 
+	authTimeout := cfg.AuthTimeout
+	if authTimeout == 0 {
+		authTimeout = DefaultAuthTimeout
+	}
+
 	conn, err := grpc.NewClient(cfg.Endpoint, grpcDialOptions(cfg.GRPC)...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to gRPC server: %w", err)
 	}
 
 	return &GRPCProxy{
-		name:     cfg.Name,
-		endpoint: cfg.Endpoint,
-		client:   proxypb.NewProxyServiceClient(conn),
-		conn:     conn,
-		timeout:  timeout,
+		name:        cfg.Name,
+		endpoint:    cfg.Endpoint,
+		client:      proxypb.NewProxyServiceClient(conn),
+		conn:        conn,
+		timeout:     timeout,
+		authTimeout: authTimeout,
 	}, nil
 }
 
@@ -100,9 +108,10 @@ func (p *GRPCProxy) RPC(ctx context.Context, req *RPCProxyRequest) (*RPCProxyRes
 	return FromProtoReply(resp)
 }
 
-// Authenticate implements Proxy.Authenticate.
+// Authenticate implements Proxy.Authenticate. It applies the
+// authenticate-specific auth_timeout (S1M-03) instead of the RPC timeout.
 func (p *GRPCProxy) Authenticate(ctx context.Context, req *AuthenticateProxyRequest) (*AuthenticateProxyResponse, error) {
-	ctx, cancel := p.withTimeout(ctx)
+	ctx, cancel := p.withAuthTimeout(ctx)
 	defer cancel()
 
 	protoReq := req.ToProtoRequest()
@@ -275,6 +284,15 @@ func (p *GRPCProxy) AuthenticateAPIKey(ctx context.Context, req *AuthenticateAPI
 func (p *GRPCProxy) withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		return context.WithTimeout(ctx, p.timeout)
+	}
+	return ctx, func() {}
+}
+
+// withAuthTimeout applies the authenticate-specific auth_timeout (S1M-03) if
+// not already set in context. The caller must defer the returned CancelFunc.
+func (p *GRPCProxy) withAuthTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		return context.WithTimeout(ctx, p.authTimeout)
 	}
 	return ctx, func() {}
 }

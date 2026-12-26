@@ -129,6 +129,13 @@ type ProxyConfig struct {
 	// If zero, the default timeout is used.
 	Timeout time.Duration `yaml:"timeout" json:"timeout" mapstructure:"timeout"`
 
+	// AuthTimeout bounds only the $authenticate call (S1M-03): a reconnect
+	// storm must not park every pending connection for the full RPC timeout.
+	// Zero means unconfigured and resolves to DefaultAuthTimeout at
+	// construction; a negative value is a Validate error. RPC and the
+	// ACL/notification methods keep Timeout.
+	AuthTimeout time.Duration `yaml:"auth_timeout" json:"auth_timeout" mapstructure:"auth_timeout"`
+
 	// HTTP configures HTTP-specific settings.
 	HTTP *HTTPProxyConfig `yaml:"http" json:"http" mapstructure:"http"`
 
@@ -192,15 +199,19 @@ type RoutingConfig struct {
 
 // Validate checks the proxy configuration for errors that would otherwise
 // surface only at request time (v1.1 design §4.4): exactly one of
-// endpoint/service must be set, and the routing block must be coherent. It
-// runs when the proxies are wired (Node.SetupProxy), before any backend is
-// constructed.
+// endpoint/service must be set, the routing block must be coherent, and a
+// configured auth_timeout must be positive (0 = unconfigured → the
+// DefaultAuthTimeout default, S1M-03). It runs when the proxies are wired
+// (Node.SetupProxy), before any backend is constructed.
 func (c *ProxyConfig) Validate() error {
 	switch {
 	case c.Endpoint != "" && c.Service != "":
 		return fmt.Errorf("proxy %s: endpoint and service are mutually exclusive; configure exactly one", c.Name)
 	case c.Endpoint == "" && c.Service == "":
 		return fmt.Errorf("proxy %s: either endpoint or service is required", c.Name)
+	}
+	if c.AuthTimeout < 0 {
+		return fmt.Errorf("proxy %s: auth_timeout must be positive, got %s (omit the field for the %s default)", c.Name, c.AuthTimeout, DefaultAuthTimeout)
 	}
 	return c.Routing.validate(c.Name)
 }
@@ -285,6 +296,12 @@ type RouteConfig struct {
 
 // DefaultRPCTimeout is the default timeout for RPC proxy requests.
 const DefaultRPCTimeout = 30 * time.Second
+
+// DefaultAuthTimeout is the default timeout for the $authenticate proxy call
+// (S1M-03, design §3.3): a reconnect storm must not park every pending
+// connection for the full RPC timeout — auth answers within a short window
+// or the connect fails and the client retries.
+const DefaultAuthTimeout = 5 * time.Second
 
 // AuthenticateProxyRequest represents an authentication request to be proxied.
 type AuthenticateProxyRequest struct {

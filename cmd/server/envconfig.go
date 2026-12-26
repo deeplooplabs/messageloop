@@ -72,6 +72,8 @@ var envConfigKeys = []string{
 	"transport.kcp.write_timeout",
 	"transport.kcp.tls.cert_file",
 	"transport.kcp.tls.key_file",
+	// proxy
+	"proxy.auth_timeout",
 	// broker
 	"broker.type",
 	"broker.redis.cluster",

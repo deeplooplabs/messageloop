@@ -193,6 +193,23 @@ func (d *Directory) GetSessionLease(_ context.Context, sessionID string) (*clust
 	return &copy, nil
 }
 
+// GetSessionLeases returns the stored session leases positionally aligned
+// with sessionIDs (SessionLeaseBatchGetter, S1M-03); absent leases are nil.
+func (d *Directory) GetSessionLeases(_ context.Context, sessionIDs []string) ([]*cluster.ClusterSessionLease, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	leases := make([]*cluster.ClusterSessionLease, len(sessionIDs))
+	for i, sessionID := range sessionIDs {
+		lease := d.sessionLeases[sessionID]
+		if lease == nil {
+			continue
+		}
+		copy := *lease
+		leases[i] = &copy
+	}
+	return leases, nil
+}
+
 // DeleteSessionLease drops the session lease and, like the Redis directory,
 // syncs the user index: a lease with a UserID is removed from that user's
 // session set.
@@ -356,6 +373,7 @@ func userIndexKey(namespace, userID string) string {
 
 var (
 	_ cluster.SessionDirectory              = (*Directory)(nil)
+	_ cluster.SessionLeaseBatchGetter       = (*Directory)(nil)
 	_ cluster.SessionStateCompareAndSwapper = (*Directory)(nil)
 	_ cluster.SessionLeaseOwnerDeleter      = (*Directory)(nil)
 	_ cluster.ClusterSessionLeaseLister     = (*Directory)(nil)

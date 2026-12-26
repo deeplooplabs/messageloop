@@ -301,3 +301,43 @@ func TestDirectory_CompareAndSwapSessionStateAtomic(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "user-2", snapshot.UserID, "a lost compare must not touch the snapshot")
 }
+
+// TestDirectory_GetSessionLeasesPositional pins the SessionLeaseBatchGetter
+// contract (S1M-03): the result is positionally aligned with the input and
+// absent leases are nil, so a user-index expansion can resolve many leases in
+// one call without losing the input order.
+func TestDirectory_GetSessionLeasesPositional(t *testing.T) {
+	dir := NewDirectory()
+	ctx := context.Background()
+
+	for _, lease := range []*cluster.ClusterSessionLease{
+		testLease("sess-1", "node-a", "inc-a", 1),
+		testLease("sess-3", "node-a", "inc-a", 1),
+	} {
+		ok, err := dir.CompareAndSwapSessionLease(ctx, nil, lease, time.Minute)
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+
+	leases, err := dir.GetSessionLeases(ctx, []string{"sess-1", "sess-2", "sess-3", "sess-4"})
+	require.NoError(t, err)
+	require.Len(t, leases, 4)
+	require.NotNil(t, leases[0])
+	require.Equal(t, "sess-1", leases[0].SessionID)
+	require.Nil(t, leases[1], "a missing lease must be nil at its position")
+	require.NotNil(t, leases[2])
+	require.Equal(t, "sess-3", leases[2].SessionID)
+	require.Nil(t, leases[3])
+
+	// The batch result must not alias the stored records: mutating a returned
+	// lease must not leak into the directory.
+	leases[0].NodeID = "mutated"
+	stored, err := dir.GetSessionLease(ctx, "sess-1")
+	require.NoError(t, err)
+	require.Equal(t, "node-a", stored.NodeID)
+
+	// An empty input yields an empty, non-nil result.
+	empty, err := dir.GetSessionLeases(ctx, nil)
+	require.NoError(t, err)
+	require.Empty(t, empty)
+}

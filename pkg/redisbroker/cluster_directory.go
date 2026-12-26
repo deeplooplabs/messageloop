@@ -378,6 +378,45 @@ func (d *redisSessionDirectory) GetSessionLease(ctx context.Context, sessionID s
 	return lease, nil
 }
 
+// GetSessionLeases resolves many session leases with one MGET round trip
+// (SessionLeaseBatchGetter, S1M-03): a user-index expansion of 10k sessions
+// costs one round trip instead of 10k GETs. The result is positionally
+// aligned with sessionIDs and absent leases are nil. Like ListSessionLeases,
+// a blob that no longer parses (shape drift) is skipped as missing rather
+// than failing the batch.
+func (d *redisSessionDirectory) GetSessionLeases(ctx context.Context, sessionIDs []string) ([]*cluster.ClusterSessionLease, error) {
+	leases := make([]*cluster.ClusterSessionLease, len(sessionIDs))
+	if len(sessionIDs) == 0 {
+		return leases, nil
+	}
+	keys := make([]string, len(sessionIDs))
+	for i, sessionID := range sessionIDs {
+		if sessionID == "" {
+			continue
+		}
+		keys[i] = d.sessionLeaseKey(sessionID)
+	}
+	raws, err := d.client.MGet(ctx, keys...).Result()
+	if err != nil {
+		return nil, err
+	}
+	for i, raw := range raws {
+		if keys[i] == "" || raw == nil {
+			continue
+		}
+		blob, ok := raw.(string)
+		if !ok {
+			continue
+		}
+		lease := &cluster.ClusterSessionLease{}
+		if json.Unmarshal([]byte(blob), lease) != nil {
+			continue
+		}
+		leases[i] = lease
+	}
+	return leases, nil
+}
+
 func (d *redisSessionDirectory) DeleteSessionLease(ctx context.Context, sessionID string) error {
 	if sessionID == "" {
 		return nil
@@ -671,6 +710,7 @@ func leaseSessionID(oldLease, newLease *cluster.ClusterSessionLease) string {
 }
 
 var _ cluster.SessionDirectory = (*redisSessionDirectory)(nil)
+var _ cluster.SessionLeaseBatchGetter = (*redisSessionDirectory)(nil)
 var _ cluster.SessionStateCompareAndSwapper = (*redisSessionDirectory)(nil)
 var _ cluster.SessionLeaseOwnerDeleter = (*redisSessionDirectory)(nil)
 var _ cluster.ClusterSessionLeaseLister = (*redisSessionDirectory)(nil)

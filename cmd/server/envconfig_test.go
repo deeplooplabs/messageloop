@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/lynxland/lynx"
 	"github.com/spf13/pflag"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/deeplooplabs/messageloop/internal/config"
+	"github.com/deeplooplabs/messageloop/internal/proxy"
 )
 
 // newTestConfigSource builds a config source the same way lynx does in
@@ -205,4 +207,37 @@ broker:
 	var cfg config.Config
 	require.NoError(t, source.Unmarshal(&cfg))
 	assert.Nil(t, cfg.Server.Authorizer.Default.History)
+}
+
+func TestBindConfigWithEnvProxyAuthTimeout(t *testing.T) {
+	// proxy.auth_timeout is bound (S1M-03). The proxy section is a list of
+	// structs and the env layer cannot merge into list ELEMENTS, so the
+	// bound value is consumed by config resolution (ToProxyConfig) as one
+	// override for every entry: the explicit file value and the unconfigured
+	// entry both resolve to the env value.
+	t.Setenv("MESSAGELOOP_PROXY_AUTH_TIMEOUT", "7s")
+
+	source := newTestConfigSource(t, `
+proxy:
+  - name: explicit
+    endpoint: "http://127.0.0.1:8001/rpc"
+    auth_timeout: 9s
+  - name: unconfigured
+    endpoint: "http://127.0.0.1:8002/rpc"
+`)
+	var cfg config.Config
+	require.NoError(t, source.Unmarshal(&cfg))
+	require.Len(t, cfg.Proxy, 2)
+	assert.Equal(t, "9s", cfg.Proxy[0].AuthTimeout, "the file value parses untouched")
+	assert.Empty(t, cfg.Proxy[1].AuthTimeout)
+
+	explicit, err := cfg.Proxy[0].ToProxyConfig()
+	require.NoError(t, err)
+	assert.Equal(t, 7*time.Second, explicit.AuthTimeout, "the env override wins over the file value")
+
+	unconfigured, err := cfg.Proxy[1].ToProxyConfig()
+	require.NoError(t, err)
+	assert.Equal(t, 7*time.Second, unconfigured.AuthTimeout, "the override reaches entries without auth_timeout")
+	assert.NotEqual(t, proxy.DefaultRPCTimeout, unconfigured.AuthTimeout,
+		"the auth window must not silently fall back to the RPC timeout")
 }
