@@ -1089,3 +1089,58 @@ func (b *failSubscribeBroker) Epoch() string { return "" }
 
 // Epoch satisfies the Broker interface epoch capability (no epoch concept).
 func (b *failSecondSubscribeBroker) Epoch() string { return "" }
+
+// markOrderDirectory asserts the S1M-11 orphan-guard ordering at the takeover
+// CAS boundary: markRecentClaim must run BEFORE the CAS script joins the owner
+// set (S1M-11's self-audit TOCTOU regression). The CAS script makes the
+// owner-set member visible atomically with the lease write, so a mark made
+// only after the CAS leaves a preemption gap — script returned, mark not yet
+// written — in which a concurrent self-audit enumerates the member, misses
+// the guard, and releases the mid-import session's state out from under the
+// takeover (the takeover race family observed exactly this: orphan release →
+// lease-version-mismatch Evict → rollback CAS lost → resume refused).
+type markOrderDirectory struct {
+	*fakeSessionDirectory
+	node     *Node
+	casMarks []bool
+}
+
+// CompareAndSwapSessionLease records, for every CAS the resume path issues,
+// whether the recentClaims mark was already in place when the CAS began.
+func (d *markOrderDirectory) CompareAndSwapSessionLease(ctx context.Context, expected, desired *ClusterSessionLease, ttl time.Duration) (bool, error) {
+	d.casMarks = append(d.casMarks, d.node.recentlyClaimed(desired.SessionID))
+	return d.fakeSessionDirectory.CompareAndSwapSessionLease(ctx, expected, desired, ttl)
+}
+
+// TestResumeRemoteSession_MarkPrecedesTakeoverCAS pins the ordering: the
+// recentClaims mark is recorded before the takeover CAS runs, so the
+// self-audit's orphan guard covers every instant the owner-set member is
+// visible.
+func TestResumeRemoteSession_MarkPrecedesTakeoverCAS(t *testing.T) {
+	ctx := context.Background()
+	takeoverLease := &ClusterSessionLease{
+		SessionID: "sess-takeover", NodeID: "node-b", IncarnationID: "inc-b",
+		UserID: "user-1", LeaseVersion: 5,
+	}
+	inner := &fakeSessionDirectory{
+		leases:   map[string]*ClusterSessionLease{"sess-takeover": takeoverLease},
+		snapshot: &ClusterSessionSnapshot{SessionID: "sess-takeover", UserID: "user-1"},
+	}
+	inner.lease = takeoverLease // the fake's CAS state mirrors the map entry
+
+	wrapped := &markOrderDirectory{fakeSessionDirectory: inner}
+	node := clusterTestNode(t, wrapped)
+	wrapped.node = node
+
+	client, _, err := NewClient(ctx, node, noopTransport{}, JSONMarshaler{})
+	require.NoError(t, err)
+	client.ForceTestIDs("sess-local", "user-1", "client-local")
+
+	snapshot, resumed, err := node.resumeRemoteSession(ctx, client, "sess-takeover", "user-1")
+	require.NoError(t, err)
+	require.True(t, resumed)
+	require.NotNil(t, snapshot)
+	require.Equal(t, []bool{true}, wrapped.casMarks,
+		"the takeover CAS must begin with the recentClaims mark already in place — a mark made only after the CAS leaves the self-audit's preemption gap (the observed mid-import orphan release)")
+	require.Equal(t, "node-a", inner.lease.NodeID, "the CAS must have moved the lease to this node")
+}

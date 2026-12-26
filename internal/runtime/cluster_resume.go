@@ -125,6 +125,18 @@ func (n *Node) resumeRemoteSession(ctx context.Context, client *Client, sessionI
 	// the end of the takeover branch (including the KD-K30 dead-node bypass),
 	// both the old remote attachment and this one may be live.
 	dualActivationStart := time.Now()
+	// S1M-11: mark the ownership win BEFORE the CAS script runs. The script
+	// atomically joins the owner set next to the lease write, so marking here
+	// guarantees the recentClaims guard covers every instant the owner-set
+	// member is visible — a mark made only after the CAS leaves a preemption
+	// gap (script returned, mark not yet written) in which a concurrent
+	// self-audit enumerates the member, misses the guard and releases the
+	// mid-import session's state out from under the takeover (the takeover
+	// race family observed exactly this: orphan release → lease-version
+	// mismatch Evict → rollback CAS lost → resume refused). A lost CAS leaves
+	// a stale mark that ages out in DefaultSelfAuditMinAge — harmless: it
+	// only delays that session's orphan-auditability by one cycle.
+	n.markRecentClaim(sessionID)
 	claimed, err := directory.CompareAndSwapSessionLease(ctx, lease, desired, 0)
 	if err != nil {
 		return nil, false, err
@@ -135,9 +147,6 @@ func (n *Node) resumeRemoteSession(ctx context.Context, client *Client, sessionI
 		}
 		return nil, false, DisconnectStale
 	}
-	// S1M-11: the takeover CAS won before the hub import — mark it so this
-	// node's self-audit never treats the mid-import session as an orphan.
-	n.markRecentClaim(sessionID)
 
 	if lease.NodeID != "" && lease.IncarnationID != "" && (lease.NodeID != n.ClusterNodeID() || lease.IncarnationID != n.ClusterIncarnationID()) {
 		// Same nodeID with a strictly newer node epoch (PR-KA-D10 §1.3, the
