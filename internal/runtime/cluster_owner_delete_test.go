@@ -161,10 +161,13 @@ func TestNode_DeleteClusterSessionState_CASDeleteMissingLease(t *testing.T) {
 }
 
 // TestClusterRepairer_OnLeave_CASDeleteKeepsTakenOverLease verifies the #14
-// fix on the membership path: between the lease SCAN and the OnLeave deletes,
-// a live node took one of the dead incarnation's sessions over (resume CAS).
-// The taken-over lease must survive; only the lease still naming the dead
-// incarnation is deleted.
+// fix on the death-cleanup path (S1M-11 conversion of the old immediate
+// OnLeave test): between the T0 record and the phase-3 release sweep, a live
+// node took one of the dead incarnation's sessions over (resume CAS). The
+// taken-over lease must survive every owner-exact sweep; only the lease
+// still naming the dead incarnation is released, and the FINAL state equals
+// the old immediate-delete semantics (final-state consistency, owner-exact,
+// idempotent).
 func TestClusterRepairer_OnLeave_CASDeleteKeepsTakenOverLease(t *testing.T) {
 	ctx := context.Background()
 	directory := newMembershipFakeDirectory()
@@ -181,10 +184,7 @@ func TestClusterRepairer_OnLeave_CASDeleteKeepsTakenOverLease(t *testing.T) {
 		UserID: "U2", LeaseVersion: 5,
 	})
 
-	repairer := NewClusterRepairer(nil, directory, nil, ClusterRepairerConfig{
-		NodeID:        "node-self",
-		IncarnationID: "inc-self",
-	}).(*clusterRepairer)
+	repairer := NewClusterRepairer(nil, directory, nil, cleanupTestConfig("node-self", "inc-self", nil)).(*clusterRepairer)
 
 	// First beat primes the alive set.
 	require.NoError(t, repairer.membershipOnce(ctx))
@@ -197,14 +197,18 @@ func TestClusterRepairer_OnLeave_CASDeleteKeepsTakenOverLease(t *testing.T) {
 		SessionID: "sess-taken", NodeID: "node-c", IncarnationID: "inc-c",
 		UserID: "U2", LeaseVersion: 6,
 	}
+	directory.leaveOwnerLocked("node-b", "inc-b", "sess-taken")
+	directory.joinOwnerLocked("node-c", "inc-c", "sess-taken")
 	directory.mu.Unlock()
 
 	require.NoError(t, repairer.membershipOnce(ctx))
 
+	waitForCleanupCompletion(t, directory, []string{"sess-gone"}, "node-b", "inc-b")
+
 	assert.False(t, directory.hasSessionLease("sess-gone"),
-		"the lease still naming the dead incarnation must be deleted")
+		"the lease still naming the dead incarnation must be released")
 	assert.True(t, directory.hasSessionLease("sess-taken"),
-		"the taken-over lease must survive the stale OnLeave snapshot")
+		"the taken-over lease must survive the stale sweep snapshot")
 	assert.Equal(t, []string{"sess-gone"}, directory.deletedSessions)
 	assert.Contains(t, directory.removedUsers, userSessionEntry{userID: "U1", sessionID: "sess-gone"})
 	assert.NotContains(t, directory.removedUsers, userSessionEntry{userID: "U2", sessionID: "sess-taken"},

@@ -169,9 +169,39 @@ func TestSim_LocalDetachAttach(t *testing.T) {
 	require.Empty(t, w.Dir.DeletedSessionLeases())
 }
 
-// TestSim_DeadNodeOnLeave (§5.5): once A's node lease is gone, the second
-// membership beat (the first only primes the alive set) fires OnLeave and
-// invalidates A's session fencing, so B can claim sess-1 with CAS(nil).
+// simCleanupRepairer builds a deterministic cleanup repairer over the world's
+// directory: the injected clock switches the repairer into event-driven mode
+// (one inline step per membership beat, no goroutines, no real sleeps), and
+// the windows are sim-scale seconds instead of the 60s/10m production
+// defaults.
+func simCleanupRepairer(w *sim.World, nodeID, incarnationID string, presenceGrace, resumeWindow time.Duration) cluster.ClusterRepairer {
+	return runtime.NewClusterRepairer(nil, w.Dir, nil, runtime.ClusterRepairerConfig{
+		NodeID:              nodeID,
+		IncarnationID:       incarnationID,
+		Now:                 w.Clock.Now,
+		PresenceGrace:       presenceGrace,
+		CleanupResumeWindow: resumeWindow,
+	})
+}
+
+// putSimNodeLease registers a live node lease in the shared directory.
+func putSimNodeLease(t *testing.T, w *sim.World, nodeID, incarnationID string) {
+	t.Helper()
+	require.NoError(t, w.Dir.PutNodeLease(context.Background(), &cluster.ClusterNodeLease{
+		NodeID:        nodeID,
+		IncarnationID: incarnationID,
+		StartedAt:     w.Clock.Now(),
+		ExpiresAt:     w.Clock.Now().Add(time.Hour),
+	}, time.Hour))
+}
+
+// TestSim_DeadNodeOnLeave (§5.5, S1M-11): once A's node lease is gone and the
+// departure is confirmed, the executor records T0 WITHOUT deleting anything
+// (the dead owner's sessions stay resumable through the bypass), sweeps the
+// presence at T0+presence_grace, releases the fencing at T0+resume_window and
+// finalizes the record — and the whole cleanup traverses only A's owner set
+// (zero full-keyspace SCAN, design §7:738). Afterwards B can claim sess-1
+// with CAS(nil).
 func TestSim_DeadNodeOnLeave(t *testing.T) {
 	w := sim.NewWorld()
 	ctx := context.Background()
@@ -179,34 +209,51 @@ func TestSim_DeadNodeOnLeave(t *testing.T) {
 	_, err := w.AddClient(w.A, "sess-1", "user-1", "client-1")
 	require.NoError(t, err)
 	require.NoError(t, w.Dir.AddUserSession(ctx, "", "user-1", "sess-1", time.Hour))
+	putSimNodeLease(t, w, "node-a", "inc-a")
+	putSimNodeLease(t, w, "node-b", "inc-b")
 
-	// Both incarnations are alive in the Directory.
-	putNodeLease := func(nodeID, incarnationID string) {
-		require.NoError(t, w.Dir.PutNodeLease(ctx, &cluster.ClusterNodeLease{
-			NodeID:        nodeID,
-			IncarnationID: incarnationID,
-			StartedAt:     time.Now(),
-		}, time.Hour))
-	}
-	putNodeLease("node-a", "inc-a")
-	putNodeLease("node-b", "inc-b")
+	// The observer runs with the sim clock: beats are explicit steps.
+	repairer := simCleanupRepairer(w, "node-b", "inc-b", 30*time.Second, 60*time.Second)
 
 	// First beat only primes the alive set.
-	require.NoError(t, runtime.SimMembershipOnce(w.RepairerB, ctx))
+	require.NoError(t, runtime.SimMembershipOnce(repairer, ctx))
 	requireLease(t, w, "sess-1", "node-a", "inc-a", 1)
+	require.NoError(t, w.Clock.Advance(time.Second))
 
-	// A dies; the next beat fires OnLeave and deletes A's session fencing.
+	// A dies; the next beat confirms the departure and records T0 — record
+	// first, no deletion: the dead owner's session is still resumable.
 	w.Dir.DeleteNodeLease("node-a", "inc-a")
-	require.NoError(t, runtime.SimMembershipOnce(w.RepairerB, ctx))
+	require.NoError(t, runtime.SimMembershipOnce(repairer, ctx))
+	requireLease(t, w, "sess-1", "node-a", "inc-a", 1)
+	_, _, recordExists := w.Dir.CleanupState("node-a", "inc-a")
+	require.True(t, recordExists, "T0 must write the cleanup record before any deletion")
+
+	// T0 + presence_grace: the presence segment runs, phase 1 recorded; the
+	// fencing still stands.
+	require.NoError(t, w.Clock.Advance(31*time.Second))
+	require.NoError(t, runtime.SimMembershipOnce(repairer, ctx))
+	requireLease(t, w, "sess-1", "node-a", "inc-a", 1)
+	_, phase, _ := w.Dir.CleanupState("node-a", "inc-a")
+	require.Equal(t, cluster.CleanupPhasePresenceSwept, phase)
+
+	// T0 + resume_window: the release segment empties the owner set and the
+	// advance finalizes (owner set + record deleted).
+	require.NoError(t, w.Clock.Advance(31*time.Second))
+	require.NoError(t, runtime.SimMembershipOnce(repairer, ctx))
 
 	lease, err := w.Dir.GetSessionLease(ctx, "sess-1")
 	require.NoError(t, err)
-	require.Nil(t, lease, "OnLeave invalidates the dead incarnation's fencing")
+	require.Nil(t, lease, "the release segment invalidates the dead incarnation's fencing")
 	sessions, err := w.Dir.ListUserSessions(ctx, "", "user-1")
 	require.NoError(t, err)
-	require.Empty(t, sessions, "DeleteSessionLease syncs the user index")
+	require.Empty(t, sessions, "the release syncs the user index")
+	require.Empty(t, w.Dir.OwnerSessions("node-a", "inc-a"), "the owner set is gone")
+	_, _, recordExists = w.Dir.CleanupState("node-a", "inc-a")
+	require.False(t, recordExists, "the cleanup record is finalized away")
+	require.Zero(t, w.Dir.SessionLeaseScanCount(),
+		"the cleanup must traverse only the dead owner set (zero full SCANs)")
 
-	// B may claim the session immediately — no 600s TTL wait.
+	// B may claim the session — no TTL wait beyond the resume window.
 	ok, err := w.Dir.CompareAndSwapSessionLease(ctx, nil, &cluster.ClusterSessionLease{
 		SessionID:     "sess-1",
 		NodeID:        "node-b",
@@ -214,8 +261,194 @@ func TestSim_DeadNodeOnLeave(t *testing.T) {
 		LeaseVersion:  1,
 	}, time.Hour)
 	require.NoError(t, err)
-	require.True(t, ok, "CAS(nil) succeeds after OnLeave")
+	require.True(t, ok, "CAS(nil) succeeds after the cleanup")
 	requireLease(t, w, "sess-1", "node-b", "inc-b", 2)
+
+	// Further beats fire nothing: the cleanup is done.
+	require.NoError(t, runtime.SimMembershipOnce(repairer, ctx))
+	requireLease(t, w, "sess-1", "node-b", "inc-b", 2)
+}
+
+// TestSim_CleanupRelaySegments (design §7:739): the first executor
+// interrupts IN EACH SEGMENT — the lock is released, the record is kept — and
+// a second executor continues from the recorded phase. The final state is
+// identical to a single uninterrupted cleanup.
+func TestSim_CleanupRelaySegments(t *testing.T) {
+	w := sim.NewWorld()
+	ctx := context.Background()
+
+	_, err := w.AddClient(w.A, "sess-relay", "user-relay", "client-relay")
+	require.NoError(t, err)
+	require.NoError(t, w.Dir.AddUserSession(ctx, "", "user-relay", "sess-relay", time.Hour))
+	putSimNodeLease(t, w, "node-a", "inc-a")
+	putSimNodeLease(t, w, "node-b", "inc-b")
+
+	// Two executors over the shared directory: node-b starts the cleanup,
+	// node-c (identity-only repairer) takes the relay over.
+	first := simCleanupRepairer(w, "node-b", "inc-b", 30*time.Second, 60*time.Second)
+	second := simCleanupRepairer(w, "node-c", "inc-c", 30*time.Second, 60*time.Second)
+
+	// Both prime their alive view while node-a is alive.
+	require.NoError(t, runtime.SimMembershipOnce(first, ctx))
+	require.NoError(t, runtime.SimMembershipOnce(second, ctx))
+	require.NoError(t, w.Clock.Advance(time.Second))
+
+	// node-a dies; the first executor records T0 and completes the presence
+	// segment (one beat per step, clock-driven).
+	w.Dir.DeleteNodeLease("node-a", "inc-a")
+	require.NoError(t, runtime.SimMembershipOnce(first, ctx))
+	require.NoError(t, w.Clock.Advance(31*time.Second))
+	require.NoError(t, runtime.SimMembershipOnce(first, ctx))
+	_, phase, _ := w.Dir.CleanupState("node-a", "inc-a")
+	require.Equal(t, cluster.CleanupPhasePresenceSwept, phase)
+
+	// The first executor dies: its execution lock is dropped, the record
+	// stays (the production counterpart is the 300s lock expiry).
+	w.Dir.ReleaseCleanupLock("node-a", "inc-a")
+
+	// The second executor's beat picks the record up and waits out the
+	// resume window; its next beat (past the window) finishes.
+	require.NoError(t, runtime.SimMembershipOnce(second, ctx))
+	require.NoError(t, w.Clock.Advance(31*time.Second))
+	require.NoError(t, runtime.SimMembershipOnce(second, ctx))
+
+	lease, err := w.Dir.GetSessionLease(ctx, "sess-relay")
+	require.NoError(t, err)
+	require.Nil(t, lease, "the relay must release the dead incarnation's fencing")
+	require.Empty(t, w.Dir.OwnerSessions("node-a", "inc-a"))
+	sessions, err := w.Dir.ListUserSessions(ctx, "", "user-relay")
+	require.NoError(t, err)
+	require.Empty(t, sessions, "the relayed release syncs the user index")
+	_, _, recordExists := w.Dir.CleanupState("node-a", "inc-a")
+	require.False(t, recordExists, "the relay finalizes the cleanup record")
+	require.Zero(t, w.Dir.SessionLeaseScanCount())
+}
+
+// TestSim_StableWindowBlocksOnLeave (design §7:738 — a 30s Redis outage
+// simulated by the injectable error observation must produce zero OnLeave):
+// while the directory error is younger than the node lease TTL, no cleanup
+// record is written and no session touched; once the error ages past the
+// window, the pending departure proceeds.
+func TestSim_StableWindowBlocksOnLeave(t *testing.T) {
+	w := sim.NewWorld()
+	ctx := context.Background()
+
+	_, err := w.AddClient(w.A, "sess-window", "user-window", "client-window")
+	require.NoError(t, err)
+	putSimNodeLease(t, w, "node-a", "inc-a")
+	putSimNodeLease(t, w, "node-b", "inc-b")
+
+	repairer := simCleanupRepairer(w, "node-b", "inc-b", 30*time.Second, 60*time.Second)
+	require.NoError(t, runtime.SimMembershipOnce(repairer, ctx))
+	require.NoError(t, w.Clock.Advance(time.Second))
+
+	w.Dir.DeleteNodeLease("node-a", "inc-a")
+	// A fresh directory error (1s old) blocks the OnLeave: zero cleanup.
+	w.Dir.RecordRedisError(w.Clock.Now().Add(-time.Second))
+	require.NoError(t, runtime.SimMembershipOnce(repairer, ctx))
+	requireLease(t, w, "sess-window", "node-a", "inc-a", 1)
+	_, _, recordExists := w.Dir.CleanupState("node-a", "inc-a")
+	require.False(t, recordExists, "the stable window must block the T0 record")
+
+	// The error ages past the node lease TTL (20s): the pending departure
+	// proceeds on the next beat.
+	w.Dir.RecordRedisError(w.Clock.Now().Add(-2 * runtime.DefaultNodeLeaseTTL))
+	require.NoError(t, runtime.SimMembershipOnce(repairer, ctx))
+	_, _, recordExists = w.Dir.CleanupState("node-a", "inc-a")
+	require.True(t, recordExists, "an error older than the stable window must let T0 land")
+	requireLease(t, w, "sess-window", "node-a", "inc-a", 1)
+}
+
+// TestSim_LostEvictSelfAuditFences (design §7:740): the takeover Evict is
+// trimmed from the command-bus inbox, so A keeps serving a session the
+// Directory already gave to B. The node self-audit (S1M-11 §3) is the bottom
+// line: within one reconcile pass A's stale attachment is fenced (3502) and
+// the new owner's lease stays intact.
+func TestSim_LostEvictSelfAuditFences(t *testing.T) {
+	w := sim.NewWorld()
+	ctx := context.Background()
+
+	aClient, err := w.AddClient(w.A, "sess-evict", "user-evict", "client-evict")
+	require.NoError(t, err)
+
+	w.Bus.DropNext() // the takeover Evict to A vanishes
+	bClient, err := w.NewResumeClient(w.B)
+	require.NoError(t, err)
+	_, resumed, err := runtime.SimResumeRemoteSession(w.B, ctx, bClient, "sess-evict", "user-evict")
+	require.NoError(t, err)
+	require.True(t, resumed)
+	requireLease(t, w, "sess-evict", "node-b", "inc-b", 2)
+	require.Equal(t, session.SessionAttached, aClient.State(),
+		"the Evict never arrived: A's stale attachment is still up")
+
+	// A's self-audit: the session is in A's hub, missing from A's owner set,
+	// and the lease names B — fence locally. The registration-age floor is
+	// disabled for the scenario (the production default is 30s).
+	repairer := runtime.NewClusterRepairer(w.A, w.Dir, nil, runtime.ClusterRepairerConfig{
+		NodeID:          "node-a",
+		IncarnationID:   "inc-a",
+		Now:             w.Clock.Now,
+		SelfAuditMinAge: -1,
+	})
+	require.NoError(t, runtime.SimSelfAuditOnce(repairer, ctx))
+
+	require.Equal(t, session.SessionClosed, aClient.State(),
+		"the self-audit must fence the stale attachment (3502)")
+	require.Nil(t, w.A.Hub().LookupSession("sess-evict"), "the fenced session leaves A's hub")
+	requireLease(t, w, "sess-evict", "node-b", "inc-b", 2)
+	require.Empty(t, w.Dir.DeletedSessionLeases(),
+		"the self-audit must never unbind the new owner's lease")
+
+	// B attaches the resumed session: the single Attached copy.
+	require.NoError(t, w.AttachResumed(w.B, bClient, "sess-evict", "user-evict", "client-evict"))
+	require.Equal(t, 1, attachedCount(w, "sess-evict"))
+}
+
+// TestSim_SelfAuditReleasesOrphans (design §3.2 orphan branch): an owner-set
+// member this node owns without a local hub session is an orphan — released
+// owner-exactly; a member the hub holds is not, and a mid-import session
+// (recently claimed) is skipped.
+func TestSim_SelfAuditReleasesOrphans(t *testing.T) {
+	w := sim.NewWorld()
+	ctx := context.Background()
+
+	// A live local session (its owner-set membership exists — the audit must
+	// not touch it) and a directory-side orphan nobody serves locally.
+	_, err := w.AddClient(w.A, "sess-live", "user-live", "client-live")
+	require.NoError(t, err)
+	orphanLease := &cluster.ClusterSessionLease{
+		SessionID: "sess-orphan", NodeID: "node-a", IncarnationID: "inc-a",
+		UserID: "user-orphan", Namespace: "", LeaseVersion: 1,
+	}
+	claimed, _, err := w.Dir.ClaimSessionState(ctx, orphanLease,
+		&cluster.ClusterSessionSnapshot{SessionID: "sess-orphan"}, time.Hour)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	require.NoError(t, w.Dir.AddUserSession(ctx, "", "user-orphan", "sess-orphan", time.Hour))
+	require.Contains(t, w.Dir.OwnerSessions("node-a", "inc-a"), "sess-orphan")
+
+	// The audit must not touch the live session and must release the orphan.
+	repairer := runtime.NewClusterRepairer(w.A, w.Dir, nil, runtime.ClusterRepairerConfig{
+		NodeID:          "node-a",
+		IncarnationID:   "inc-a",
+		Now:             w.Clock.Now,
+		SelfAuditMinAge: -1,
+	})
+	require.NoError(t, runtime.SimSelfAuditOnce(repairer, ctx))
+
+	require.NotContains(t, w.Dir.OwnerSessions("node-a", "inc-a"), "sess-orphan",
+		"the orphan's owner-set member must be released")
+	lease, err := w.Dir.GetSessionLease(ctx, "sess-orphan")
+	require.NoError(t, err)
+	require.Nil(t, lease, "the orphan's lease must be released")
+	sessions, err := w.Dir.ListUserSessions(ctx, "", "user-orphan")
+	require.NoError(t, err)
+	require.Empty(t, sessions, "the orphan's user index entry must go")
+	require.Contains(t, w.Dir.OwnerSessions("node-a", "inc-a"), "sess-live",
+		"the live local session must stay owned")
+	liveLease, err := w.Dir.GetSessionLease(ctx, "sess-live")
+	require.NoError(t, err)
+	require.NotNil(t, liveLease, "the live local session's lease must stay intact")
 }
 
 // TestSim_CasNilOnlyOneWins (§5.6): two nodes race CAS(nil) for the same

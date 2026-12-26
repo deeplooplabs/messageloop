@@ -38,3 +38,14 @@ func SimMembershipOnce(repairer ClusterRepairer, ctx context.Context) error {
 	}
 	return r.membershipOnce(ctx)
 }
+
+// SimSelfAuditOnce runs one self-audit pass of the cluster repairer (S1M-11
+// §3), so simulator scenarios can drive the owner-set vs hub reconciliation
+// deterministically instead of waiting on the reconcile ticker.
+func SimSelfAuditOnce(repairer ClusterRepairer, ctx context.Context) error {
+	r, ok := repairer.(*clusterRepairer)
+	if !ok {
+		return errors.New("sim self-audit: repairer does not run self-audits")
+	}
+	return r.selfAudit(ctx)
+}

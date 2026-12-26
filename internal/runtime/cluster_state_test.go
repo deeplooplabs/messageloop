@@ -445,22 +445,85 @@ func (d *togglingLeaseDirectory) setFail(fail bool) {
 
 // TestClusterNodeLeaseManager_RenewEscalationThreshold pins the escalation
 // horizon: the Warn→Error upgrade starts after a consecutive-failure streak
-// spanning one lease TTL (defaults 90s/30s → 3), with a floor of 1.
+// spanning one lease TTL (S1M-11 defaults 20s / TTL/4 = 5s → 4), with a
+// floor of 1. An unset renewal interval derives from the TTL.
 func TestClusterNodeLeaseManager_RenewEscalationThreshold(t *testing.T) {
 	defaults := &clusterNodeLeaseManager{config: ClusterNodeLeaseManagerConfig{}}
-	require.Equal(t, 3, defaults.renewEscalationThreshold(),
-		"default TTL 90s / interval 30s must escalate after 3 consecutive failures")
+	require.Equal(t, 4, defaults.renewEscalationThreshold(),
+		"default TTL 20s / derived interval TTL/4 = 5s must escalate after 4 consecutive failures")
 
 	tight := &clusterNodeLeaseManager{config: ClusterNodeLeaseManagerConfig{
 		TTL: 200 * time.Millisecond, RenewInterval: 50 * time.Millisecond,
 	}}
 	require.Equal(t, 4, tight.renewEscalationThreshold())
 
+	// The S1M-11 derivation: an unset renewal interval is TTL/4.
+	derived := NewClusterNodeLeaseManager(&fakeSessionDirectory{}, ClusterNodeLeaseManagerConfig{
+		NodeID: "node-a", IncarnationID: "inc-a", TTL: 8 * time.Second,
+	}).(*clusterNodeLeaseManager)
+	require.Equal(t, 2*time.Second, derived.config.RenewInterval,
+		"an unset renewal interval must derive from the lease TTL (TTL/4)")
+
 	inverted := &clusterNodeLeaseManager{config: ClusterNodeLeaseManagerConfig{
 		TTL: 10 * time.Millisecond, RenewInterval: 100 * time.Millisecond,
 	}}
 	require.Equal(t, 1, inverted.renewEscalationThreshold(),
 		"an interval longer than the TTL must escalate from the first failure")
+}
+
+// TestClusterNodeLeaseManager_DefaultTTL pins the S1M-11 detection defaults
+// (design §3.3:278): lease TTL 20s, renewal at TTL/4 (5s) when unset.
+func TestClusterNodeLeaseManager_DefaultTTL(t *testing.T) {
+	require.Equal(t, 20*time.Second, DefaultNodeLeaseTTL)
+	manager := NewClusterNodeLeaseManager(&fakeSessionDirectory{}, ClusterNodeLeaseManagerConfig{
+		NodeID: "node-a", IncarnationID: "inc-a",
+	}).(*clusterNodeLeaseManager)
+	require.Equal(t, 20*time.Second, manager.config.TTL)
+	require.Equal(t, 5*time.Second, manager.config.RenewInterval)
+}
+
+// TestClusterNodeLeaseManager_RenewalTouchesOwnerSet pins the S1M-11 renewal
+// side effect: every successful renewal refreshes the TTL of the node's owner
+// session set (OwnerSessionSetRefresher), best-effort — a missing set or a
+// failing refresh never fails the renewal.
+func TestClusterNodeLeaseManager_RenewalTouchesOwnerSet(t *testing.T) {
+	directory := &ownerSetTouchingDirectory{fakeSessionDirectory: &fakeSessionDirectory{}}
+	manager := NewClusterNodeLeaseManager(directory, ClusterNodeLeaseManagerConfig{
+		NodeID:        "node-a",
+		IncarnationID: "inc-a",
+		TTL:           time.Second,
+		RenewInterval: 10 * time.Millisecond,
+	}).(*clusterNodeLeaseManager)
+	require.NoError(t, manager.Start(context.Background()))
+	t.Cleanup(func() { _ = manager.Shutdown(context.Background()) })
+
+	require.Eventually(t, func() bool {
+		directory.mu.Lock()
+		defer directory.mu.Unlock()
+		return directory.touches >= 2
+	}, 2*time.Second, 5*time.Millisecond, "every renewal must touch the owner session set")
+	require.Equal(t, "node-a", directory.lastOwner, "the touch must carry this node's identity")
+	require.Equal(t, "inc-a", directory.lastInc, "the touch must carry this incarnation's identity")
+}
+
+// ownerSetTouchingDirectory records TouchOwnerSessions calls (the
+// OwnerSessionSetRefresher extension) for the renewal side-effect test.
+type ownerSetTouchingDirectory struct {
+	*fakeSessionDirectory
+
+	mu        sync.Mutex
+	touches   int
+	lastOwner string
+	lastInc   string
+}
+
+func (d *ownerSetTouchingDirectory) TouchOwnerSessions(_ context.Context, nodeID, incarnationID string, _ time.Duration) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.touches++
+	d.lastOwner = nodeID
+	d.lastInc = incarnationID
+	return nil
 }
 
 // TestClusterNodeLeaseManager_RenewalFailureMetricsAndEscalation verifies the

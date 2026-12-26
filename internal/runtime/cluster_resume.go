@@ -105,6 +105,9 @@ func (n *Node) resumeRemoteSession(ctx context.Context, client *Client, sessionI
 		}
 		return nil, false, DisconnectStale
 	}
+	// S1M-11: the takeover CAS won before the hub import — mark it so this
+	// node's self-audit never treats the mid-import session as an orphan.
+	n.markRecentClaim(sessionID)
 
 	if lease.NodeID != "" && lease.IncarnationID != "" && (lease.NodeID != n.ClusterNodeID() || lease.IncarnationID != n.ClusterIncarnationID()) {
 		// Same nodeID with a strictly newer node epoch (PR-KA-D10 §1.3, the

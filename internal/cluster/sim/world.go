@@ -42,6 +42,9 @@ func NewWorld() *World {
 		Dir:   NewDirectory(),
 		Bus:   NewBus(),
 	}
+	// The directory takes timestamps (cleanup records, lock deadlines) from
+	// the scenario clock, so cleanup windows advance deterministically.
+	world.Dir.SetClock(world.Clock)
 	world.A, world.RepairerA = world.newNode("node-a", "inc-a")
 	world.B, world.RepairerB = world.newNode("node-b", "inc-b")
 	return world

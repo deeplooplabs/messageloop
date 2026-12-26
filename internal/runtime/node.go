@@ -61,6 +61,10 @@ type Node struct {
 	// NewNode defaults it to DefaultResumeWindow; cmd wiring overrides it via
 	// SetResumeWindow. 0 disables the detached expiry timer.
 	resumeWindow time.Duration
+	// recentClaims tracks session IDs whose lease ownership this node
+	// incarnation recently won (S1M-11): the self-audit's orphan branch skips
+	// them, so a mid-import session is never mistaken for an orphan.
+	recentClaims *recentClaims
 	healthCheck  func(context.Context) error
 	// occupancy tracking (B2/S1M-03): the per-(channel, session) applied-gen
 	// dedup table moved onto the subject Session (Session.AdvanceOccupancyGen,
@@ -112,6 +116,7 @@ func NewNode(cfg *config.Server) *Node {
 		presence:     NewMemoryPresenceStore(),
 		requireAuth:  cfg != nil && cfg.RequireAuth,
 		resumeWindow: DefaultResumeWindow,
+		recentClaims: newRecentClaims(),
 	}
 	if cfg != nil {
 		node.serverNamespace = cfg.Namespace
@@ -965,6 +970,25 @@ func (n *Node) SetResumeWindow(window time.Duration) {
 	n.resumeWindow = window
 }
 
+// markRecentClaim records one session lease ownership win (claim, CAS or
+// takeover CAS) for the self-audit's orphan guard (S1M-11): a session this
+// node recently won is mid-import, never an orphan.
+func (n *Node) markRecentClaim(sessionID string) {
+	if n.recentClaims == nil {
+		return
+	}
+	n.recentClaims.mark(sessionID, time.Now(), DefaultSelfAuditMinAge)
+}
+
+// recentlyClaimed reports whether the session won lease ownership inside the
+// self-audit's registration-age floor (S1M-11 orphan guard).
+func (n *Node) recentlyClaimed(sessionID string) bool {
+	if n.recentClaims == nil {
+		return false
+	}
+	return n.recentClaims.contains(sessionID, time.Now(), DefaultSelfAuditMinAge)
+}
+
 // MaxMessageSize returns the max inbound message size in bytes.
 // A configured value of 0 means "use the default", so DefaultMaxMessageSize
 // (64KB) is applied; both WebSocket and gRPC transports read through this
@@ -1629,6 +1653,30 @@ func (n *Node) onSyntheticLeave(ctx context.Context, ch, sessionID string) {
 			Info:    &clientpb.PresenceInfo{SessionId: sessionID},
 		},
 	})
+}
+
+// cleanupDeadSessionPresence removes one dead incarnation's presence on ch
+// and synthesizes the leave event (three-phase death cleanup phase 2,
+// S1M-11, design §3.2:207). The channel gates mirror the live presence paths
+// (shouldTrackPresence: no wildcards, policy-presence on, non-ephemeral —
+// the cleanup phase skips ephemeral subscriptions before calling here), so
+// channels that never tracked the member emit nothing. The store removal is
+// the same presenceRemoveScript the unsubscribe path uses.
+func (n *Node) cleanupDeadSessionPresence(ctx context.Context, ch, sessionID string) {
+	if sessionID == "" || ch == "" {
+		return
+	}
+	if !n.shouldTrackPresence(ch, false) {
+		return
+	}
+	if err := n.presence.Remove(ctx, ch, sessionID); err != nil {
+		log.WarnContext(ctx, "failed to remove a dead session's presence", err,
+			"channel", ch, "session", sessionID)
+		if n.metrics != nil {
+			n.metrics.PresenceFailures.WithLabelValues("store").Inc()
+		}
+	}
+	n.onSyntheticLeave(ctx, ch, sessionID)
 }
 
 // deliverPresenceEvent fans a presence event out to every session covered by

@@ -5,6 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/lynxland/x/log"
@@ -17,14 +21,102 @@ import (
 type redisSessionDirectory struct {
 	client redis.UniversalClient
 	opts   *Options
+	// errors is the stable-window error tracker (S1M-11); it records the wall
+	// time of every network/timeout-class error the client observes. It is
+	// only nil on struct-literal constructions in tests, where
+	// LastRedisErrorAt reports "no error observed".
+	errors *redisErrorTracker
+	// executorToken is the fallback cleanup-executor identity (SessionStateCleaner
+	// lock holder) for callers that pass no context identity.
+	executorMu    sync.Mutex
+	executorToken string
 }
 
-// NewSessionDirectory returns a Redis-backed SessionDirectory.
+// NewSessionDirectory returns a Redis-backed SessionDirectory. The client is
+// instrumented with the stable-window error hook (RedisErrorObserver,
+// S1M-11): every directory operation's failure age feeds the OnLeave cleanup
+// gate.
 func NewSessionDirectory(cfg config.RedisConfig) cluster.SessionDirectory {
 	opts := NewOptions(cfg)
+	tracker := &redisErrorTracker{}
+	client := newRedisClient(opts)
+	client.AddHook(redisErrorHook{tracker: tracker})
 	return &redisSessionDirectory{
-		client: newRedisClient(opts),
+		client: client,
 		opts:   opts,
+		errors: tracker,
+	}
+}
+
+// redisErrorTracker records the most recent backend error time (S1M-11
+// stable window, design §3.3:281). redis.Nil is a missing-key reply, not a
+// failure signal, and never records.
+type redisErrorTracker struct {
+	mu    sync.Mutex
+	last  time.Time
+	known bool
+}
+
+// benignRedisError reports backend replies that are not failure signals:
+// redis.Nil (a missing key) and capability-negotiation rejections (e.g.
+// go-redis's CLIENT MAINT_NOTIFICATIONS probe against servers without the
+// subcommand — the client falls back, nothing failed). Everything else —
+// network, timeout, readonly-during-failover — feeds the stable window.
+func benignRedisError(err error) bool {
+	if err == nil || errors.Is(err, redis.Nil) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "unknown command") ||
+		strings.Contains(msg, "unknown subcommand")
+}
+
+func (t *redisErrorTracker) record(err error) {
+	if benignRedisError(err) {
+		return
+	}
+	t.mu.Lock()
+	t.last = time.Now()
+	t.known = true
+	t.mu.Unlock()
+}
+
+// LastRedisErrorAt implements RedisErrorObserver (S1M-11 stable window).
+func (d *redisSessionDirectory) LastRedisErrorAt() (time.Time, bool) {
+	if d.errors == nil {
+		return time.Time{}, false
+	}
+	d.errors.mu.Lock()
+	defer d.errors.mu.Unlock()
+	return d.errors.last, d.errors.known
+}
+
+// redisErrorHook pipes every client command outcome into the tracker.
+type redisErrorHook struct {
+	tracker *redisErrorTracker
+}
+
+func (h redisErrorHook) DialHook(next redis.DialHook) redis.DialHook {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := next(ctx, network, addr)
+		h.tracker.record(err)
+		return conn, err
+	}
+}
+
+func (h redisErrorHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		err := next(ctx, cmd)
+		h.tracker.record(err)
+		return err
+	}
+}
+
+func (h redisErrorHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		err := next(ctx, cmds)
+		h.tracker.record(err)
+		return err
 	}
 }
 
@@ -127,6 +219,25 @@ func (d *redisSessionDirectory) ownerSessionsKey(nodeID, incarnationID string) s
 func (d *redisSessionDirectory) sessionOffsetsKey(sessionID string) string {
 	return d.opts.ClusterPrefix + "session:offsets:" + sessionID
 }
+
+// cleanupStateKey is the three-phase death cleanup's state record of one dead
+// node incarnation (S1M-11, design §3.2:202): a HASH of detected_at (unix
+// milliseconds) and phase. The executor's relay resumes from the recorded
+// phase after the previous executor died with its lock.
+func (d *redisSessionDirectory) cleanupStateKey(nodeID, incarnationID string) string {
+	return fmt.Sprintf("%scleanup:%s:%s", d.opts.ClusterPrefix, nodeID, incarnationID)
+}
+
+// cleanupLockKey is the cleanup's execution lock (SET NX PX 300000): exactly
+// one member of the cluster executes a dead incarnation's cleanup at a time.
+func (d *redisSessionDirectory) cleanupLockKey(nodeID, incarnationID string) string {
+	return d.cleanupStateKey(nodeID, incarnationID) + ":lock"
+}
+
+// cleanupLockTTL mirrors the design's execution lock (SET NX PX 300000): an
+// executor that dies mid-segment releases its claim after five minutes, and
+// the next member resumes from the recorded phase.
+const cleanupLockTTL = 300 * time.Second
 
 func (d *redisSessionDirectory) PutNodeLease(ctx context.Context, lease *cluster.ClusterNodeLease, ttl time.Duration) error {
 	if lease == nil || lease.NodeID == "" || lease.IncarnationID == "" {
@@ -929,6 +1040,288 @@ func (d *redisSessionDirectory) listLeaseJSON(ctx context.Context, prefix string
 	return blobs, nil
 }
 
+// tryBeginSessionCleanupScript claims the executor role of one dead
+// incarnation's three-phase cleanup in one atomic step (S1M-11, design
+// §3.2:202-210):
+//
+// KEYS[1] = cleanup state record (HASH), KEYS[2] = execution lock,
+// KEYS[3] = owner_sessions(dead incarnation).
+// ARGV[1] = now in unix milliseconds, ARGV[2] = lock TTL in milliseconds,
+// ARGV[3] = executor identity (CleanupExecutorID).
+//
+// A lock held by another executor refuses with {0, 0, -2} (CleanupPhaseBusy);
+// the holder's own re-claim refreshes the lock and proceeds. The winner then
+// re-reads an existing record ({1, detected_at, phase}) — the relay path —
+// or, record-first (T0), creates one at phase 0 when the dead incarnation
+// still owns an owner set ({1, now, 0}); with neither record nor owner set
+// there is nothing to clean ({0, 0, -1}, CleanupPhaseDone, lock released).
+// Like every multi-key script, standalone keeps the keys un-tagged while
+// Cluster mode resolves them through the shared {messageloop} slot.
+var tryBeginSessionCleanupScript = redis.NewScript(`
+local lock = redis.call('GET', KEYS[2])
+if lock then
+  if lock ~= ARGV[3] then
+    return {0, 0, -2}
+  end
+  redis.call('PEXPIRE', KEYS[2], ARGV[2])
+else
+  redis.call('SET', KEYS[2], ARGV[3], 'PX', ARGV[2])
+end
+local detected = redis.call('HGET', KEYS[1], 'detected_at')
+if detected then
+  local phase = tonumber(redis.call('HGET', KEYS[1], 'phase')) or 0
+  return {1, tonumber(detected), phase}
+end
+if redis.call('EXISTS', KEYS[3]) == 0 then
+  redis.call('DEL', KEYS[2])
+  return {0, 0, -1}
+end
+redis.call('HSET', KEYS[1], 'detected_at', ARGV[1], 'phase', 0)
+return {1, tonumber(ARGV[1]), 0}
+`)
+
+// advanceSessionCleanupScript commits one completed cleanup segment in one
+// atomic step (S1M-11): the detected_at compare is the cross-executor
+// concurrency token — a mismatch means another executor restarted the
+// cleanup, nothing is written and the record's own state is returned. On a
+// match the phase moves forward (monotonic) and the lock is renewed; reaching
+// the release phase with an empty owner set finalizes inside the same step
+// (owner set, record and lock all deleted; {-1, 0} = CleanupPhaseDone).
+//
+// KEYS[1] = cleanup state record, KEYS[2] = execution lock, KEYS[3] =
+// owner_sessions(dead incarnation).
+// ARGV[1] = the record's detected_at (unix ms, the CAS token), ARGV[2] = the
+// completed phase, ARGV[3] = lock TTL in milliseconds.
+var advanceSessionCleanupScript = redis.NewScript(`
+local detected = redis.call('HGET', KEYS[1], 'detected_at')
+if not detected then
+  return {-1, 0}
+end
+if detected ~= ARGV[1] then
+  local phase = tonumber(redis.call('HGET', KEYS[1], 'phase')) or 0
+  return {phase, redis.call('SCARD', KEYS[3])}
+end
+local remaining = redis.call('SCARD', KEYS[3])
+local phase = tonumber(ARGV[2])
+if phase >= 2 and remaining == 0 then
+  redis.call('DEL', KEYS[3], KEYS[1], KEYS[2])
+  return {-1, 0}
+end
+local current = tonumber(redis.call('HGET', KEYS[1], 'phase')) or 0
+if phase > current then
+  redis.call('HSET', KEYS[1], 'phase', phase)
+  current = phase
+end
+if redis.call('EXISTS', KEYS[2]) == 1 then
+  redis.call('PEXPIRE', KEYS[2], ARGV[3])
+end
+return {current, remaining}
+`)
+
+// cleanupScriptResult decodes the {flag, detected_at, phase} / {next,
+// remaining} reply shape of the cleanup scripts.
+func cleanupScriptResult(raw any, length int) ([]int64, error) {
+	values, ok := raw.([]interface{})
+	if !ok || len(values) != length {
+		return nil, fmt.Errorf("unexpected cleanup script result %T %v", raw, raw)
+	}
+	out := make([]int64, len(values))
+	for i, value := range values {
+		number, ok := value.(int64)
+		if !ok {
+			return nil, fmt.Errorf("unexpected cleanup script result element %d: %T %v", i, value, value)
+		}
+		out[i] = number
+	}
+	return out, nil
+}
+
+// cleanupDetectedAt converts the record's unix-millisecond timestamp.
+func cleanupDetectedAt(millis int64) time.Time {
+	if millis <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(millis)
+}
+
+// TryBeginSessionCleanup claims the executor role of a dead incarnation's
+// cleanup (SessionStateCleaner, S1M-11). See tryBeginSessionCleanupScript for
+// the atomic core: a held lock reports CleanupPhaseBusy, a finished cleanup
+// (no record, no owner set) reports CleanupPhaseDone, and the winner receives
+// the recorded (or freshly written, record-first) state.
+func (d *redisSessionDirectory) TryBeginSessionCleanup(ctx context.Context, nodeID, incarnationID string) (bool, time.Time, int, error) {
+	if nodeID == "" || incarnationID == "" {
+		return false, time.Time{}, cluster.CleanupPhaseBusy, nil
+	}
+	executorID := cluster.CleanupExecutorID(ctx)
+	if executorID == "" {
+		// No context identity (tests calling the directory directly): the
+		// instance token keeps the lock holder-aware.
+		d.executorMu.Lock()
+		if d.executorToken == "" {
+			d.executorToken = strconv.FormatInt(time.Now().UnixNano(), 36)
+		}
+		executorID = d.executorToken
+		d.executorMu.Unlock()
+	}
+	raw, err := tryBeginSessionCleanupScript.Run(ctx, d.client,
+		[]string{
+			d.cleanupStateKey(nodeID, incarnationID),
+			d.cleanupLockKey(nodeID, incarnationID),
+			d.ownerSessionsKey(nodeID, incarnationID),
+		},
+		strconv.FormatInt(time.Now().UnixMilli(), 10),
+		strconv.FormatInt(cleanupLockTTL.Milliseconds(), 10),
+		executorID,
+	).Result()
+	if err != nil {
+		return false, time.Time{}, 0, err
+	}
+	values, err := cleanupScriptResult(raw, 3)
+	if err != nil {
+		return false, time.Time{}, 0, err
+	}
+	if values[0] != 1 {
+		return false, time.Time{}, int(values[2]), nil
+	}
+	return true, cleanupDetectedAt(values[1]), int(values[2]), nil
+}
+
+// AdvanceSessionCleanup commits one completed cleanup segment
+// (SessionStateCleaner, S1M-11). See advanceSessionCleanupScript for the
+// atomic core: the detected_at CAS protects against a restarted record, and
+// the finalize (owner set + record + lock deleted) happens inside the same
+// step when the release phase lands on an empty owner set.
+func (d *redisSessionDirectory) AdvanceSessionCleanup(ctx context.Context, nodeID, incarnationID string, detectedAt time.Time, phase int) (int, int, error) {
+	if nodeID == "" || incarnationID == "" {
+		return cluster.CleanupPhaseDone, 0, nil
+	}
+	detectedMillis := int64(0)
+	if !detectedAt.IsZero() {
+		detectedMillis = detectedAt.UnixMilli()
+	}
+	raw, err := advanceSessionCleanupScript.Run(ctx, d.client,
+		[]string{
+			d.cleanupStateKey(nodeID, incarnationID),
+			d.cleanupLockKey(nodeID, incarnationID),
+			d.ownerSessionsKey(nodeID, incarnationID),
+		},
+		strconv.FormatInt(detectedMillis, 10),
+		strconv.Itoa(phase),
+		strconv.FormatInt(cleanupLockTTL.Milliseconds(), 10),
+	).Result()
+	if err != nil {
+		return 0, 0, err
+	}
+	values, err := cleanupScriptResult(raw, 2)
+	if err != nil {
+		return 0, 0, err
+	}
+	return int(values[0]), int(values[1]), nil
+}
+
+// ListOwnerSessions enumerates one owner session set with SSCAN
+// (OwnerSessionLister, S1M-11): the death cleanup and the node self-audit
+// traverse exactly their subject incarnation's set — never the whole lease
+// keyspace (design §7:738's zero-full-SCAN rule).
+func (d *redisSessionDirectory) ListOwnerSessions(ctx context.Context, nodeID, incarnationID string) ([]string, error) {
+	if nodeID == "" || incarnationID == "" {
+		return nil, nil
+	}
+	key := d.ownerSessionsKey(nodeID, incarnationID)
+	members := make([]string, 0)
+	var cursor uint64
+	for {
+		batch, next, err := d.client.SScan(ctx, key, cursor, "", ownerSessionsScanBatch).Result()
+		if err != nil {
+			return nil, err
+		}
+		members = append(members, batch...)
+		cursor = next
+		if cursor == 0 {
+			break
+		}
+	}
+	return members, nil
+}
+
+// ownerSessionsScanBatch is the SSCAN COUNT of the owner-set enumeration
+// (design §3.2:207: SSCAN 1000/批).
+const ownerSessionsScanBatch = 1000
+
+// releaseSessionStatesBatch is the pipeline batch of the phase-3 release
+// sweep (design §3.2:208: pipeline 100).
+const releaseSessionStatesBatch = 100
+
+// ReleaseSessionStates releases many sessions' cluster state in pipeline
+// batches of 100 (SessionStateBatchReleaser, S1M-11): each entry runs the
+// same owner-exact releaseSessionStateScript as ReleaseSessionState, so the
+// compare and the delete stay atomic per session while the round trips drop
+// to sessions/100.
+func (d *redisSessionDirectory) ReleaseSessionStates(ctx context.Context, leases []*cluster.ClusterSessionLease, expectedOwner cluster.ClusterNodeProjection) ([]bool, error) {
+	results := make([]bool, len(leases))
+	if expectedOwner.NodeID == "" || expectedOwner.IncarnationID == "" {
+		return results, nil
+	}
+	for start := 0; start < len(leases); start += releaseSessionStatesBatch {
+		end := start + releaseSessionStatesBatch
+		if end > len(leases) {
+			end = len(leases)
+		}
+		chunk := leases[start:end]
+		// Script.Eval (not Run) inside the pipeline, same reasoning as the
+		// claim path: Run's EVALSHA-then-fallback dance cannot observe a
+		// NOSCRIPT reply from a queued command before Exec.
+		pipe := d.client.TxPipeline()
+		cmds := make([]*redis.Cmd, len(chunk))
+		for i, lease := range chunk {
+			sessionID := ""
+			userID := ""
+			if lease != nil {
+				sessionID, userID = lease.SessionID, lease.UserID
+			}
+			ownerSetKey := d.ownerSessionsKey(expectedOwner.NodeID, expectedOwner.IncarnationID)
+			userSetKey := ownerSetKey
+			if userID != "" {
+				userSetKey = d.userSessionsKey(lease.Namespace, userID)
+			}
+			cmds[i] = releaseSessionStateScript.Eval(ctx, pipe,
+				[]string{
+					d.sessionLeaseKey(sessionID),
+					d.sessionSnapshotKey(sessionID),
+					d.sessionOffsetsKey(sessionID),
+					ownerSetKey,
+					userSetKey,
+				},
+				expectedOwner.NodeID, expectedOwner.IncarnationID, sessionID)
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			return nil, err
+		}
+		for i, cmd := range cmds {
+			if released, err := cmd.Int(); err == nil && released == 1 {
+				results[start+i] = true
+			}
+		}
+	}
+	return results, nil
+}
+
+// TouchOwnerSessions refreshes the TTL of one owner session set
+// (OwnerSessionSetRefresher, S1M-11): the node lease renewal keeps the
+// cleanup-failure backstop horizon (24h) aligned with the renewal liveness
+// instead of the last ownership write. A missing set is a no-op (Redis EXPIRE
+// returns false without error).
+func (d *redisSessionDirectory) TouchOwnerSessions(ctx context.Context, nodeID, incarnationID string, ttl time.Duration) error {
+	if nodeID == "" || incarnationID == "" {
+		return nil
+	}
+	if ttl <= 0 {
+		ttl = defaultClusterOwnerSessionsTTL
+	}
+	return d.client.Expire(ctx, d.ownerSessionsKey(nodeID, incarnationID), ttl).Err()
+}
+
 // syncUserIndex maintains the user→sessions index for one lease write. The
 // lease itself has already been written or deleted; index maintenance is
 // best-effort — a failure only warns, because the index is a hint (never
@@ -961,3 +1354,8 @@ var _ cluster.NodeEpochAllocator = (*redisSessionDirectory)(nil)
 var _ cluster.SessionLeaseVersionAllocator = (*redisSessionDirectory)(nil)
 var _ cluster.SessionStateClaimer = (*redisSessionDirectory)(nil)
 var _ cluster.SessionStateReleaser = (*redisSessionDirectory)(nil)
+var _ cluster.SessionStateCleaner = (*redisSessionDirectory)(nil)
+var _ cluster.OwnerSessionLister = (*redisSessionDirectory)(nil)
+var _ cluster.SessionStateBatchReleaser = (*redisSessionDirectory)(nil)
+var _ cluster.OwnerSessionSetRefresher = (*redisSessionDirectory)(nil)
+var _ cluster.RedisErrorObserver = (*redisSessionDirectory)(nil)

@@ -193,6 +193,152 @@ type ClusterNodeLeaseLister interface {
 	ListNodeLeases(ctx context.Context) ([]*ClusterNodeLease, error)
 }
 
+// Cleanup phases of the three-phase dead-node cleanup (S1M-11, design §3.2
+// 节点死亡清理三段式). The cleanup record starts at CleanupPhaseDetected (T0:
+// death confirmed, record written, nothing deleted yet — the dead owner's
+// sessions are already resumable through the dead-owner bypass), advances to
+// CleanupPhasePresenceSwept (presence removed + synthetic leaves emitted at
+// T0+presence_grace) and finishes with CleanupPhaseReleased (sessions released
+// at T0+resume_window, owner set / record / lock deleted).
+const (
+	CleanupPhaseDetected = 0
+	// CleanupPhasePresenceSwept marks the presence segment as completed.
+	CleanupPhasePresenceSwept = 1
+	// CleanupPhaseReleased marks the release segment as completed; once the
+	// owner set is empty the same advance finalizes the cleanup.
+	CleanupPhaseReleased = 2
+)
+
+// Sentinel phases reported by SessionStateCleaner.TryBeginSessionCleanup
+// when it did NOT grant the executor role.
+const (
+	// CleanupPhaseDone reports the cleanup is finished: the owner set key,
+	// the record and the lock are gone (or never existed — nothing to clean).
+	// The caller drops its pending entry.
+	CleanupPhaseDone = -1
+	// CleanupPhaseBusy reports another executor holds the execution lock.
+	CleanupPhaseBusy = -2
+)
+
+// SessionStateCleaner is the optional SessionDirectory extension for the
+// three-phase dead-node cleanup (S1M-11, design §3.2): the record + execution
+// lock bookkeeping every executor of a dead incarnation's cleanup needs.
+// Wired by type assertion like the other optional extensions; the invariants
+// the interface carries are: record-first (T0 writes the record before any
+// deletion), owner-exact and idempotent segment actions, and cross-executor
+// relay (a new executor resumes from the recorded phase).
+//
+// The executor identity travels on the context (CleanupExecutorContext): the
+// implementations key the execution lock by it, so an executor re-claiming
+// mid-cleanup refreshes its own hold while a competitor is refused with
+// CleanupPhaseBusy. The Redis implementation falls back to a per-directory
+// instance token when the context carries none.
+//
+// The Redis implementation scripts the lock + record transitions (one atomic
+// script per call, same {messageloop} slot as the owner sets); the sim mirrors
+// them in memory; a noop directory returns zero values (no cleanup can ever
+// begin without a remote state to clean).
+type SessionStateCleaner interface {
+	// TryBeginSessionCleanup claims the executor role for nodeID:incarnationID.
+	// It acquires the execution lock (SET NX PX 300000) and reads — creating it
+	// first when absent — the cleanup record. began=true hands the caller the
+	// role together with the recorded state (detectedAt, phase) to resume from;
+	// the caller must keep re-claiming on every iteration, which both refreshes
+	// the lock and re-reads the record. began=false reports the role is not
+	// available, with phase telling why: CleanupPhaseBusy (another executor
+	// holds the lock) or CleanupPhaseDone (no record and no owner set exist —
+	// nothing to clean, the caller may drop its pending entry).
+	TryBeginSessionCleanup(ctx context.Context, nodeID, incarnationID string) (began bool, detectedAt time.Time, phase int, err error)
+	// AdvanceSessionCleanup commits the completion of phase's segment work.
+	// The detectedAt argument is the record's own timestamp: a mismatch means
+	// another executor restarted the cleanup — nothing is written and the
+	// record's own state is returned so the caller re-syncs. On a match the
+	// implementation writes phase into the record, refreshes the lock, and
+	// returns the phase to run next plus the number of sessions still owned by
+	// the dead incarnation. Reaching CleanupPhaseReleased with an empty owner
+	// set finalizes the cleanup inside the same atomic step (owner set key,
+	// record and lock deleted) and returns CleanupPhaseDone.
+	AdvanceSessionCleanup(ctx context.Context, nodeID, incarnationID string, detectedAt time.Time, phase int) (next int, remaining int, err error)
+}
+
+// cleanupExecutorKeyType is the context key of the cleanup executor identity
+// (SessionStateCleaner's execution-lock holder).
+type cleanupExecutorKeyType struct{}
+
+// CleanupExecutorContext returns ctx carrying the executor identity the
+// SessionStateCleaner implementations key their execution lock with.
+func CleanupExecutorContext(ctx context.Context, executorID string) context.Context {
+	return context.WithValue(ctx, cleanupExecutorKeyType{}, executorID)
+}
+
+// CleanupExecutorID extracts the executor identity ("" when the context
+// carries none — the implementations then fall back to their instance-local
+// identity).
+func CleanupExecutorID(ctx context.Context) string {
+	if id, ok := ctx.Value(cleanupExecutorKeyType{}).(string); ok {
+		return id
+	}
+	return ""
+}
+
+// OwnerSessionLister enumerates the session IDs recorded in ONE owner session
+// set (S1M-11): dead-node cleanup and the node self-audit traverse exactly
+// their subject incarnation's set — never the whole lease keyspace. The Redis
+// implementation is SSCAN-based (1000-count batches); the sim mirrors from its
+// ownerSessions maps.
+type OwnerSessionLister interface {
+	// ListOwnerSessions returns the session IDs currently recorded for
+	// (nodeID, incarnationID). A set that vanished (cleanup finalized) returns
+	// an empty slice without error.
+	ListOwnerSessions(ctx context.Context, nodeID, incarnationID string) ([]string, error)
+}
+
+// SessionStateBatchReleaser is the optional bulk-release extension of
+// SessionStateReleaser (S1M-11, phase 3): a backend with a pipeline (Redis
+// TxPipeline over the release script, 100 sessions per round trip) implements
+// it so a dead incarnation's release sweep costs round trips proportional to
+// sessions/100 instead of sessions. Callers detect it by interface assertion
+// and fall back to per-session ReleaseSessionState (then the lease-only
+// deletes) when the directory does not implement it.
+type SessionStateBatchReleaser interface {
+	// ReleaseSessionStates releases every entry of leases with the owner-exact
+	// release semantics (SessionStateReleaser): a lease that is absent or
+	// still owned by expectedOwner is released whole (lease, snapshot,
+	// offsets, owner-set member, user-set member keyed by namespace/userID);
+	// a lease re-owned by a concurrent takeover is never touched. Each entry
+	// must be non-nil and carry SessionID; only SessionID, Namespace and
+	// UserID are read — the ownership compare happens server-side inside the
+	// script, so a stale caller-side lease blob cannot delete a new owner's
+	// state (an entry whose session is no longer owned by expectedOwner
+	// releases nothing and reports false). The returned booleans are
+	// positionally aligned with leases (true = released or already absent).
+	// An error fails the whole batch; the caller retries the sweep.
+	ReleaseSessionStates(ctx context.Context, leases []*ClusterSessionLease, expectedOwner ClusterNodeProjection) ([]bool, error)
+}
+
+// OwnerSessionSetRefresher refreshes the TTL of one owner session set
+// (S1M-11): the node lease renewal calls it alongside PutNodeLease so the
+// owner-set TTL horizon (the cleanup-failure backstop) tracks the renewal
+// liveness instead of the last ownership write. In-memory mirrors accept the
+// call as a no-op (their sets carry no TTL).
+type OwnerSessionSetRefresher interface {
+	// TouchOwnerSessions refreshes the TTL of (nodeID, incarnationID)'s owner
+	// session set to ttl. A set that does not exist is a no-op.
+	TouchOwnerSessions(ctx context.Context, nodeID, incarnationID string, ttl time.Duration) error
+}
+
+// RedisErrorObserver is the optional extension reporting the most recent
+// backend error the directory observed (S1M-11 stable window, design §3.3).
+// Only network/timeout-class errors count; redis.Nil (a missing key reply) is
+// explicitly not an error signal. The repairer consumes it to hold off OnLeave
+// cleanup until now − lastRedisErrorAt ≥ node_lease_ttl, so one slow Redis
+// failover cannot be misread as the whole cluster dying.
+type RedisErrorObserver interface {
+	// LastRedisErrorAt returns the wall time of the most recent backend error
+	// and whether any error was observed at all.
+	LastRedisErrorAt() (time.Time, bool)
+}
+
 // ClusterCommandType identifies a cluster control-plane command.
 type ClusterCommandType string
 

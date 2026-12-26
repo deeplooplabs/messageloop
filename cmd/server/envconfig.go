@@ -96,6 +96,11 @@ var envConfigKeys = []string{
 	"cluster.node_id",
 	"cluster.backend",
 	"cluster.resume_window",
+	"cluster.node_lease_ttl",
+	"cluster.membership_interval",
+	"cluster.reconcile_interval",
+	"cluster.presence_grace",
+	"cluster.leave_rate",
 	"cluster.hmac_key",
 	"cluster.hmac_key_file",
 }

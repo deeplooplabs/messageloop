@@ -707,7 +707,9 @@ func requireClusterRedis(t *testing.T, db int) config.RedisConfig {
 
 // newClusterRedisTestNodeWithConfig builds a Redis-backed cluster node with
 // a caller-supplied server config (policy/ACL overrides for client survey).
-func newClusterRedisTestNodeWithConfig(t *testing.T, parent context.Context, redisCfg config.RedisConfig, nodeID string, cfg *config.Server) *runtime.Node {
+// The variadic mutators adjust the repairer config (S1M-11 death-cleanup
+// windows and lease TTL) without touching the standard call sites.
+func newClusterRedisTestNodeWithConfig(t *testing.T, parent context.Context, redisCfg config.RedisConfig, nodeID string, cfg *config.Server, repairerMutators ...func(*runtime.ClusterRepairerConfig)) *runtime.Node {
 	t.Helper()
 
 	node := runtime.NewNode(cfg)
@@ -731,7 +733,11 @@ func newClusterRedisTestNodeWithConfig(t *testing.T, parent context.Context, red
 		NodeID:        cluster.NodeID(),
 		IncarnationID: cluster.IncarnationID(),
 	})
-	clusterDeps.Repairer = runtime.NewClusterRepairer(node, clusterDeps.SessionDirectory, clusterDeps.QueryStore, runtime.ClusterRepairerConfig{Interval: 200 * time.Millisecond, MembershipInterval: 200 * time.Millisecond})
+	repairerConfig := runtime.ClusterRepairerConfig{Interval: 200 * time.Millisecond, MembershipInterval: 200 * time.Millisecond}
+	for _, mutate := range repairerMutators {
+		mutate(&repairerConfig)
+	}
+	clusterDeps.Repairer = runtime.NewClusterRepairer(node, clusterDeps.SessionDirectory, clusterDeps.QueryStore, repairerConfig)
 	clusterDeps.CommandBus.SetHandler(node.ClusterCommandHandler())
 
 	cluster, err = runtime.NewCluster(clusterpkg.ClusterOptions{
@@ -806,7 +812,7 @@ func integrationPresenceEventsOf(transport *integrationCapturingTransport) []*cl
 	var events []*clientpb.PresenceEvent
 	for _, data := range messages {
 		var out clientpb.OutboundMessage
-		if err := (shared.JSONMarshaler{}).Unmarshal(data, &out); err != nil {
+		if err := (runtime.JSONMarshaler{}).Unmarshal(data, &out); err != nil {
 			continue
 		}
 		if evt := out.GetPresenceEvent(); evt != nil {
@@ -825,7 +831,7 @@ func integrationPublicationCount(transport *integrationCapturingTransport) int {
 	count := 0
 	for _, data := range messages {
 		var out clientpb.OutboundMessage
-		if err := (shared.JSONMarshaler{}).Unmarshal(data, &out); err != nil {
+		if err := (runtime.JSONMarshaler{}).Unmarshal(data, &out); err != nil {
 			continue
 		}
 		if out.GetPublication() != nil {
@@ -1151,7 +1157,7 @@ func TestClusterRedis_ClaimReleaseCallerCutover(t *testing.T) {
 	nodeID, incarnationID := "node-s1m10", "inc-s1m10"
 	node := newPhaseAClusterNode(t, nodeID, incarnationID, directory, nil)
 
-	client, _, err := runtime.NewClient(ctx, node, simNoopTransport{}, shared.JSONMarshaler{})
+	client, _, err := runtime.NewClient(ctx, node, simNoopTransport{}, runtime.JSONMarshaler{})
 	require.NoError(t, err)
 	const sessionID = "sess-s1m10-cutover"
 	client.ForceTestIDs(sessionID, "user-s1m10", "client-s1m10")
@@ -1204,4 +1210,180 @@ func mustRedisExists(t *testing.T, client *redis.Client, ctx context.Context, ke
 	n, err := client.Exists(ctx, key).Result()
 	require.NoError(t, err)
 	return n
+}
+
+// clusterDeathCleanupTestDB isolates the S1M-11 three-phase death-cleanup
+// integration scenario from the other Redis-backed suites (10 scripts, 11
+// publish bench, 12 command bus, 13 takeover race, 14 phase-A/atomic, 15
+// cluster integration); the stock server exposes 16 databases, so the free
+// range below 9 is used.
+const clusterDeathCleanupTestDB = 8
+
+// TestClusterRedis_DeadNodeThreePhaseCleanup drives the full three-phase
+// death cleanup over real Redis (S1M-11 §6 integration): a real node's
+// renewals stop (process death) and its node lease vanishes; the surviving
+// node's executor records T0 (no deletion — the resumed client inside the
+// presence grace produces no synthetic leave), releases the unresumed
+// session at T0+resume_window (presence removed + synthetic leave observed,
+// user index synced) and finalizes the record and the owner set. Phase
+// idempotency: beats after the finalize change nothing.
+func TestClusterRedis_DeadNodeThreePhaseCleanup(t *testing.T) {
+	redisCfg := requireClusterRedis(t, clusterDeathCleanupTestDB)
+	parent := context.Background()
+	const (
+		grace   = 2 * time.Second
+		window  = 3 * time.Second
+		nodeAID = "death-a"
+		nodeBID = "death-b"
+	)
+
+	deathCtx, cancelDeath := context.WithCancel(parent)
+	defer cancelDeath()
+	// node-a runs with the standard beat period; node-b drives the cleanup
+	// with sim-scale grace/window so the three phases land inside the test.
+	nodeA := newClusterRedisTestNodeWithConfig(t, deathCtx, redisCfg, nodeAID, &config.Server{RequireAuth: true})
+	nodeB := newClusterRedisTestNodeWithConfig(t, parent, redisCfg, nodeBID, &config.Server{RequireAuth: true},
+		func(cfg *runtime.ClusterRepairerConfig) {
+			cfg.PresenceGrace = grace
+			cfg.CleanupResumeWindow = window
+		})
+	require.NoError(t, nodeA.AddProxy(&takeoverAuthProxy{userID: "race-user"}, "", session.SystemMethodAuthenticate))
+	require.NoError(t, nodeB.AddProxy(&takeoverAuthProxy{userID: "race-user"}, "", session.SystemMethodAuthenticate))
+
+	admin := redis.NewClient(&redis.Options{Addr: redisCfg.Addr, Password: redisCfg.Password, DB: redisCfg.DB})
+	t.Cleanup(func() { _ = admin.Close() })
+	nodePrefix := redisbroker.NewOptions(redisCfg).ClusterNodePrefix
+	leaseKeyA := nodePrefix + nodeAID + ":" + nodeA.ClusterIncarnationID()
+	cleanupKey := redisbroker.NewOptions(redisCfg).ClusterPrefix + "cleanup:" + nodeAID + ":" + nodeA.ClusterIncarnationID()
+	ownerSetA := redisbroker.NewOptions(redisCfg).ClusterPrefix + "owner:" + nodeAID + ":" + nodeA.ClusterIncarnationID() + ":sessions"
+
+	channel := takeoverRaceNamespace + ":death-room"
+	goneChannel := takeoverRaceNamespace + ":death-gone"
+
+	// The doomed session (never resumes) and the resuming session, both on
+	// node-a; an observer on node-b watches both channels' presence.
+	goneTransport := newTakeoverTransport(false)
+	goneClient, closeGone := connectRaceClient(t, parent, nodeA, goneTransport, runtime.JSONMarshaler{}, "", "death-gone")
+	defer func() { _ = closeGone() }()
+	subscribeRaceClient(t, parent, goneClient, goneChannel)
+
+	resumeTransport := newTakeoverTransport(false)
+	resumeClient, closeResume := connectRaceClient(t, parent, nodeA, resumeTransport, runtime.JSONMarshaler{}, "", "death-resume")
+	defer func() { _ = closeResume() }()
+	resumeSessionID := resumeClient.SessionID()
+	subscribeRaceClient(t, parent, resumeClient, channel)
+
+	obsTransport := newTakeoverTransport(false)
+	obsClient, closeObs := connectRaceClient(t, parent, nodeB, obsTransport, runtime.JSONMarshaler{}, "", "death-obs")
+	defer func() { _ = closeObs() }()
+	subscribeRaceClient(t, parent, obsClient, channel)
+	subscribeRaceClient(t, parent, obsClient, goneChannel)
+
+	// Both sessions are registered with node-a's fencing.
+	require.Eventually(t, func() bool {
+		lease, err := nodeB.SessionDirectory().GetSessionLease(parent, resumeSessionID)
+		return err == nil && lease != nil && lease.NodeID == nodeAID
+	}, 5*time.Second, 20*time.Millisecond, "the doomed sessions must be registered on node-a")
+	ownerMembers, err := admin.SMembers(parent, ownerSetA).Result()
+	require.NoError(t, err)
+	require.Contains(t, ownerMembers, resumeSessionID)
+	require.Contains(t, ownerMembers, goneClient.SessionID())
+
+	// --- node-a dies: renewals stop, the lease key is gone ---
+	cancelDeath()
+	require.NoError(t, admin.Del(parent, leaseKeyA).Err())
+
+	// --- T0 + resume inside the presence grace: no synthetic leave ---
+	_, closeResumed := connectRaceClientWithRecovery(t, parent, nodeB, newTakeoverTransport(false),
+		runtime.JSONMarshaler{}, resumeSessionID, "death-resume2", "")
+	defer func() { _ = closeResumed() }()
+	requireLeaseOnNode(t, parent, nodeB, resumeSessionID, nodeBID, "the session must resume on node-b inside the grace")
+
+	// --- T0 + presence_grace: the unresumed session's presence is removed
+	// with a synthetic leave; the resumed session is skipped owner-exactly ---
+	require.Eventually(t, func() bool {
+		for _, data := range obsTransport.messagesSnapshot() {
+			outbound := &clientpb.OutboundMessage{}
+			if (runtime.JSONMarshaler{}).Unmarshal(data, outbound) != nil {
+				continue
+			}
+			event := outbound.GetPresenceEvent()
+			if event != nil && event.GetInfo().GetSessionId() == goneClient.SessionID() &&
+				event.GetAction() == runtime.PresenceActionLeave {
+				return true
+			}
+		}
+		return false
+	}, 10*time.Second, 50*time.Millisecond, "the unresumed session must produce a synthetic leave after the grace")
+
+	// The resumed session never produces a leave (owner-exact skip) and its
+	// presence stays.
+	for _, data := range obsTransport.messagesSnapshot() {
+		outbound := &clientpb.OutboundMessage{}
+		if (runtime.JSONMarshaler{}).Unmarshal(data, outbound) != nil {
+			continue
+		}
+		event := outbound.GetPresenceEvent()
+		if event != nil && event.GetInfo().GetSessionId() == resumeSessionID {
+			require.NotEqual(t, runtime.PresenceActionLeave, event.GetAction(),
+				"the resumed session must not observe a synthetic leave")
+		}
+	}
+	present, err := nodeB.Presence(parent, channel)
+	require.NoError(t, err)
+	require.Contains(t, present, resumeSessionID, "the resumed session's presence must survive the grace")
+	require.NotContains(t, present, goneClient.SessionID(), "the unresumed session's presence must be removed")
+
+	// --- T0 + resume_window: the unresumed session is released whole; the
+	// owner set and the cleanup record are finalized away; the resumed
+	// session's fencing stays intact ---
+	require.Eventually(t, func() bool {
+		lease, err := nodeB.SessionDirectory().GetSessionLease(parent, goneClient.SessionID())
+		return err == nil && lease == nil
+	}, 10*time.Second, 50*time.Millisecond,
+		"the unresumed session must be released at T0+resume_window")
+	require.Eventually(t, func() bool {
+		members, err := admin.SMembers(parent, ownerSetA).Result()
+		if err != nil {
+			return false
+		}
+		return len(members) == 0
+	}, 10*time.Second, 50*time.Millisecond, "node-a's owner set must be drained")
+	require.Eventually(t, func() bool {
+		return mustRedisExists(t, admin, parent, cleanupKey) == 0
+	}, 10*time.Second, 50*time.Millisecond, "the cleanup record must be finalized away")
+
+	resumedLease, err := nodeB.SessionDirectory().GetSessionLease(parent, resumeSessionID)
+	require.NoError(t, err)
+	require.NotNil(t, resumedLease, "the resumed session's fencing must survive the cleanup")
+	require.Equal(t, nodeBID, resumedLease.NodeID)
+	_, err = admin.SMembers(parent, ownerSetA).Result()
+	require.NoError(t, err)
+
+	// The user index entries of the released session are gone.
+	userEntries, err := nodeB.SessionDirectory().ListUserSessions(parent, takeoverRaceNamespace, "race-user")
+	require.NoError(t, err)
+	require.NotContains(t, userEntries, goneClient.SessionID(),
+		"the release must sync the user index")
+	require.Contains(t, userEntries, resumeSessionID, "the resumed session's index entry must stay")
+
+	// --- Phase idempotency: further membership beats change nothing ---
+	require.Eventually(t, func() bool {
+		return mustRedisExists(t, admin, parent, cleanupKey) == 0
+	}, 5*time.Second, 50*time.Millisecond)
+	requireLeaseOnNode(t, parent, nodeB, resumeSessionID, nodeBID, "the resumed fencing is untouched after finalize")
+	presentAfter, err := nodeB.Presence(parent, channel)
+	require.NoError(t, err)
+	require.Contains(t, presentAfter, resumeSessionID)
+	require.NotContains(t, presentAfter, goneClient.SessionID())
+}
+
+// requireLeaseOnNode polls the directory until sessionID's lease names
+// (nodeID, incarnationID of node).
+func requireLeaseOnNode(t *testing.T, ctx context.Context, node *runtime.Node, sessionID, nodeID, message string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		lease, err := node.SessionDirectory().GetSessionLease(ctx, sessionID)
+		return err == nil && lease != nil && lease.NodeID == nodeID
+	}, 10*time.Second, 20*time.Millisecond, message)
 }

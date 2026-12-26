@@ -508,3 +508,167 @@ func TestKeyPrefixUpgradeWindow_EpochKeyRename(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, leases, "the retired generation's session lease must be invisible to the new SCAN")
 }
+
+// scriptsTestExists counts the keys matching key (0 or 1) for the script
+// tests' key-lifecycle assertions.
+func scriptsTestExists(t *testing.T, admin *redis.Client, ctx context.Context, key string) int64 {
+	t.Helper()
+	n, err := admin.Exists(ctx, key).Result()
+	require.NoError(t, err)
+	return n
+}
+
+// TestSessionDirectory_CleanupCoordinator drives the three-phase death
+// cleanup's record + execution lock scripts against real Redis (S1M-11,
+// design §3.2:202-210): a holder-aware lock (a competitor is refused, the
+// holder's re-claim refreshes), the record-first T0, the detected_at-CAS
+// advance, and the atomic finalize (owner set + record + lock) when the
+// release phase lands on an empty owner set. Also pins ListOwnerSessions
+// (SSCAN enumeration of ONE owner set), the batch release and the owner-set
+// TTL refresh (OwnerSessionSetRefresher).
+func TestSessionDirectory_CleanupCoordinator(t *testing.T) {
+	redisCfg, admin := requireScriptsRedis(t)
+	ctx := context.Background()
+	directory := NewSessionDirectory(redisCfg).(*redisSessionDirectory)
+	t.Cleanup(func() { _ = directory.Shutdown(ctx) })
+
+	const (
+		deadNode = "node-dead"
+		deadInc  = "inc-dead"
+	)
+	ownerSet := directory.ownerSessionsKey(deadNode, deadInc)
+	recordKey := directory.cleanupStateKey(deadNode, deadInc)
+	lockKey := directory.cleanupLockKey(deadNode, deadInc)
+	executor1 := cluster.CleanupExecutorContext(ctx, "executor-1")
+	executor2 := cluster.CleanupExecutorContext(ctx, "executor-2")
+
+	// Seed two sessions owned by the dead incarnation (claim joins the owner
+	// set); one also joins a user index so the batch release can be checked.
+	for i, id := range []string{"sess-dead-1", "sess-dead-2"} {
+		lease := scriptsTestLease(id, deadNode, deadInc, uint64(i+1), "user-dead")
+		claimed, _, err := directory.ClaimSessionState(ctx, lease,
+			&cluster.ClusterSessionSnapshot{SessionID: id}, time.Hour)
+		require.NoError(t, err)
+		require.True(t, claimed)
+	}
+	ids, err := directory.ListOwnerSessions(ctx, deadNode, deadInc)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"sess-dead-1", "sess-dead-2"}, ids,
+		"the owner-set enumeration (SSCAN) must list exactly the dead incarnation's sessions")
+
+	// T0: the first executor claims the role record-first; the record and the
+	// lock exist, and nothing else was touched.
+	began, detectedAt, phase, err := directory.TryBeginSessionCleanup(executor1, deadNode, deadInc)
+	require.NoError(t, err)
+	require.True(t, began)
+	require.Equal(t, cluster.CleanupPhaseDetected, phase)
+	require.WithinDuration(t, time.Now(), detectedAt, 5*time.Second)
+	require.Equal(t, int64(1), scriptsTestExists(t, admin, ctx, recordKey), "T0 writes the record")
+	require.Equal(t, int64(1), scriptsTestExists(t, admin, ctx, lockKey), "the execution lock is held")
+
+	// A competitor is refused; the holder's re-claim refreshes and re-reads.
+	began, _, _, err = directory.TryBeginSessionCleanup(executor2, deadNode, deadInc)
+	require.NoError(t, err)
+	require.False(t, began)
+	began, reDetected, rePhase, err := directory.TryBeginSessionCleanup(executor1, deadNode, deadInc)
+	require.NoError(t, err)
+	require.True(t, began, "the holder's re-claim must refresh its own lock")
+	require.Equal(t, detectedAt, reDetected, "the recorded T0 is unchanged")
+	require.Equal(t, cluster.CleanupPhaseDetected, rePhase)
+	ttl, err := admin.TTL(ctx, lockKey).Result()
+	require.NoError(t, err)
+	require.Greater(t, ttl, 4*time.Minute, "the re-claim must refresh the lock TTL")
+
+	// Phase 1 commit: presence segment recorded; the owner set still holds
+	// both sessions.
+	next, remaining, err := directory.AdvanceSessionCleanup(executor1, deadNode, deadInc, detectedAt, cluster.CleanupPhasePresenceSwept)
+	require.NoError(t, err)
+	require.Equal(t, cluster.CleanupPhasePresenceSwept, next)
+	require.Equal(t, 2, remaining)
+	storedPhase, err := admin.HGet(ctx, recordKey, "phase").Result()
+	require.NoError(t, err)
+	require.Equal(t, "1", storedPhase)
+
+	// A detected_at mismatch (another executor restarted the record) writes
+	// nothing and reports the record's own state.
+	restartedAt := detectedAt.Add(-time.Minute)
+	next, remaining, err = directory.AdvanceSessionCleanup(executor2, deadNode, deadInc, restartedAt, cluster.CleanupPhaseReleased)
+	require.NoError(t, err)
+	require.Equal(t, cluster.CleanupPhasePresenceSwept, next, "a mismatching detected_at must not advance the record")
+	require.Equal(t, 2, remaining)
+
+	// Phase 3: release both sessions through the batch face; the drained
+	// owner set lets the release-phase advance finalize in the same atomic
+	// step (owner set, record and lock all deleted).
+	leases := []*cluster.ClusterSessionLease{
+		{SessionID: "sess-dead-1", Namespace: "dev", UserID: "user-dead"},
+		{SessionID: "sess-dead-2", Namespace: "dev", UserID: "user-dead"},
+	}
+	released, err := directory.ReleaseSessionStates(ctx, leases,
+		cluster.ClusterNodeProjection{NodeID: deadNode, IncarnationID: deadInc})
+	require.NoError(t, err)
+	require.Equal(t, []bool{true, true}, released, "both sessions are owner-exactly released")
+	ownerMembers, err := admin.SMembers(ctx, ownerSet).Result()
+	require.NoError(t, err)
+	require.Empty(t, ownerMembers, "the owner-set members went with the releases")
+	userMembers, err := admin.SMembers(ctx, directory.userSessionsKey("dev", "user-dead")).Result()
+	require.NoError(t, err)
+	require.Empty(t, userMembers, "the user-set members went with the releases")
+
+	next, remaining, err = directory.AdvanceSessionCleanup(executor1, deadNode, deadInc, detectedAt, cluster.CleanupPhaseReleased)
+	require.NoError(t, err)
+	require.Equal(t, cluster.CleanupPhaseDone, next, "an empty owner set finalizes the cleanup")
+	require.Equal(t, 0, remaining)
+	require.Zero(t, scriptsTestExists(t, admin, ctx, recordKey), "the record is finalized away")
+	require.Zero(t, scriptsTestExists(t, admin, ctx, lockKey), "the lock is released by the finalize")
+	require.Zero(t, scriptsTestExists(t, admin, ctx, ownerSet), "the owner set key is gone")
+
+	// Post-finalize: a new TryBegin reports done (nothing to clean), and a
+	// bare advance is an idempotent no-op.
+	began, _, phase, err = directory.TryBeginSessionCleanup(executor1, deadNode, deadInc)
+	require.NoError(t, err)
+	require.False(t, began)
+	require.Equal(t, cluster.CleanupPhaseDone, phase)
+	next, remaining, err = directory.AdvanceSessionCleanup(executor1, deadNode, deadInc, detectedAt, cluster.CleanupPhaseReleased)
+	require.NoError(t, err)
+	require.Equal(t, cluster.CleanupPhaseDone, next)
+	require.Equal(t, 0, remaining)
+}
+
+// TestSessionDirectory_CleanupNothingToClean pins the TryBegin refusal when
+// a departed incarnation left no owner set: no record is created and the
+// role is not granted (CleanupPhaseDone).
+func TestSessionDirectory_CleanupNothingToClean(t *testing.T) {
+	redisCfg, _ := requireScriptsRedis(t)
+	ctx := context.Background()
+	directory := NewSessionDirectory(redisCfg).(*redisSessionDirectory)
+	t.Cleanup(func() { _ = directory.Shutdown(ctx) })
+
+	began, detectedAt, phase, err := directory.TryBeginSessionCleanup(
+		cluster.CleanupExecutorContext(ctx, "executor-1"), "node-empty", "inc-empty")
+	require.NoError(t, err)
+	require.False(t, began)
+	require.True(t, detectedAt.IsZero())
+	require.Equal(t, cluster.CleanupPhaseDone, phase)
+}
+
+// TestSessionDirectory_TouchOwnerSessions pins the OwnerSessionSetRefresher:
+// the node lease renewal refreshes the owner-set TTL (S1M-11); a missing set
+// is a no-op.
+func TestSessionDirectory_TouchOwnerSessions(t *testing.T) {
+	redisCfg, admin := requireScriptsRedis(t)
+	ctx := context.Background()
+	directory := NewSessionDirectory(redisCfg).(*redisSessionDirectory)
+	t.Cleanup(func() { _ = directory.Shutdown(ctx) })
+
+	ownerSet := directory.ownerSessionsKey("node-touch", "inc-touch")
+	require.NoError(t, admin.SAdd(ctx, ownerSet, "sess-touch").Err())
+	require.NoError(t, admin.PExpire(ctx, ownerSet, time.Minute).Err())
+	require.NoError(t, directory.TouchOwnerSessions(ctx, "node-touch", "inc-touch", defaultClusterOwnerSessionsTTL))
+	ttl, err := admin.TTL(ctx, ownerSet).Result()
+	require.NoError(t, err)
+	require.Greater(t, ttl, 23*time.Hour, "the refresh must move the TTL to the owner-set horizon")
+
+	// A missing set is a no-op, not an error.
+	require.NoError(t, directory.TouchOwnerSessions(ctx, "node-touch", "inc-missing", defaultClusterOwnerSessionsTTL))
+}

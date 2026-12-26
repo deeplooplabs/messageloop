@@ -229,6 +229,11 @@ func setupCluster(cfg *config.Config, node *runtime.Node, metrics *mlmetrics.Met
 		return cluster, nil
 	}
 
+	// The control-plane periods and windows (S1M-11, design §3.3 检测): every
+	// parsed key must reach the components — a key that parses but never
+	// reaches its constructor would silently run on the built-in default
+	// (the S1M-10 lesson). Validate already rejected unparsable values.
+	leaseTTL := clusterDurationOr(cfg.Cluster.NodeLeaseTTL, runtime.DefaultNodeLeaseTTL)
 	deps := runtime.ClusterDependencies{}
 	deps.SessionDirectory = redisbroker.NewSessionDirectory(cfg.Broker.Redis)
 
@@ -262,11 +267,19 @@ func setupCluster(cfg *config.Config, node *runtime.Node, metrics *mlmetrics.Met
 		runtime.ClusterNodeLeaseManagerConfig{
 			NodeID:        opts.NodeID,
 			IncarnationID: opts.IncarnationID,
+			TTL:           leaseTTL,
 		},
 	)
-	// One repairer drives projection republish, dead-projection reaping,
-	// user-index rebuild, and membership OnLeave (PR-KA-B4).
-	deps.Repairer = runtime.NewClusterRepairer(node, deps.SessionDirectory, deps.QueryStore, runtime.ClusterRepairerConfig{})
+	// One repairer drives projection republish, dead-projection reaping, the
+	// node self-audit, and membership OnLeave with the three-phase dead-node
+	// cleanup (PR-KA-B4 + S1M-11).
+	deps.Repairer = runtime.NewClusterRepairer(node, deps.SessionDirectory, deps.QueryStore, runtime.ClusterRepairerConfig{
+		Interval:           clusterDurationOr(cfg.Cluster.ReconcileInterval, runtime.DefaultReconcileInterval),
+		MembershipInterval: clusterDurationOr(cfg.Cluster.MembershipInterval, runtime.DefaultMembershipInterval),
+		NodeLeaseTTL:       leaseTTL,
+		PresenceGrace:      clusterDurationOr(cfg.Cluster.PresenceGrace, runtime.DefaultPresenceGrace),
+		LeaveRate:          clusterLeaveRateOr(cfg.Cluster.LeaveRate, runtime.DefaultLeaveRate),
+	})
 	deps.CommandBus.SetHandler(node.ClusterCommandHandler())
 	if metricsAware, ok := deps.CommandBus.(interface{ SetMetrics(*mlmetrics.Metrics) }); ok {
 		metricsAware.SetMetrics(metrics)
@@ -277,6 +290,29 @@ func setupCluster(cfg *config.Config, node *runtime.Node, metrics *mlmetrics.Met
 		return nil, fmt.Errorf("wire cluster: %w", err)
 	}
 	return cluster, nil
+}
+
+// clusterDurationOr parses one cluster duration key, falling back to the
+// runtime default when unset. Validate already rejected unparsable or
+// non-positive values, so a parse failure here (config mutated between
+// Validate and setup) keeps the safe default.
+func clusterDurationOr(raw string, fallback time.Duration) time.Duration {
+	if raw == "" {
+		return fallback
+	}
+	if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+		return d
+	}
+	return fallback
+}
+
+// clusterLeaveRateOr resolves the leave rate, falling back to the runtime
+// default when unset (0 — Validate allows only non-negative values).
+func clusterLeaveRateOr(rate, fallback int) int {
+	if rate <= 0 {
+		return fallback
+	}
+	return rate
 }
 
 // newBroker creates a Broker instance based on the broker type in config.

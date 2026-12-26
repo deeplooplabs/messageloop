@@ -188,7 +188,12 @@ type (
 	SessionStateCompareAndSwapper = cluster.SessionStateCompareAndSwapper
 	SessionStateClaimer           = cluster.SessionStateClaimer
 	SessionStateReleaser          = cluster.SessionStateReleaser
+	SessionStateCleaner           = cluster.SessionStateCleaner
 	SessionLeaseOwnerDeleter      = cluster.SessionLeaseOwnerDeleter
+	OwnerSessionLister            = cluster.OwnerSessionLister
+	SessionStateBatchReleaser     = cluster.SessionStateBatchReleaser
+	OwnerSessionSetRefresher      = cluster.OwnerSessionSetRefresher
+	RedisErrorObserver            = cluster.RedisErrorObserver
 	NodeEpochAllocator            = cluster.NodeEpochAllocator
 	MemoryNodeEpochAllocator      = cluster.MemoryNodeEpochAllocator
 )
@@ -210,6 +215,16 @@ const (
 	ClusterCommandStatusFailed            = cluster.ClusterCommandStatusFailed
 	ClusterCommandStatusInProgress        = cluster.ClusterCommandStatusInProgress
 	ClusterCommandStatusUnknownFinalState = cluster.ClusterCommandStatusUnknownFinalState
+)
+
+// Three-phase death cleanup phases and the TryBegin refusal sentinels
+// (S1M-11, SessionStateCleaner).
+const (
+	CleanupPhaseDetected      = cluster.CleanupPhaseDetected
+	CleanupPhasePresenceSwept = cluster.CleanupPhasePresenceSwept
+	CleanupPhaseReleased      = cluster.CleanupPhaseReleased
+	CleanupPhaseDone          = cluster.CleanupPhaseDone
+	CleanupPhaseBusy          = cluster.CleanupPhaseBusy
 )
 
 var (

@@ -1068,3 +1068,69 @@ func TestValidate_ClusterResumeWindow(t *testing.T) {
 	cfg.Cluster.ResumeWindow = "garbage"
 	assert.ErrorContains(t, cfg.Validate(), "invalid duration for cluster.resume_window")
 }
+
+// S1M-11 (design §3.3 检测 / §3.2 自审): the control-plane period and window
+// keys parse as durations and must be positive; leave_rate is a non-negative
+// int. Omitted keys keep the runtime defaults.
+func TestValidate_ClusterControlPlanePeriods(t *testing.T) {
+	base := func() *Config {
+		return &Config{
+			Transport: validTransport(),
+			Server:    validServer(),
+			Broker: BrokerConfig{
+				Type:  "redis",
+				Redis: RedisConfig{Addr: "localhost:6379", StreamApproximate: true},
+			},
+			Cluster: ClusterConfig{Enabled: true, NodeID: "node-a", Backend: "redis", HMACKey: "0123456789abcdef0123456789abcdef"},
+		}
+	}
+
+	cfg := base()
+	assert.NoError(t, cfg.Validate(), "omitted keys are valid (runtime defaults apply)")
+
+	cfg = base()
+	cfg.Cluster.NodeLeaseTTL = "20s"
+	cfg.Cluster.MembershipInterval = "2s"
+	cfg.Cluster.ReconcileInterval = "30s"
+	cfg.Cluster.PresenceGrace = "60s"
+	cfg.Cluster.LeaveRate = 2000
+	assert.NoError(t, cfg.Validate(), "explicit defaults are valid")
+
+	cfg = base()
+	cfg.Cluster.NodeLeaseTTL = "0s"
+	assert.ErrorContains(t, cfg.Validate(), "cluster.node_lease_ttl must be > 0")
+	cfg = base()
+	cfg.Cluster.NodeLeaseTTL = "-5s"
+	assert.ErrorContains(t, cfg.Validate(), "cluster.node_lease_ttl must be > 0")
+	cfg = base()
+	cfg.Cluster.NodeLeaseTTL = "garbage"
+	assert.ErrorContains(t, cfg.Validate(), "invalid duration for cluster.node_lease_ttl")
+
+	cfg = base()
+	cfg.Cluster.MembershipInterval = "0"
+	assert.ErrorContains(t, cfg.Validate(), "cluster.membership_interval must be > 0")
+	cfg = base()
+	cfg.Cluster.MembershipInterval = "bogus"
+	assert.ErrorContains(t, cfg.Validate(), "invalid duration for cluster.membership_interval")
+
+	cfg = base()
+	cfg.Cluster.ReconcileInterval = "-1s"
+	assert.ErrorContains(t, cfg.Validate(), "cluster.reconcile_interval must be > 0")
+	cfg = base()
+	cfg.Cluster.ReconcileInterval = "wat"
+	assert.ErrorContains(t, cfg.Validate(), "invalid duration for cluster.reconcile_interval")
+
+	cfg = base()
+	cfg.Cluster.PresenceGrace = "0s"
+	assert.ErrorContains(t, cfg.Validate(), "cluster.presence_grace must be > 0")
+	cfg = base()
+	cfg.Cluster.PresenceGrace = "nope"
+	assert.ErrorContains(t, cfg.Validate(), "invalid duration for cluster.presence_grace")
+
+	cfg = base()
+	cfg.Cluster.LeaveRate = -1
+	assert.ErrorContains(t, cfg.Validate(), "cluster.leave_rate must be >= 0")
+	cfg = base()
+	cfg.Cluster.LeaveRate = 0
+	assert.NoError(t, cfg.Validate(), "leave_rate 0 applies the runtime default")
+}

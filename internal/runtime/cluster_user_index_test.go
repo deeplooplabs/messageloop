@@ -3,8 +3,11 @@ package runtime
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -162,49 +165,264 @@ func TestExpandUserSessions_FallsBackWithoutBatchGetter(t *testing.T) {
 	assert.Equal(t, []string{"sess-ok"}, node.ExpandUserSessions(ctx, "", "U"))
 }
 
-// repairListerDirectory backs the repairer test with lease enumeration.
-type repairListerDirectory struct {
+// auditOwnerDirectory backs the self-audit tests (S1M-11 §3): the fake
+// directory extended with ONE owner session set mirror (ListOwnerSessions)
+// and an owner-exact ReleaseSessionState over the fake's lease map.
+type auditOwnerDirectory struct {
 	*fakeSessionDirectory
-	leases []*ClusterSessionLease
+
+	mu        sync.Mutex
+	ownerSets map[string]map[string]struct{}
+	released  []string
 }
 
-func (d *repairListerDirectory) ListSessionLeases(context.Context) ([]*ClusterSessionLease, error) {
-	return d.leases, nil
+func newAuditOwnerDirectory() *auditOwnerDirectory {
+	return &auditOwnerDirectory{ownerSets: make(map[string]map[string]struct{})}
 }
 
-// TestClusterUserIndexRepairer_RebuildsMemberships verifies the repairer's
-// user-index pass: it SCANs the lease prefix and re-adds memberships for
-// non-empty users. S1M-10: session leases carry no TTL, so the old
-// "skip expired leases" rule is gone — every non-anonymous lease is
-// re-indexed (stale entries are filtered at expansion time).
-func TestClusterUserIndexRepairer_RebuildsMemberships(t *testing.T) {
+func (d *auditOwnerDirectory) addToOwner(nodeID, incarnationID, sessionID string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	set, ok := d.ownerSets[nodeID+":"+incarnationID]
+	if !ok {
+		set = make(map[string]struct{})
+		d.ownerSets[nodeID+":"+incarnationID] = set
+	}
+	set[sessionID] = struct{}{}
+}
+
+func (d *auditOwnerDirectory) ListOwnerSessions(_ context.Context, nodeID, incarnationID string) ([]string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	set := d.ownerSets[nodeID+":"+incarnationID]
+	ids := make([]string, 0, len(set))
+	for sessionID := range set {
+		ids = append(ids, sessionID)
+	}
+	return ids, nil
+}
+
+// ReleaseSessionState mirrors the Redis owner-exact release over the fake's
+// lease map (SessionStateReleaser): absent lease or matching owner releases
+// everything; a foreign owner releases nothing.
+func (d *auditOwnerDirectory) ReleaseSessionState(_ context.Context, sessionID string, expectedOwner ClusterNodeProjection, _, _ string) (bool, error) {
+	d.mu.Lock()
+	lease := d.leases[sessionID]
+	if lease != nil && (lease.NodeID != expectedOwner.NodeID || lease.IncarnationID != expectedOwner.IncarnationID) {
+		d.mu.Unlock()
+		return false, nil
+	}
+	delete(d.leases, sessionID)
+	set := d.ownerSets[expectedOwner.NodeID+":"+expectedOwner.IncarnationID]
+	delete(set, sessionID)
+	if len(set) == 0 {
+		delete(d.ownerSets, expectedOwner.NodeID+":"+expectedOwner.IncarnationID)
+	}
+	d.mu.Unlock()
+	d.mu.Lock()
+	d.released = append(d.released, sessionID)
+	d.mu.Unlock()
+	return true, nil
+}
+
+func (d *auditOwnerDirectory) ownerSetSize(nodeID, incarnationID string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.ownerSets[nodeID+":"+incarnationID])
+}
+
+// TestClusterSelfAudit_ReleasesOrphans verifies branch A (S1M-11 §3): an
+// owner-set member without a local hub session is an orphan and is released
+// through the owner-exact release; the gauge counts it, and a member whose
+// lease names a foreign owner is left alone (a stale enumeration snapshot).
+func TestClusterSelfAudit_ReleasesOrphans(t *testing.T) {
 	ctx := context.Background()
-	directory := &repairListerDirectory{
-		fakeSessionDirectory: &fakeSessionDirectory{},
-		leases: []*ClusterSessionLease{
-			{SessionID: "sess-1", UserID: "U1"},
-			{SessionID: "sess-anon", UserID: ""},
-			{SessionID: "sess-2", UserID: "U3"},
-		},
-	}
-	repairer := NewClusterRepairer(nil, directory, nil, ClusterRepairerConfig{})
-	require.IsType(t, &clusterRepairer{}, repairer, "a lease-listing directory must not get the no-op repairer")
+	directory := newAuditOwnerDirectory()
+	directory.fakeSessionDirectory = &fakeSessionDirectory{leases: map[string]*ClusterSessionLease{
+		"sess-orphan": {SessionID: "sess-orphan", NodeID: "node-a", IncarnationID: "inc-a", UserID: "U1", Namespace: "dev"},
+		// Foreign-owned: moved sets atomically with a takeover CAS; a stale
+		// enumeration may still list it — the release must refuse.
+		"sess-moved": {SessionID: "sess-moved", NodeID: "node-b", IncarnationID: "inc-b", UserID: "U2"},
+	}}
+	directory.addToOwner("node-a", "inc-a", "sess-orphan")
+	directory.addToOwner("node-a", "inc-a", "sess-moved")
 
-	// Drive the repair pass directly instead of waiting on the ticker.
-	require.NoError(t, repairer.(*clusterRepairer).repairOnce(ctx))
+	node := clusterTestNode(t, directory)
+	registry := prometheus.NewRegistry()
+	node.SetMetrics(NewMetrics(registry))
+	repairer := NewClusterRepairer(node, directory, nil, ClusterRepairerConfig{
+		NodeID: "node-a", IncarnationID: "inc-a",
+	}).(*clusterRepairer)
 
-	ids, err := directory.ListUserSessions(ctx, "", "U1")
+	require.NoError(t, repairer.selfAudit(ctx))
+
+	assert.Equal(t, []string{"sess-orphan"}, directory.released,
+		"the orphan must be released owner-exactly; the foreign-owned member must stay")
+	assert.Equal(t, 1, directory.ownerSetSize("node-a", "inc-a"))
+	lease, err := directory.GetSessionLease(ctx, "sess-moved")
 	require.NoError(t, err)
-	assert.Equal(t, []string{"sess-1"}, ids)
-	ids, err = directory.ListUserSessions(ctx, "", "U3")
-	require.NoError(t, err)
-	assert.Equal(t, []string{"sess-2"}, ids, "every non-anonymous lease must be re-indexed (no TTL filter since S1M-10)")
-	for _, entry := range directory.addedUsers {
-		assert.NotEqual(t, "sess-anon", entry.sessionID, "anonymous leases must never enter the index")
-	}
+	require.NotNil(t, lease, "the foreign-owned member's lease must stay intact")
+	require.Equal(t, float64(1), testutil.ToFloat64(node.metrics.ClusterOrphanSessions),
+		"the audit must gauge the orphan count of the round")
 
-	// A directory without lease enumeration (and no node/store) gets a no-op
-	// repairer.
-	noop := NewClusterRepairer(nil, &fakeSessionDirectory{}, nil, ClusterRepairerConfig{})
-	require.IsType(t, &noopClusterRepairer{}, noop)
+	// The orphan branch skips sessions this node recently claimed: the
+	// ownership write may still be importing the session into the hub.
+	node.markRecentClaim("sess-importing")
+	directory.mu.Lock()
+	directory.leases["sess-importing"] = &ClusterSessionLease{
+		SessionID: "sess-importing", NodeID: "node-a", IncarnationID: "inc-a",
+	}
+	directory.mu.Unlock()
+	directory.addToOwner("node-a", "inc-a", "sess-importing")
+	require.NoError(t, repairer.selfAudit(ctx))
+	assert.NotContains(t, directory.released, "sess-importing",
+		"a recently claimed session is mid-import, never an orphan")
+}
+
+// TestClusterSelfAudit_ReRegistersMissingLeases verifies branch B1: a local
+// attached session missing from the owner set whose lease is gone is
+// re-registered through the claim path (lease + owner-set join restored).
+func TestClusterSelfAudit_ReRegistersMissingLeases(t *testing.T) {
+	ctx := context.Background()
+	directory := newAuditOwnerDirectory()
+	directory.fakeSessionDirectory = &fakeSessionDirectory{}
+	node := clusterTestNode(t, directory)
+
+	client, _, err := NewClient(ctx, node, noopTransport{}, JSONMarshaler{})
+	require.NoError(t, err)
+	client.ForceTestIDs("sess-rereg", "user-rereg", "client-rereg")
+	require.NoError(t, node.AddClient(client))
+	// The claim wrote the lease (and joined the owner set); drop the lease to
+	// simulate a release lost while the attachment stayed live.
+	directory.mu.Lock()
+	directory.lease = nil
+	directory.mu.Unlock()
+
+	repairer := NewClusterRepairer(node, directory, nil, ClusterRepairerConfig{
+		NodeID: "node-a", IncarnationID: "inc-a",
+		// Disable the registration-age floor so the fresh test session is
+		// audited (the sim/production default of 30s would skip it).
+		SelfAuditMinAge: -1,
+	}).(*clusterRepairer)
+	require.NoError(t, repairer.selfAudit(ctx))
+
+	lease, err := directory.GetSessionLease(ctx, "sess-rereg")
+	require.NoError(t, err)
+	require.NotNil(t, lease, "the audit must re-register the lease through the claim path")
+	assert.Equal(t, "node-a", lease.NodeID)
+	assert.Equal(t, uint64(1), lease.LeaseVersion)
+	assert.Equal(t, SessionAttached, client.State(), "the session must stay attached")
+}
+
+// TestClusterSelfAudit_FencesStaleAttachments verifies branch B2 — the lost
+// Evict bottom line (design §3.2:224): a local attached session whose lease
+// names another incarnation is fenced locally (3502) and removed from the
+// hub; the new owner's lease is never touched.
+func TestClusterSelfAudit_FencesStaleAttachments(t *testing.T) {
+	ctx := context.Background()
+	directory := newAuditOwnerDirectory()
+	directory.fakeSessionDirectory = &fakeSessionDirectory{}
+	node := clusterTestNode(t, directory)
+
+	client, _, err := NewClient(ctx, node, noopTransport{}, JSONMarshaler{})
+	require.NoError(t, err)
+	client.ForceTestIDs("sess-stolen", "user-stolen", "client-stolen")
+	require.NoError(t, node.AddClient(client))
+	// The session moved: another incarnation owns the lease, the local hub
+	// still holds the attachment (the takeover Evict was lost).
+	directory.mu.Lock()
+	directory.leases = map[string]*ClusterSessionLease{
+		"sess-stolen": {SessionID: "sess-stolen", NodeID: "node-b", IncarnationID: "inc-b", LeaseVersion: 7},
+	}
+	directory.mu.Unlock()
+
+	repairer := NewClusterRepairer(node, directory, nil, ClusterRepairerConfig{
+		NodeID:          "node-a",
+		IncarnationID:   "inc-a",
+		SelfAuditMinAge: -1,
+	}).(*clusterRepairer)
+	require.NoError(t, repairer.selfAudit(ctx))
+
+	assert.Equal(t, SessionClosed, client.State(), "the stale attachment must be fenced closed (3502)")
+	assert.Nil(t, node.Hub().LookupSession("sess-stolen"), "the fenced session must leave the hub")
+	lease, err := directory.GetSessionLease(ctx, "sess-stolen")
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+	assert.Equal(t, "node-b", lease.NodeID, "the new owner's lease must stay intact")
+	assert.Equal(t, uint64(7), lease.LeaseVersion)
+}
+
+// TestClusterSelfAudit_SkipsFreshRegistrations verifies branch C: a local
+// session registered less than the floor ago and missing from the owner set
+// is skipped (a registration may still be in flight) — no fence, no
+// re-register.
+func TestClusterSelfAudit_SkipsFreshRegistrations(t *testing.T) {
+	ctx := context.Background()
+	directory := newAuditOwnerDirectory()
+	directory.fakeSessionDirectory = &fakeSessionDirectory{}
+	node := clusterTestNode(t, directory)
+
+	client, _, err := NewClient(ctx, node, noopTransport{}, JSONMarshaler{})
+	require.NoError(t, err)
+	client.ForceTestIDs("sess-fresh", "user-fresh", "client-fresh")
+	require.NoError(t, node.AddClient(client))
+	directory.mu.Lock()
+	directory.leases = map[string]*ClusterSessionLease{}
+	directory.mu.Unlock()
+
+	repairer := NewClusterRepairer(node, directory, nil, ClusterRepairerConfig{
+		NodeID:        "node-a",
+		IncarnationID: "inc-a",
+		// Default floor (30s): the freshly registered session must be skipped.
+	}).(*clusterRepairer)
+	require.NoError(t, repairer.selfAudit(ctx))
+
+	assert.Equal(t, SessionAttached, client.State())
+	assert.Empty(t, directory.addedUsers, "no re-register side effect may run for a fresh registration")
+	lease, err := directory.GetSessionLease(ctx, "sess-fresh")
+	require.NoError(t, err)
+	assert.Nil(t, lease, "the audit must not re-register a fresh registration")
+}
+
+// TestClusterSelfAudit_ForeignLeaseOnFreshAttachment: branch C's age floor
+// also guards the fence branch — a fresh session whose lease already names a
+// foreign incarnation (a claim refused, registration still settling) is
+// skipped, not fenced.
+func TestClusterSelfAudit_ForeignLeaseOnFreshAttachment(t *testing.T) {
+	ctx := context.Background()
+	directory := newAuditOwnerDirectory()
+	directory.fakeSessionDirectory = &fakeSessionDirectory{}
+	node := clusterTestNode(t, directory)
+
+	client, _, err := NewClient(ctx, node, noopTransport{}, JSONMarshaler{})
+	require.NoError(t, err)
+	client.ForceTestIDs("sess-foreign", "user-foreign", "client-foreign")
+	require.NoError(t, node.AddClient(client))
+	directory.mu.Lock()
+	directory.leases = map[string]*ClusterSessionLease{
+		"sess-foreign": {SessionID: "sess-foreign", NodeID: "node-b", IncarnationID: "inc-b", LeaseVersion: 3},
+	}
+	directory.mu.Unlock()
+
+	repairer := NewClusterRepairer(node, directory, nil, ClusterRepairerConfig{
+		NodeID:        "node-a",
+		IncarnationID: "inc-a",
+	}).(*clusterRepairer)
+	require.NoError(t, repairer.selfAudit(ctx))
+
+	assert.Equal(t, SessionAttached, client.State(),
+		"the age floor must skip a fresh attachment even against a foreign lease")
+}
+
+// TestNewCluster_DerivesSelfAuditRepairer pins the repairer derivation rule
+// after S1M-11: a directory that can enumerate one owner set (and a node is
+// wired) gets the real repairer even without the full-lease/node-lease
+// listers — the self-audit only ever enumerates single owner sets.
+func TestNewCluster_DerivesSelfAuditRepairer(t *testing.T) {
+	node := NewNode(nil)
+	repairer := NewClusterRepairer(node, newAuditOwnerDirectory(), nil, ClusterRepairerConfig{
+		NodeID: "node-a", IncarnationID: "inc-a",
+	})
+	require.IsType(t, &clusterRepairer{}, repairer,
+		"an owner-set-listing directory must get the real repairer (self-audit capable)")
 }

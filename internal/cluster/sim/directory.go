@@ -44,6 +44,59 @@ type Directory struct {
 	// deletedSessionLeases records every DeleteSessionLease call, in order,
 	// so tests can assert that a fenced node never unbound the new owner.
 	deletedSessionLeases []string
+
+	// Three-phase dead-node cleanup mirror (S1M-11): the cleanup records and
+	// the execution locks (holder + expiry deadline) behind the
+	// SessionStateCleaner, and the clock the timestamps are taken from (nil →
+	// real time). World.SetClock wires the scenario clock so cleanup windows
+	// can be advanced deterministically.
+	cleanupRecords map[nodeIncarnation]*cleanupRecord
+	cleanupLocks   map[nodeIncarnation]*cleanupLock
+	clock          *Clock
+
+	// lastRedisErrorAt backs the RedisErrorObserver (S1M-11 stable window);
+	// scenarios script it via RecordRedisError.
+	lastRedisErrorAt    time.Time
+	lastRedisErrorKnown bool
+
+	// sessionLeaseScanCalls counts full ListSessionLeases enumerations so the
+	// zero-SCAN assertion (design §7:738) can prove cleanup and self-audit
+	// never traverse the whole lease keyspace.
+	sessionLeaseScanCalls int
+}
+
+// cleanupRecord is the in-memory ml:cluster:cleanup:{node}:{inc} HASH.
+type cleanupRecord struct {
+	detectedAt time.Time
+	phase      int
+}
+
+// cleanupLockTTL mirrors the Redis execution lock (SET NX PX 300000): the
+// deadline an abandoned executor's peer waits out before resuming from the
+// recorded phase.
+const cleanupLockTTL = 300 * time.Second
+
+// cleanupLock is one execution lock: the holder identity comes from the
+// caller's context (CleanupExecutorID), mirroring the Redis lock value.
+type cleanupLock struct {
+	holder   string
+	deadline time.Time
+}
+
+// SetClock wires the scenario clock: cleanup record timestamps and lock
+// deadlines are taken from it, so fixtures advance time deterministically.
+// Nil (the default) falls back to real time.
+func (d *Directory) SetClock(clock *Clock) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.clock = clock
+}
+
+func (d *Directory) nowLocked() time.Time {
+	if d.clock != nil {
+		return d.clock.Now()
+	}
+	return time.Now()
 }
 
 type nodeIncarnation struct {
@@ -61,6 +114,8 @@ func NewDirectory() *Directory {
 		users:          make(map[string]map[string]struct{}),
 		ownerSessions:  make(map[nodeIncarnation]map[string]struct{}),
 		sessionOffsets: make(map[string]map[string]uint64),
+		cleanupRecords: make(map[nodeIncarnation]*cleanupRecord),
+		cleanupLocks:   make(map[nodeIncarnation]*cleanupLock),
 	}
 }
 
@@ -215,6 +270,172 @@ func (d *Directory) OwnerSessions(nodeID, incarnationID string) []string {
 	}
 	sort.Strings(result)
 	return result
+}
+
+// ListOwnerSessions implements OwnerSessionLister over the owner-set mirror
+// (S1M-11): cleanup and self-audit enumerate exactly one incarnation's set.
+// The in-memory model has no SCAN batching; the zero-full-SCAN assertion is
+// pinned via SessionLeaseScanCount instead.
+func (d *Directory) ListOwnerSessions(_ context.Context, nodeID, incarnationID string) ([]string, error) {
+	return d.OwnerSessions(nodeID, incarnationID), nil
+}
+
+// SessionLeaseScanCount reports how many full ListSessionLeases enumerations
+// ran. The S1M-11 cleanup and self-audit must never add to it: they traverse
+// only single owner sets (design §7:738).
+func (d *Directory) SessionLeaseScanCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.sessionLeaseScanCalls
+}
+
+// TouchOwnerSessions implements OwnerSessionSetRefresher as a no-op: the
+// in-memory owner sets carry no TTL (the expiry bookkeeping is Redis-side
+// only), so there is nothing to refresh.
+func (d *Directory) TouchOwnerSessions(_ context.Context, _, _ string, _ time.Duration) error {
+	return nil
+}
+
+// ReleaseSessionStates implements SessionStateBatchReleaser over the
+// per-session release mirror: the owner-exact semantics are identical to
+// ReleaseSessionState, evaluated per element under one lock (the in-memory
+// model has no pipeline batching). Every entry must be non-nil and carry
+// SessionID; ownership is re-checked against the stored lease, so a stale
+// entry never releases a new owner's state.
+func (d *Directory) ReleaseSessionStates(_ context.Context, leases []*cluster.ClusterSessionLease, expectedOwner cluster.ClusterNodeProjection) ([]bool, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	results := make([]bool, len(leases))
+	for i, lease := range leases {
+		if lease == nil || lease.SessionID == "" || expectedOwner.NodeID == "" || expectedOwner.IncarnationID == "" {
+			continue
+		}
+		sessionID := lease.SessionID
+		if existing := d.sessionLeases[sessionID]; existing != nil &&
+			(existing.NodeID != expectedOwner.NodeID || existing.IncarnationID != expectedOwner.IncarnationID) {
+			continue
+		}
+		delete(d.sessionLeases, sessionID)
+		delete(d.snapshots, sessionID)
+		delete(d.sessionOffsets, sessionID)
+		d.removeOwnerSessionLocked(nodeIncarnation{nodeID: expectedOwner.NodeID, incarnationID: expectedOwner.IncarnationID}, sessionID)
+		if lease.UserID != "" {
+			d.removeUserSessionLocked(lease.Namespace, lease.UserID, sessionID)
+		}
+		d.deletedSessionLeases = append(d.deletedSessionLeases, sessionID)
+		results[i] = true
+	}
+	return results, nil
+}
+
+// TryBeginSessionCleanup implements SessionStateCleaner over the record and
+// lock mirrors (S1M-11): acquire the execution lock (with the production
+// 300s deadline; the holder is the context's CleanupExecutorID), read —
+// creating it record-first at T0 when an owner set exists — the cleanup
+// record, and report the recorded state. A lock held by another executor
+// refuses with CleanupPhaseBusy; the holder's own re-claim refreshes and
+// proceeds. A finished (or never-started) cleanup without an owner set
+// refuses with CleanupPhaseDone.
+func (d *Directory) TryBeginSessionCleanup(ctx context.Context, nodeID, incarnationID string) (bool, time.Time, int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	owner := nodeIncarnation{nodeID: nodeID, incarnationID: incarnationID}
+	now := d.nowLocked()
+	holder := cluster.CleanupExecutorID(ctx)
+	if lock, held := d.cleanupLocks[owner]; held {
+		if now.Before(lock.deadline) {
+			if lock.holder != holder {
+				return false, time.Time{}, cluster.CleanupPhaseBusy, nil
+			}
+			lock.deadline = now.Add(cleanupLockTTL)
+		} else {
+			d.cleanupLocks[owner] = &cleanupLock{holder: holder, deadline: now.Add(cleanupLockTTL)}
+		}
+	} else {
+		d.cleanupLocks[owner] = &cleanupLock{holder: holder, deadline: now.Add(cleanupLockTTL)}
+	}
+	if record := d.cleanupRecords[owner]; record != nil {
+		return true, record.detectedAt, record.phase, nil
+	}
+	if _, owned := d.ownerSessions[owner]; !owned {
+		delete(d.cleanupLocks, owner)
+		return false, time.Time{}, cluster.CleanupPhaseDone, nil
+	}
+	d.cleanupRecords[owner] = &cleanupRecord{detectedAt: now, phase: cluster.CleanupPhaseDetected}
+	return true, now, cluster.CleanupPhaseDetected, nil
+}
+
+// AdvanceSessionCleanup implements the record-CAS advance of
+// SessionStateCleaner (S1M-11): a detectedAt mismatch means another executor
+// restarted the cleanup — nothing is written and the record's own state is
+// returned. On a match the phase moves forward (monotonic), the lock deadline
+// refreshes, and reaching the release phase with an empty owner set finalizes
+// atomically (owner set, record and lock all deleted, CleanupPhaseDone).
+func (d *Directory) AdvanceSessionCleanup(_ context.Context, nodeID, incarnationID string, detectedAt time.Time, phase int) (int, int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	owner := nodeIncarnation{nodeID: nodeID, incarnationID: incarnationID}
+	record := d.cleanupRecords[owner]
+	if record == nil {
+		return cluster.CleanupPhaseDone, 0, nil
+	}
+	if !record.detectedAt.Equal(detectedAt) {
+		return record.phase, len(d.ownerSessions[owner]), nil
+	}
+	remaining := len(d.ownerSessions[owner])
+	if phase >= cluster.CleanupPhaseReleased && remaining == 0 {
+		delete(d.ownerSessions, owner)
+		delete(d.cleanupRecords, owner)
+		delete(d.cleanupLocks, owner)
+		return cluster.CleanupPhaseDone, 0, nil
+	}
+	if phase > record.phase {
+		record.phase = phase
+	}
+	if lock, held := d.cleanupLocks[owner]; held {
+		lock.deadline = d.nowLocked().Add(cleanupLockTTL)
+	}
+	return record.phase, remaining, nil
+}
+
+// ReleaseCleanupLock forcibly drops the execution lock of one cleanup — the
+// fixture helper that scripts "the executor died mid-segment" (the production
+// counterpart is the 300s lock expiry). The record is kept, so the next
+// TryBeginSessionCleanup resumes from the recorded phase.
+func (d *Directory) ReleaseCleanupLock(nodeID, incarnationID string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.cleanupLocks, nodeIncarnation{nodeID: nodeID, incarnationID: incarnationID})
+}
+
+// CleanupState exposes the mirror's cleanup record for scenario assertions:
+// detectedAt, phase, and whether the record exists at all.
+func (d *Directory) CleanupState(nodeID, incarnationID string) (time.Time, int, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	record := d.cleanupRecords[nodeIncarnation{nodeID: nodeID, incarnationID: incarnationID}]
+	if record == nil {
+		return time.Time{}, 0, false
+	}
+	return record.detectedAt, record.phase, true
+}
+
+// RecordRedisError scripts a backend error observation for the stable window
+// (S1M-11): the in-memory model has no real network, so scenarios inject the
+// timestamps directly.
+func (d *Directory) RecordRedisError(at time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.lastRedisErrorAt = at
+	d.lastRedisErrorKnown = true
+}
+
+// LastRedisErrorAt implements RedisErrorObserver over the scripted error
+// time (S1M-11 stable window).
+func (d *Directory) LastRedisErrorAt() (time.Time, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastRedisErrorAt, d.lastRedisErrorKnown
 }
 
 // allocateEpochLocked mirrors the Redis directory's persistent epoch
@@ -422,10 +643,13 @@ func (d *Directory) PutSessionOffset(sessionID, channel string, offset uint64) {
 }
 
 // ListSessionLeases enumerates every stored session lease
-// (ClusterSessionLeaseLister).
+// (ClusterSessionLeaseLister). Each call is counted (SessionLeaseScanCount)
+// so the S1M-11 zero-full-SCAN assertion can prove the cleanup and the
+// self-audit never reach this method.
 func (d *Directory) ListSessionLeases(context.Context) ([]*cluster.ClusterSessionLease, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.sessionLeaseScanCalls++
 	leases := make([]*cluster.ClusterSessionLease, 0, len(d.sessionLeases))
 	for _, lease := range d.sessionLeases {
 		copy := *lease
@@ -555,4 +779,9 @@ var (
 	_ cluster.SessionLeaseVersionAllocator  = (*Directory)(nil)
 	_ cluster.SessionStateClaimer           = (*Directory)(nil)
 	_ cluster.SessionStateReleaser          = (*Directory)(nil)
+	_ cluster.SessionStateCleaner           = (*Directory)(nil)
+	_ cluster.OwnerSessionLister            = (*Directory)(nil)
+	_ cluster.SessionStateBatchReleaser     = (*Directory)(nil)
+	_ cluster.OwnerSessionSetRefresher      = (*Directory)(nil)
+	_ cluster.RedisErrorObserver            = (*Directory)(nil)
 )

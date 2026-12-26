@@ -44,16 +44,25 @@ type Metrics struct {
 	// messageloop metric is registered behind a node_id-wrapped registerer,
 	// which is what carries the per-node attribution.
 	ClusterNodeLeaseRenewFailures prometheus.Counter
-	PresencePublishFailures       prometheus.Counter
-	PresenceFailures              *prometheus.CounterVec
-	ChannelPolicyTransientForced  prometheus.Counter
-	RecoveryTotal                 *prometheus.CounterVec
-	RecoveryPublications          *prometheus.HistogramVec
-	RecoveryTruncatedTotal        *prometheus.CounterVec
-	RecoveryGapTotal              *prometheus.CounterVec
-	LiveGapNoticeTotal            *prometheus.CounterVec
-	HeartbeatIdleDisconnects      prometheus.Counter
-	ServerAPIUserFanout           *prometheus.HistogramVec
+	// ClusterOrphanSessions gauges the orphan count of the last node
+	// self-audit pass (S1M-11, design §3.8): owner-set members this node owns
+	// in the directory without a local hub session. A persistently rising
+	// value means releases are failing or the owner sets are drifting.
+	ClusterOrphanSessions prometheus.Gauge
+	// CleanupLagSeconds observes, per segment advance of the three-phase
+	// death cleanup (S1M-11, design §3.8), how far past its target time
+	// (T0+presence_grace / T0+resume_window) the segment actually ran.
+	CleanupLagSeconds            prometheus.Histogram
+	PresencePublishFailures      prometheus.Counter
+	PresenceFailures             *prometheus.CounterVec
+	ChannelPolicyTransientForced prometheus.Counter
+	RecoveryTotal                *prometheus.CounterVec
+	RecoveryPublications         *prometheus.HistogramVec
+	RecoveryTruncatedTotal       *prometheus.CounterVec
+	RecoveryGapTotal             *prometheus.CounterVec
+	LiveGapNoticeTotal           *prometheus.CounterVec
+	HeartbeatIdleDisconnects     prometheus.Counter
+	ServerAPIUserFanout          *prometheus.HistogramVec
 	// ServerAPIAuthRequests counts admin API authentication outcomes by verifier
 	// ("static" token, "insecure" escape hatch, or "proxy"-verified key),
 	// key_id, and result (allow/deny). The never logs the presented
@@ -77,8 +86,8 @@ type Metrics struct {
 	// equal), a strictly lower offset means the PUBLISH order diverged from
 	// the offset order — reorder evidence that must be ~0 with the atomic
 	// publish script (P0-2).
-	LiveReorderTotal             prometheus.Counter
-	LiveDegradedChannels         prometheus.Gauge
+	LiveReorderTotal     prometheus.Counter
+	LiveDegradedChannels prometheus.Gauge
 	// Broadcast batching (server.broadcast): batch size by flush trigger,
 	// flush duration, buffered payload bytes, and how often the bounded
 	// buffer blocked the delivery worker (backpressure engaged). A
@@ -191,6 +200,17 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Namespace: "messageloop",
 			Name:      "cluster_node_lease_renew_failures_total",
 			Help:      "Total number of failed cluster node lease renewals; a consecutive streak spanning one lease TTL means peers judge this node departed and reap its session fencing.",
+		}),
+		ClusterOrphanSessions: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: "messageloop",
+			Name:      "cluster_orphan_sessions",
+			Help:      "Orphan count of the last node self-audit pass: directory owner-set members of this node incarnation without a local hub session.",
+		}),
+		CleanupLagSeconds: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Namespace: "messageloop",
+			Name:      "cleanup_lag_seconds",
+			Help:      "Lag in seconds of a three-phase death-cleanup segment advance past its target time (T0+presence_grace / T0+resume_window).",
+			Buckets:   prometheus.DefBuckets,
 		}),
 		PresencePublishFailures: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: "messageloop",
@@ -364,6 +384,8 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		m.ClusterProjectionRepairs,
 		m.ClusterProjectionRepairFailures,
 		m.ClusterNodeLeaseRenewFailures,
+		m.ClusterOrphanSessions,
+		m.CleanupLagSeconds,
 		m.PresencePublishFailures,
 		m.PresenceFailures,
 		m.ChannelPolicyTransientForced,

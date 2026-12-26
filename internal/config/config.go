@@ -66,6 +66,33 @@ type ClusterConfig struct {
 	// semantics where a Detached session is always resolved synchronously by
 	// the local resume (reattach or explicit close).
 	ResumeWindow string `yaml:"resume_window" json:"resume_window" mapstructure:"resume_window"`
+	// NodeLeaseTTL is the node lease liveness horizon (S1M-11, design §3.3
+	// 检测): peers judge a silent incarnation departed after this long, and a
+	// directory error must have aged past it before OnLeave cleanup may fire
+	// (the stable window). Duration string; omitted → the runtime default
+	// (20s); explicit values must parse and be positive. The renewal period
+	// derives from it (TTL/4).
+	NodeLeaseTTL string `yaml:"node_lease_ttl" json:"node_lease_ttl" mapstructure:"node_lease_ttl"`
+	// MembershipInterval is the base period of the node-lease SCAN that
+	// drives the OnLeave detection (S1M-11); each tick is jittered ±20%.
+	// Duration string; omitted → the runtime default (2s); explicit values
+	// must parse and be positive.
+	MembershipInterval string `yaml:"membership_interval" json:"membership_interval" mapstructure:"membership_interval"`
+	// ReconcileInterval is the period of the projection republish and the
+	// node self-audit (S1M-11, design §3.2 自审). Duration string; omitted →
+	// the runtime default (30s); explicit values must parse and be positive.
+	ReconcileInterval string `yaml:"reconcile_interval" json:"reconcile_interval" mapstructure:"reconcile_interval"`
+	// PresenceGrace is the phase-2 boundary of the three-phase death cleanup
+	// (S1M-11, design §3.2:207): T0 + presence_grace is when a dead
+	// incarnation's presence is removed and synthetic leaves emitted, so
+	// sessions recovered elsewhere inside the grace never observe a leave.
+	// Duration string; omitted → the runtime default (60s); explicit values
+	// must parse and be positive.
+	PresenceGrace string `yaml:"presence_grace" json:"presence_grace" mapstructure:"presence_grace"`
+	// LeaveRate caps the synthetic presence leaves of the cleanup phase 2
+	// (S1M-11), per second. Omitted → the runtime default (2000); explicit
+	// values must be non-negative (0 applies the default).
+	LeaveRate int `yaml:"leave_rate" json:"leave_rate" mapstructure:"leave_rate"`
 	// HMACKey is the inline HMAC-SHA256 key for the cluster command bus
 	// (at least 32 bytes). Exactly one of HMACKey / HMACKeyFile must be set
 	// when the cluster is enabled. The key never enters Redis, logs, or
@@ -882,6 +909,31 @@ func (c *Config) Validate() error {
 		if d < 0 {
 			return fmt.Errorf("cluster.resume_window must be >= 0 (0 disables the detached retention timer), got %q", c.Cluster.ResumeWindow)
 		}
+	}
+
+	// cluster.* control-plane periods and windows (S1M-11, design §3.3 检测 /
+	// §3.2 自审): explicit values must parse and be positive — a zero or
+	// negative lease TTL would make every peer instantly "dead", and a
+	// non-positive scan/grace/reconcile period would spin the repair loop.
+	for key, raw := range map[string]string{
+		"cluster.node_lease_ttl":      c.Cluster.NodeLeaseTTL,
+		"cluster.membership_interval": c.Cluster.MembershipInterval,
+		"cluster.reconcile_interval":  c.Cluster.ReconcileInterval,
+		"cluster.presence_grace":      c.Cluster.PresenceGrace,
+	} {
+		if raw == "" {
+			continue
+		}
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return fmt.Errorf("invalid duration for %s: %w", key, err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("%s must be > 0, got %q", key, raw)
+		}
+	}
+	if c.Cluster.LeaveRate < 0 {
+		return fmt.Errorf("cluster.leave_rate must be >= 0 (0 applies the default), got %d", c.Cluster.LeaveRate)
 	}
 
 	// Validate the Server API capability names: the set is closed, unknown

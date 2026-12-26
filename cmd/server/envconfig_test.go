@@ -327,3 +327,37 @@ cluster:
 	require.NoError(t, source.Unmarshal(&cfg))
 	assert.Equal(t, "90s", cfg.Cluster.ResumeWindow)
 }
+
+// S1M-11: the control-plane period/window keys are env-bindable
+// (MESSAGELOOP_CLUSTER_*) and their YAML keys parse into the ClusterConfig
+// fields — the same "resolved keys must be injectable" contract the
+// resume_window binding pinned in S1M-10.
+func TestBindConfigWithEnvClusterControlPlaneKeys(t *testing.T) {
+	t.Setenv("MESSAGELOOP_CLUSTER_NODE_LEASE_TTL", "15s")
+	t.Setenv("MESSAGELOOP_CLUSTER_MEMBERSHIP_INTERVAL", "3s")
+	t.Setenv("MESSAGELOOP_CLUSTER_RECONCILE_INTERVAL", "45s")
+	t.Setenv("MESSAGELOOP_CLUSTER_PRESENCE_GRACE", "90s")
+	t.Setenv("MESSAGELOOP_CLUSTER_LEAVE_RATE", "5000")
+
+	source := newTestConfigSource(t, `
+transport:
+  websocket:
+    addr: ":9080"
+    path: "/ws"
+broker:
+  type: memory
+cluster:
+  node_lease_ttl: 20s
+  membership_interval: 2s
+  reconcile_interval: 30s
+  presence_grace: 60s
+  leave_rate: 2000
+`)
+	var cfg config.Config
+	require.NoError(t, source.Unmarshal(&cfg))
+	assert.Equal(t, "15s", cfg.Cluster.NodeLeaseTTL, "the env override wins over the file value")
+	assert.Equal(t, "3s", cfg.Cluster.MembershipInterval)
+	assert.Equal(t, "45s", cfg.Cluster.ReconcileInterval)
+	assert.Equal(t, "90s", cfg.Cluster.PresenceGrace)
+	assert.Equal(t, 5000, cfg.Cluster.LeaveRate)
+}

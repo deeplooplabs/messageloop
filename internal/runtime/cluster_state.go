@@ -7,13 +7,14 @@ import (
 	"time"
 
 	"github.com/lynxland/x/log"
+
+	"github.com/deeplooplabs/messageloop/internal/cluster"
 )
 
 const (
-	defaultClusterNodeLeaseTTL           = 90 * time.Second
-	defaultClusterNodeLeaseRenewInterval = 30 * time.Second
-	defaultClusterSessionSnapshotTTL     = 24 * time.Hour
-	defaultClusterQueryProjectionTTL     = 10 * time.Minute
+	// defaultClusterSessionSnapshotTTL is the snapshot / owner-set TTL.
+	defaultClusterSessionSnapshotTTL = 24 * time.Hour
+	defaultClusterQueryProjectionTTL = 10 * time.Minute
 )
 
 // DefaultResumeWindow is the detached retention window applied when
@@ -98,6 +99,42 @@ func (noopSessionDirectory) DeleteSessionSnapshot(context.Context, string) error
 	return nil
 }
 
+// SessionStateCleaner on the noop directory never begins a cleanup: there is
+// no remote record or owner set behind the call (S1M-11 — zero values), so no
+// node can ever claim the executor role against a noop directory.
+func (noopSessionDirectory) TryBeginSessionCleanup(context.Context, string, string) (bool, time.Time, int, error) {
+	return false, time.Time{}, 0, nil
+}
+
+// AdvanceSessionCleanup on the noop directory is a no-op advance: no record
+// exists, so the cleanup already reports done.
+func (noopSessionDirectory) AdvanceSessionCleanup(context.Context, string, string, time.Time, int) (int, int, error) {
+	return cluster.CleanupPhaseDone, 0, nil
+}
+
+// ListOwnerSessions on the noop directory returns an empty enumeration: there
+// is no owner set behind the call (OwnerSessionLister, S1M-11).
+func (noopSessionDirectory) ListOwnerSessions(context.Context, string, string) ([]string, error) {
+	return nil, nil
+}
+
+// ReleaseSessionStates on the noop directory releases nothing (the
+// SessionStateBatchReleaser mirror of ReleaseSessionState above): every
+// element reads as already-absent, positionally aligned with the input.
+func (noopSessionDirectory) ReleaseSessionStates(_ context.Context, leases []*ClusterSessionLease, _ ClusterNodeProjection) ([]bool, error) {
+	results := make([]bool, len(leases))
+	for i := range results {
+		results[i] = true
+	}
+	return results, nil
+}
+
+// TouchOwnerSessions on the noop directory is a no-op: there is no owner set
+// to refresh (OwnerSessionSetRefresher, S1M-11).
+func (noopSessionDirectory) TouchOwnerSessions(context.Context, string, string, time.Duration) error {
+	return nil
+}
+
 func (noopSessionDirectory) AddUserSession(context.Context, string, string, string, time.Duration) error {
 	return nil
 }
@@ -146,6 +183,12 @@ func (r *Cluster) SessionDirectory() SessionDirectory {
 		return &noopSessionDirectory{}
 	}
 	return r.deps.SessionDirectory
+}
+
+// SessionDirectory returns the node's cluster session directory (a noop when
+// the cluster is disabled). Exported for integrations and tests.
+func (n *Node) SessionDirectory() SessionDirectory {
+	return n.clusterSessionDirectory()
 }
 
 // CommandBus returns the cluster command bus adapter.
@@ -248,6 +291,9 @@ func (n *Node) syncClusterSessionState(ctx context.Context, client *Client) erro
 		}
 		if claimed {
 			client.AdoptLeaseVersion(leaseVersion)
+			// S1M-11: the ownership write won before the hub import — mark it
+			// so the self-audit's orphan branch never sees this session.
+			n.markRecentClaim(client.SessionID())
 			return nil
 		}
 		// Refused: the lease exists with a non-matching fencing. The noop
@@ -264,6 +310,7 @@ func (n *Node) syncClusterSessionState(ctx context.Context, client *Client) erro
 	}
 	if ok {
 		client.AdoptLeaseVersion(desired.LeaseVersion)
+		n.markRecentClaim(client.SessionID())
 		return nil
 	}
 	return n.classifySyncCASFailure(ctx, client, directory, desired, snapshot)
@@ -521,11 +568,61 @@ func (n *Node) clusterSessionSnapshot(client *Client) *ClusterSessionSnapshot {
 	return snapshot
 }
 
+// recentClaims tracks the session IDs whose lease ownership this node
+// incarnation recently won (claim, same-fence CAS, takeover CAS). The node
+// self-audit (S1M-11 §3) skips them in its orphan branch: between a winning
+// ownership write and the hub import (AddClient / the resume commit) there is
+// a window where the owner set already names the session but the hub does not
+// — a mid-import session is not an orphan, and releasing it would rip the
+// state out from under the in-flight takeover (observed live by the takeover
+// race tests). Entries age out after DefaultSelfAuditMinAge, so a genuinely
+// orphaned session (a lost release) becomes auditable one floor later.
+type recentClaims struct {
+	mu      sync.Mutex
+	entries map[string]time.Time
+}
+
+func newRecentClaims() *recentClaims {
+	return &recentClaims{entries: make(map[string]time.Time)}
+}
+
+// mark records one ownership win and prunes expired entries.
+func (r *recentClaims) mark(sessionID string, now time.Time, window time.Duration) {
+	if sessionID == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id, at := range r.entries {
+		if now.Sub(at) >= window {
+			delete(r.entries, id)
+		}
+	}
+	r.entries[sessionID] = now
+}
+
+// contains reports whether the session won ownership inside the window.
+func (r *recentClaims) contains(sessionID string, now time.Time, window time.Duration) bool {
+	if sessionID == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	at, ok := r.entries[sessionID]
+	return ok && now.Sub(at) < window
+}
+
 // ClusterNodeLeaseManagerConfig configures the generic node lease renewer.
 type ClusterNodeLeaseManagerConfig struct {
 	NodeID        string
 	IncarnationID string
-	TTL           time.Duration
+	// TTL is the node lease liveness horizon (S1M-11: cluster.node_lease_ttl,
+	// default 20s). It is the window peers allow before judging this
+	// incarnation departed.
+	TTL time.Duration
+	// RenewInterval is the renewal period; when unset it derives from the
+	// lease TTL (S1M-11: TTL/4, i.e. 5s at the default TTL) so the lease is
+	// refreshed well inside the horizon peers watch.
 	RenewInterval time.Duration
 }
 
@@ -535,15 +632,26 @@ func NewClusterNodeLeaseManager(directory SessionDirectory, cfg ClusterNodeLease
 		return &noopClusterNodeLeaseManager{}
 	}
 	if cfg.TTL <= 0 {
-		cfg.TTL = defaultClusterNodeLeaseTTL
+		cfg.TTL = DefaultNodeLeaseTTL
 	}
 	if cfg.RenewInterval <= 0 {
-		cfg.RenewInterval = defaultClusterNodeLeaseRenewInterval
+		cfg.RenewInterval = nodeLeaseRenewInterval(cfg.TTL)
 	}
 	return &clusterNodeLeaseManager{
 		directory: directory,
 		config:    cfg,
 	}
+}
+
+// nodeLeaseRenewInterval derives the renewal period from the lease TTL
+// (S1M-11: TTL/4). A degenerate TTL below 4s keeps a 1s floor so the renewer
+// never spins.
+func nodeLeaseRenewInterval(ttl time.Duration) time.Duration {
+	interval := ttl / 4
+	if interval <= 0 {
+		interval = time.Second
+	}
+	return interval
 }
 
 type clusterNodeLeaseManager struct {
@@ -580,17 +688,17 @@ func (m *clusterNodeLeaseManager) SetMetrics(metrics *Metrics) {
 // after which the failure escalates from Warn to Error. One failure per
 // RenewInterval means a streak of this length has spanned a full lease TTL —
 // exactly the horizon after which every peer's membership SCAN expires this
-// node's lease and the repairer's OnLeave reaps all of its session fencing
-// (review 2026-09-14 #8; with the defaults, TTL 90s / interval 30s, that is 3
-// consecutive failures).
+// node's lease and the repairer's OnLeave starts the three-phase cleanup of
+// its session fencing (review 2026-09-14 #8; with the S1M-11 defaults, TTL
+// 20s / interval TTL/4 = 5s, that is 4 consecutive failures).
 func (m *clusterNodeLeaseManager) renewEscalationThreshold() int {
 	ttl := m.config.TTL
 	interval := m.config.RenewInterval
 	if ttl <= 0 {
-		ttl = defaultClusterNodeLeaseTTL
+		ttl = DefaultNodeLeaseTTL
 	}
 	if interval <= 0 {
-		interval = defaultClusterNodeLeaseRenewInterval
+		interval = nodeLeaseRenewInterval(ttl)
 	}
 	if threshold := int(ttl / interval); threshold > 1 {
 		return threshold
@@ -700,6 +808,12 @@ func (m *clusterNodeLeaseManager) Shutdown(ctx context.Context) error {
 	}
 }
 
+// renewOnce refreshes the node lease and — S1M-11 (OwnerSessionSetRefresher),
+// closing the promise the owner-set key comment has carried since S1M-09 —
+// the TTL of this incarnation's owner session set, so the cleanup-failure
+// backstop horizon of the set tracks the renewal liveness instead of the last
+// ownership write. The refresh is best-effort: a failure only warns (the
+// renewal outcome itself is accounted by recordRenewal).
 func (m *clusterNodeLeaseManager) renewOnce(ctx context.Context) error {
 	lease := &ClusterNodeLease{
 		NodeID:        m.config.NodeID,
@@ -707,5 +821,14 @@ func (m *clusterNodeLeaseManager) renewOnce(ctx context.Context) error {
 		StartedAt:     time.Now(),
 		ExpiresAt:     time.Now().Add(m.config.TTL),
 	}
-	return m.directory.PutNodeLease(ctx, lease, m.config.TTL)
+	if err := m.directory.PutNodeLease(ctx, lease, m.config.TTL); err != nil {
+		return err
+	}
+	if refresher, ok := m.directory.(cluster.OwnerSessionSetRefresher); ok {
+		if err := refresher.TouchOwnerSessions(ctx, m.config.NodeID, m.config.IncarnationID, defaultClusterSessionSnapshotTTL); err != nil {
+			log.WarnContext(ctx, "failed to refresh the owner session set TTL alongside the node lease",
+				err, "node_id", m.config.NodeID, "incarnation_id", m.config.IncarnationID)
+		}
+	}
+	return nil
 }
