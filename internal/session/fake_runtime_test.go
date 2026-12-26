@@ -52,6 +52,20 @@ type fakeRuntime struct {
 	// (P1-2 regression fixtures).
 	authProxy       proxy.Proxy
 	disconnectProxy proxy.Proxy
+
+	// resumeWindow is the detached retention window served by ResumeWindow
+	// (S1M-10). 0 (the default) keeps every existing fixture timer-free.
+	resumeWindow time.Duration
+
+	// releasedSession records the ReleaseClusterSessionState calls (S1M-10):
+	// the owner-bearing release the close path now drives.
+	releasedSession *releasedClusterState
+}
+
+type releasedClusterState struct {
+	sessionID string
+	namespace string
+	userID    string
 }
 
 func newFakeRuntime() *fakeRuntime {
@@ -186,6 +200,15 @@ func (f *fakeRuntime) DeleteClusterSessionState(_ context.Context, _ string) err
 	f.deletedSnapshot = true
 	return nil
 }
+
+func (f *fakeRuntime) ReleaseClusterSessionState(_ context.Context, sessionID, namespace, userID string) error {
+	f.deletedLease = true
+	f.deletedSnapshot = true
+	f.releasedSession = &releasedClusterState{sessionID: sessionID, namespace: namespace, userID: userID}
+	return nil
+}
+
+func (f *fakeRuntime) ResumeWindow() time.Duration { return f.resumeWindow }
 
 func (f *fakeRuntime) AdjustClusterChannelSubscriptionsTimeout(string, int64) {}
 

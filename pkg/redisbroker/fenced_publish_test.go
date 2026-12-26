@@ -29,7 +29,6 @@ func TestRedisFencedPublish_ValidatesLeaseAtomically(t *testing.T) {
 		NodeID:        "node-a",
 		IncarnationID: "inc-a",
 		LeaseVersion:  7,
-		ExpiresAt:     time.Now().Add(time.Hour),
 	}
 	ok, err := directory.CompareAndSwapSessionLease(ctx, nil, lease, time.Minute)
 	require.NoError(t, err)

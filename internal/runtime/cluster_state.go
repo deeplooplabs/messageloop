@@ -12,16 +12,17 @@ import (
 const (
 	defaultClusterNodeLeaseTTL           = 90 * time.Second
 	defaultClusterNodeLeaseRenewInterval = 30 * time.Second
-	// defaultClusterSessionLeaseTTL is the expected session lease TTL for the
-	// default heartbeat config (idle=300s, ping=0): the owning node renews
-	// the lease only on ping/pong refreshes (throttled to every 10s), so a
-	// lease shorter than the idle timeout would let a live but idle session
-	// be taken over. sessionLeaseTTL() recomputes the TTL from the heartbeat
-	// config and can shrink below this constant for second-scale heartbeats.
-	defaultClusterSessionLeaseTTL    = 600 * time.Second
-	defaultClusterSessionSnapshotTTL = 24 * time.Hour
-	defaultClusterQueryProjectionTTL = 10 * time.Minute
+	defaultClusterSessionSnapshotTTL     = 24 * time.Hour
+	defaultClusterQueryProjectionTTL     = 10 * time.Minute
 )
+
+// DefaultResumeWindow is the detached retention window applied when
+// cluster.resume_window is not configured (S1M-10, design §3.2 detached
+// 保留期): a session left Detached for this long is deregistered (release +
+// hub removal). It is deliberately decoupled from the heartbeat configuration
+// — session leases carry no TTL anymore, so nothing else times a detached
+// session out.
+const DefaultResumeWindow = 10 * time.Minute
 
 func (noopSessionDirectory) PutNodeLease(context.Context, *ClusterNodeLease, time.Duration) error {
 	return nil
@@ -206,11 +207,26 @@ func (n *Node) clusterQueryStore() ClusterQueryStore {
 }
 
 // syncClusterSessionState writes the cluster-visible lease and snapshot for a
-// client session (AddClient, subscription saga, throttled ping/pong refresh).
-// The lease is never blindly PUT: it is claimed or refreshed with
-// CompareAndSwapSessionLease so a fencing taken over by another node is never
-// written back (KD-K4). A refresh keeps the lease version unchanged; only
+// client session (AddClient, subscription saga, the connect-path sync). The
+// lease is never blindly PUT: it is claimed or refreshed with an atomic
+// compare step so a fencing taken over by another node is never written back
+// (KD-K4). A refresh keeps the lease version unchanged; only
 // resumeRemoteSession bumps it during a cross-node takeover.
+//
+// S1M-10 cutover (design §3.2 注册/订阅变化):
+//   - Directories implementing SessionStateClaimer serve EVERY sync through
+//     the one-round-trip claim script — an absent lease is registered (lease
+//     without TTL + snapshot + owner-set join + user-index entry in one
+//     pipeline), a same-fence re-entry refreshes the snapshot idempotently,
+//     and any other fencing refuses without touching a key. No leading GET.
+//   - The refusal falls through to the legacy classification below: the noop
+//     directory keeps its S1M-09 contract (claimed=false → legacy path, which
+//     always succeeds there), and a real directory's refusal is a fence
+//     mismatch that the same classification reports as ErrSessionFenced.
+//   - The legacy path (fakes, noop) also reads nothing first: it CASes with
+//     the locally adopted fencing as the expected state. A lost CAS triggers
+//     exactly one GET to classify the failure (nil → claim re-entry, foreign
+//     or newer fencing → ErrSessionFenced, same-fence → one retry CAS).
 func (n *Node) syncClusterSessionState(ctx context.Context, client *Client) error {
 	if !n.ClusterEnabled() || client == nil {
 		return nil
@@ -220,18 +236,75 @@ func (n *Node) syncClusterSessionState(ctx context.Context, client *Client) erro
 	desired := n.clusterSessionLease(client)
 	snapshot := n.clusterSessionSnapshot(client)
 
+	// Registration / same-fence re-entry in one round trip (SessionStateClaimer,
+	// S1M-09): the claim script allocates the epoch for an absent lease, joins
+	// the owner set and the user index in the same pipeline, and refuses any
+	// other fencing without writing. The returned version is the epoch actually
+	// granted; AdoptLeaseVersion records it.
+	if claimer, ok := directory.(SessionStateClaimer); ok {
+		claimed, leaseVersion, err := claimer.ClaimSessionState(ctx, desired, snapshot, defaultClusterSessionSnapshotTTL)
+		if err != nil {
+			return err
+		}
+		if claimed {
+			client.AdoptLeaseVersion(leaseVersion)
+			return nil
+		}
+		// Refused: the lease exists with a non-matching fencing. The noop
+		// directory must keep its legacy path (S1M-09: claimed=false there
+		// means "no remote state", and the legacy CAS always succeeds), and a
+		// real directory's refusal is classified by the same fallback below.
+	}
+
+	// Refresh path: no leading GET — the locally adopted fencing (node,
+	// incarnation, lease version) IS the expected state (design §3.2 订阅变化).
+	ok, err := n.compareAndSwapSessionState(ctx, directory, desired, desired, snapshot)
+	if err != nil {
+		return err
+	}
+	if ok {
+		client.AdoptLeaseVersion(desired.LeaseVersion)
+		return nil
+	}
+	return n.classifySyncCASFailure(ctx, client, directory, desired, snapshot)
+}
+
+// classifySyncCASFailure runs after a lost refresh CAS and spends exactly one
+// GET to decide the outcome (design §3.2 订阅变化 fallback):
+//   - the lease is absent → the session was never registered (or was
+//     released): re-enter through the claim path — the claimer's script, or
+//     the legacy CAS(nil) for directories without the extension. A lost claim
+//     counts towards bind_fenced_total, exactly like the old first-registration
+//     CAS(nil) failure.
+//   - the lease names another node incarnation, or a version newer than the
+//     local one → this attachment is fenced (3502 path): count
+//     bind_refresh_fail_total and refuse without writing anything back.
+//   - the lease still names this fencing → a transient compare loss: one
+//     retry CAS with the observed record as expected. A local version greater
+//     than the observed one is the local-takeover path: the directory CAS
+//     allocates the next monotonic epoch for it.
+func (n *Node) classifySyncCASFailure(ctx context.Context, client *Client, directory SessionDirectory, desired *ClusterSessionLease, snapshot *ClusterSessionSnapshot) error {
 	current, err := directory.GetSessionLease(ctx, desired.SessionID)
 	if err != nil {
 		return err
 	}
 
-	// First registration: the directory has no record, so claim it with
-	// CAS(expected=nil). A blind SET could overwrite a lease another node
-	// registered in the meantime.
+	// Absent lease → claim re-entry (§2).
 	if current == nil {
-		ok, err := n.compareAndSwapSessionState(ctx, directory, nil, desired, snapshot)
-		if err != nil {
-			return err
+		if claimer, ok := directory.(SessionStateClaimer); ok {
+			claimed, leaseVersion, claimErr := claimer.ClaimSessionState(ctx, desired, snapshot, defaultClusterSessionSnapshotTTL)
+			if claimErr != nil {
+				return claimErr
+			}
+			if claimed {
+				client.AdoptLeaseVersion(leaseVersion)
+				return nil
+			}
+		}
+		// Legacy CAS(nil) claim (fakes, noop).
+		ok, claimErr := n.compareAndSwapSessionState(ctx, directory, nil, desired, snapshot)
+		if claimErr != nil {
+			return claimErr
 		}
 		if !ok {
 			if n.metrics != nil {
@@ -252,12 +325,7 @@ func (n *Node) syncClusterSessionState(ctx context.Context, client *Client) erro
 		return ErrSessionFenced
 	}
 	// A directory version newer than the local one means this attachment is
-	// stale (a newer generation already synced). An equal version is the
-	// same-fence refresh: TTL / LastActivity / UserID are refreshed and the
-	// lease version stays unchanged. A local version strictly greater is the
-	// local-takeover path: the directory CAS treats it as a new ownership epoch
-	// (still on this node/incarnation), allocates the next monotonic version,
-	// and AdoptLeaseVersion records the epoch actually granted.
+	// stale (a newer generation already synced).
 	if current.LeaseVersion > desired.LeaseVersion {
 		if n.metrics != nil {
 			n.metrics.BindRefreshFailTotal.Inc()
@@ -265,6 +333,11 @@ func (n *Node) syncClusterSessionState(ctx context.Context, client *Client) erro
 		return ErrSessionFenced
 	}
 
+	// Same fencing (equal or locally-newer version): one retry CAS with the
+	// observed record as expected. An equal version is the same-fence refresh
+	// (lease version unchanged); a strictly greater local version allocates
+	// the next epoch (the local-takeover path). The CAS writes the granted
+	// epoch into desired.LeaseVersion, so the client adopts what landed.
 	ok, err := n.compareAndSwapSessionState(ctx, directory, current, desired, snapshot)
 	if err != nil {
 		return err
@@ -288,22 +361,44 @@ func (n *Node) syncClusterSessionState(ctx context.Context, client *Client) erro
 // residual window is accepted for the fakes and the noop directory; the
 // production Redis path never takes it.
 func (n *Node) compareAndSwapSessionState(ctx context.Context, directory SessionDirectory, expected, desired *ClusterSessionLease, snapshot *ClusterSessionSnapshot) (bool, error) {
+	// S1M-10: session leases carry no TTL, so the leaseTTL argument is 0 —
+	// the signature stays (S1M-09 ruled the parameter ignored by the
+	// production backends) so the optional-interface shape is unchanged.
 	if cas, ok := directory.(SessionStateCompareAndSwapper); ok {
-		return cas.CompareAndSwapSessionState(ctx, expected, desired, snapshot, n.sessionLeaseTTL(), defaultClusterSessionSnapshotTTL)
+		return cas.CompareAndSwapSessionState(ctx, expected, desired, snapshot, 0, defaultClusterSessionSnapshotTTL)
 	}
-	ok, err := directory.CompareAndSwapSessionLease(ctx, expected, desired, n.sessionLeaseTTL())
+	ok, err := directory.CompareAndSwapSessionLease(ctx, expected, desired, 0)
 	if err != nil || !ok {
 		return ok, err
 	}
 	return true, directory.PutSessionSnapshot(ctx, snapshot, defaultClusterSessionSnapshotTTL)
 }
 
-func (n *Node) deleteClusterSessionState(ctx context.Context, sessionID string) error {
+// deleteClusterSessionState ends a session's cluster-visible state (the close
+// path and the resume_window expiry). S1M-10 cutover (design §3.2 注销):
+// directories implementing SessionStateReleaser pay ONE owner-exact round
+// trip — lease, snapshot and offsets are deleted and the owner-set / user-set
+// members are SREM'd inside the release script; a lease re-owned by a
+// concurrent takeover is never touched (released=false, nothing written).
+// namespace/userID key the user-set entry; an empty userID makes the script
+// SREM the owner set as KEYS[5] (idempotent — the member must go regardless),
+// matching the design's anonymous-session rule.
+//
+// Directories without the extension keep the legacy path whole.
+func (n *Node) deleteClusterSessionState(ctx context.Context, sessionID, namespace, userID string) error {
 	if !n.ClusterEnabled() || sessionID == "" {
 		return nil
 	}
 
 	directory := n.clusterSessionDirectory()
+
+	if releaser, ok := directory.(SessionStateReleaser); ok {
+		_, err := releaser.ReleaseSessionState(ctx, sessionID, ClusterNodeProjection{
+			NodeID:        n.ClusterNodeID(),
+			IncarnationID: n.ClusterIncarnationID(),
+		}, namespace, userID)
+		return err
+	}
 
 	// Ownership pre-check (fast path): only delete state that this node
 	// incarnation owns, or whose lease is already gone. A fresh lease
@@ -313,7 +408,7 @@ func (n *Node) deleteClusterSessionState(ctx context.Context, sessionID string) 
 	if err != nil {
 		return err
 	}
-	if lease != nil && lease.ExpiresAt.After(time.Now()) &&
+	if lease != nil &&
 		(lease.NodeID != "" || lease.IncarnationID != "") &&
 		(lease.NodeID != n.ClusterNodeID() || lease.IncarnationID != n.ClusterIncarnationID()) {
 		return nil
@@ -325,11 +420,8 @@ func (n *Node) deleteClusterSessionState(ctx context.Context, sessionID string) 
 	// reader's DEL would then delete the NEW owner's fencing, re-opening the
 	// session to yet another takeover (double takeover). When the directory
 	// offers the atomic compare-and-delete, the delete only lands while the
-	// lease still names this node incarnation. An expired lease naming
-	// another incarnation is deliberately left to its key TTL on this path:
-	// a same-fence renewal keeps the lease_version, so an observed expiry is
-	// not proof of abandonment and the owner check is the only safe gate.
-	// Directories without the extension keep the plain delete (fakes, noop).
+	// lease still names this node incarnation. Directories without the
+	// extension keep the plain delete (fakes, noop).
 	if ownerDeleter, ok := directory.(SessionLeaseOwnerDeleter); ok {
 		if _, err := ownerDeleter.DeleteSessionLeaseIfOwner(ctx, sessionID, n.ClusterNodeID(), n.ClusterIncarnationID()); err != nil {
 			return err
@@ -367,7 +459,6 @@ func (n *Node) clusterSessionLease(client *Client) *ClusterSessionLease {
 		Authenticated:  id.Authenticated,
 		ConnectedAt:    id.ConnectedAt.UnixMilli(),
 		LastActivityAt: id.LastActivity.UnixMilli(),
-		ExpiresAt:      time.Now().Add(n.sessionLeaseTTL()),
 	}
 }
 

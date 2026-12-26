@@ -27,7 +27,6 @@ func TestAudit_DelayedSameOwnerDeleteDeletesNewerLease(t *testing.T) {
 		NodeID:        "node-a",
 		IncarnationID: "inc-a",
 		LeaseVersion:  10,
-		ExpiresAt:     time.Now().Add(time.Hour),
 	}
 	ok, err := directory.CompareAndSwapSessionLease(ctx, nil, first, time.Minute)
 	require.NoError(t, err)
@@ -38,7 +37,6 @@ func TestAudit_DelayedSameOwnerDeleteDeletesNewerLease(t *testing.T) {
 		NodeID:        "node-a",
 		IncarnationID: "inc-a",
 		LeaseVersion:  11,
-		ExpiresAt:     time.Now().Add(time.Hour),
 	}
 	ok, err = directory.CompareAndSwapSessionLease(ctx, first, newer, time.Minute)
 	require.NoError(t, err)

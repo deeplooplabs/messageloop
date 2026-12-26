@@ -186,11 +186,12 @@ func TestHeartbeat_IdleAndPingDisabledKeepsConnection(t *testing.T) {
 	assert.Zero(t, outboundPingCount(transport))
 }
 
-// TestHeartbeat_PongRefreshesPresenceAndLease: with ping_interval>0 a client
-// that only answers with Pongs must trigger the same throttled presence /
-// cluster refresh as handlePing (first Pong refreshes, second within the 10s
-// window does not).
-func TestHeartbeat_PongRefreshesPresenceAndLease(t *testing.T) {
+// TestHeartbeat_PongDoesNotRefreshPresenceOrLease pins the S1M-10 steady
+// state for clients that only answer server pings (design §2.1 #1/#4, §3.2
+// 刷新): a Pong refreshes lastActivity — and NOTHING else. The cluster
+// directory and the presence store see zero additional traffic; the session
+// leases carry no TTL and liveness derives from the owning node incarnation.
+func TestHeartbeat_PongDoesNotRefreshPresenceOrLease(t *testing.T) {
 	ctx := context.Background()
 	directory := &countingSessionDirectory{fakeSessionDirectory: &fakeSessionDirectory{}}
 	runtime, err := NewCluster(ClusterOptions{Enabled: true, NodeID: "node-a", IncarnationID: "inc-a", Backend: "memory"}, ClusterDependencies{
@@ -205,7 +206,7 @@ func TestHeartbeat_PongRefreshesPresenceAndLease(t *testing.T) {
 	presence := &countingPresenceStore{PresenceStore: node.presence}
 	node.presence = presence
 
-	client, _ := newHeartbeatClient(t, node)
+	client, transport := newHeartbeatClient(t, node)
 	client.ForceTestIDs("sess-pong", "user-pong", "client-pong")
 	require.NoError(t, client.HandleMessage(ctx, &clientpb.InboundMessage{
 		Id: "sub-1",
@@ -228,20 +229,19 @@ func TestHeartbeat_PongRefreshesPresenceAndLease(t *testing.T) {
 		}))
 	}
 
-	// First Pong: must refresh presence AND cluster state exactly once.
+	// Pongs must not touch the cluster directory or the presence store at
+	// all — the throttled refresh path was deleted (S1M-10 §4).
 	pong("pong-1")
-	require.Eventually(t, func() bool {
-		return directory.count() >= baseline+2 && presence.count() > presenceBaseline
-	}, 2*time.Second, 20*time.Millisecond)
-	assert.Equal(t, baseline+2, directory.count(), "one Pong must trigger exactly one cluster refresh")
-	afterFirst := directory.count()
-	presenceAfterFirst := presence.count()
-
-	// A second Pong inside the throttle window must not refresh again.
 	pong("pong-2")
-	time.Sleep(400 * time.Millisecond)
-	assert.Equal(t, afterFirst, directory.count(), "second Pong within the interval must not refresh")
-	assert.Equal(t, presenceAfterFirst, presence.count())
+	require.Never(t, func() bool {
+		return directory.count() != baseline || presence.count() != presenceBaseline
+	}, 400*time.Millisecond, 20*time.Millisecond,
+		"pongs must not refresh presence or the cluster state (S1M-10)")
+	assert.Equal(t, baseline, directory.count())
+	assert.Equal(t, presenceBaseline, presence.count())
+
+	// The connection stays alive and keeps answering pings.
+	require.False(t, transport.isClosed())
 }
 
 // TestHeartbeat_AnyInboundCancelsPingDeadline: a business frame (not a Pong)
@@ -285,20 +285,24 @@ func TestHeartbeat_AnyInboundCancelsPingDeadline(t *testing.T) {
 	assert.Zero(t, testutil.ToFloat64(node.metrics.HeartbeatIdleDisconnects))
 }
 
-// TestHeartbeat_SessionLeaseTTLFormula pins the lease formula: default config
-// -> 600s, short heartbeat -> short lease, disabled heartbeat -> 600s.
-func TestHeartbeat_SessionLeaseTTLFormula(t *testing.T) {
+// TestNode_ResumeWindowDefaultAndSetter pins the S1M-10 detached retention
+// window: NewNode defaults it to DefaultResumeWindow (decoupled from the
+// heartbeat configuration — session leases carry no TTL anymore, so the old
+// sessionLeaseTTL formula is gone) and cmd wiring overrides it via
+// SetResumeWindow (cluster.resume_window).
+func TestNode_ResumeWindowDefaultAndSetter(t *testing.T) {
 	node := NewNode(nil)
-	assert.Equal(t, 600*time.Second, node.sessionLeaseTTL(), "default config must keep the 600s lease")
+	assert.Equal(t, DefaultResumeWindow, node.ResumeWindow(), "the default window must not depend on the heartbeat config")
 
 	short := NewNode(&config.Server{Heartbeat: config.Heartbeat{IdleTimeout: "15s", PingInterval: "5s", PingTimeout: "3s"}})
-	assert.Equal(t, 35*time.Second, short.sessionLeaseTTL(), "max(30s, 2*15s, 3*5s, 15s+10s+10s)=35s")
+	assert.Equal(t, DefaultResumeWindow, short.ResumeWindow(),
+		"the resume window must stay decoupled from the heartbeat configuration (S1M-10 §6)")
 
-	disabled := NewNode(&config.Server{Heartbeat: config.Heartbeat{IdleTimeout: "0s", PingInterval: "0s"}})
-	assert.Equal(t, 600*time.Second, disabled.sessionLeaseTTL(), "disabled heartbeat must not shorten the lease")
+	node.SetResumeWindow(0)
+	assert.Zero(t, node.ResumeWindow(), "0 disables the detached retention timer")
 
-	pingOnly := NewNode(&config.Server{Heartbeat: config.Heartbeat{IdleTimeout: "0s", PingInterval: "5s", PingTimeout: "3s"}})
-	assert.Equal(t, 30*time.Second, pingOnly.sessionLeaseTTL(), "ping-only must still floor at 30s")
+	node.SetResumeWindow(90 * time.Second)
+	assert.Equal(t, 90*time.Second, node.ResumeWindow())
 }
 
 // TestHeartbeat_ValidateRejectsSubSecond: non-zero idle / ping_interval /

@@ -72,7 +72,8 @@ func (n *Node) resumeRemoteSession(ctx context.Context, client *Client, sessionI
 	// Claim the lease atomically with CompareAndSwapSessionLease: another
 	// node may have taken over the session while this resume was in flight.
 	// A failed CAS aborts the resume without issuing a takeover command or
-	// restoring any subscription state.
+	// restoring any subscription state. The leaseTTL argument is 0 since
+	// S1M-09/S1M-10: session leases carry no TTL.
 	desired := &ClusterSessionLease{
 		SessionID:      lease.SessionID,
 		NodeID:         n.ClusterNodeID(),
@@ -84,7 +85,6 @@ func (n *Node) resumeRemoteSession(ctx context.Context, client *Client, sessionI
 		Authenticated:  lease.Authenticated,
 		ConnectedAt:    lease.ConnectedAt,
 		LastActivityAt: time.Now().UnixMilli(),
-		ExpiresAt:      time.Now().Add(n.sessionLeaseTTL()),
 	}
 	if desired.Namespace == "" {
 		// Pre-namespace lease (or empty-proxy session): adopt the resuming
@@ -95,7 +95,7 @@ func (n *Node) resumeRemoteSession(ctx context.Context, client *Client, sessionI
 	// the end of the takeover branch (including the KD-K30 dead-node bypass),
 	// both the old remote attachment and this one may be live.
 	dualActivationStart := time.Now()
-	claimed, err := directory.CompareAndSwapSessionLease(ctx, lease, desired, n.sessionLeaseTTL())
+	claimed, err := directory.CompareAndSwapSessionLease(ctx, lease, desired, 0)
 	if err != nil {
 		return nil, false, err
 	}
@@ -176,8 +176,7 @@ func (n *Node) rollbackSessionTakeover(ctx context.Context, directory SessionDir
 	if rollback.LeaseVersion <= claimed.LeaseVersion {
 		rollback.LeaseVersion = claimed.LeaseVersion + 1
 	}
-	rollback.ExpiresAt = time.Now().Add(n.sessionLeaseTTL())
-	ok, err := directory.CompareAndSwapSessionLease(ctx, claimed, &rollback, n.sessionLeaseTTL())
+	ok, err := directory.CompareAndSwapSessionLease(ctx, claimed, &rollback, 0)
 	if err != nil {
 		log.ErrorContext(ctx, "failed to roll back session takeover lease", err, "session", claimed.SessionID)
 		return

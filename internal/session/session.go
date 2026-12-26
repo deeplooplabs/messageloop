@@ -173,9 +173,13 @@ type Session struct {
 	// ConnectionsTotal; Close only decrements the gauge when it is set.
 	metricsCharged bool
 
-	// lastClusterSyncNano is the UnixNano timestamp of the last presence /
-	// cluster refresh triggered by a ping, used to throttle repeated syncs.
-	lastClusterSyncNano atomic.Int64
+	// detachTimer is the resume_window expiry armed by Detach (S1M-10, design
+	// §3.2 detached 保留期): a session left Detached for the configured
+	// window is deregistered (release + hub removal). The callback re-checks
+	// the state atomically, so a local resume (reattach) that wins the race
+	// between the timer firing and the terminal transition survives. Guarded
+	// by mu; nil when the runtime configures no window (0 = disabled).
+	detachTimer *time.Timer
 }
 
 // Client is the transitional alias for Session (PR-KA-B1 §2): the kernel type
@@ -340,6 +344,9 @@ func (s *Session) Attach(att *Attachment) error {
 	if wasDetached {
 		queue = newSendQueue()
 		s.out = queue
+		// The resume landed inside the window: the detached-expiry timer has
+		// no business left to do.
+		s.stopDetachTimerLocked()
 	}
 	if wasDetached || s.opCtx == nil {
 		s.resetOperationContextLocked(s.ctx)
@@ -366,6 +373,11 @@ func (s *Session) contextSnapshot() context.Context {
 // writer is stopped and the queue is dropped. The session stays in the Hub
 // (state Detached) for the local takeover window. Detach on a non-Attached
 // session is a no-op (§8).
+//
+// S1M-10: the detached window is no longer unbounded — Detach arms the
+// resume_window expiry (cluster.resume_window, design §3.2 detached 保留期).
+// When the timer fires on a session still in Detached, it is deregistered
+// (release + hub removal); a reattach inside the window cancels the timer.
 func (s *Session) Detach(reason Disconnect) {
 	s.mu.Lock()
 	if s.state != SessionAttached {
@@ -383,6 +395,46 @@ func (s *Session) Detach(reason Disconnect) {
 	if att != nil && att.Transport != nil {
 		_ = att.Transport.Close(reason)
 	}
+	s.armDetachExpiry()
+}
+
+// armDetachExpiry arms the resume_window timer after a successful Detach.
+// A window of 0 (or a nil runtime) disables the timer entirely: the detached
+// handover keeps today's semantics — the same-goroutine takeoverBy either
+// reattaches immediately or falls into an explicit Close, so nothing lingers.
+func (s *Session) armDetachExpiry() {
+	if s.rt == nil {
+		return
+	}
+	window := s.rt.ResumeWindow()
+	if window <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != SessionDetached {
+		return
+	}
+	s.stopDetachTimerLocked()
+	s.detachTimer = time.AfterFunc(window, s.detachExpired)
+}
+
+// stopDetachTimerLocked disarms the resume_window expiry. Callers hold mu.
+func (s *Session) stopDetachTimerLocked() {
+	if s.detachTimer != nil {
+		s.detachTimer.Stop()
+		s.detachTimer = nil
+	}
+}
+
+// detachExpired is the resume_window expiry callback (S1M-10): deregister a
+// session still left in Detached — presence leave, subscription removal, hub
+// removal and the owner-exact release, i.e. the full close path (design §3.2
+// 注销 lists "detached 超过 resume_window" among the Close triggers). The
+// closeTerminal claim is atomic under mu: a local resume that reattaches
+// between the timer firing and the claim wins and the session survives.
+func (s *Session) detachExpired() {
+	_ = s.closeTerminal(DisconnectIdleTimeout, true)
 }
 
 // Fence closes a session that another owner took over (KD-K5): local
@@ -418,6 +470,7 @@ func (s *Session) fence(reason Disconnect, allowRollback bool) error {
 	}
 	s.state = SessionClosed
 	s.stopHeartbeatLocked()
+	s.stopDetachTimerLocked()
 	s.stopWriterLocked()
 	s.cancelOperationsLocked(fmt.Errorf("%w: %w", ErrSessionFenced, ErrSessionOperationFenced))
 	channels := make([]string, 0, len(s.subscribedChannels))
@@ -510,13 +563,22 @@ func (s *Session) Close(reason Disconnect) error {
 	if c != s {
 		return c.Close(reason)
 	}
+	return c.closeTerminal(reason, false)
+}
+
+// closeTerminal claims the terminal Closed transition and runs the full
+// close body. requireDetached restricts the claim to a Detached session —
+// the resume_window expiry (S1M-10) uses it so a local resume that reattaches
+// between the timer firing and the claim wins the race and survives.
+func (s *Session) closeTerminal(reason Disconnect, requireDetached bool) error {
 	s.mu.Lock()
-	if s.state == SessionClosed {
+	if s.state == SessionClosed || (requireDetached && s.state != SessionDetached) {
 		s.mu.Unlock()
 		return nil
 	}
 	s.state = SessionClosed
 	s.stopHeartbeatLocked()
+	s.stopDetachTimerLocked()
 	s.stopWriterLocked()
 	s.cancelOperationsLocked(errSessionClosed)
 	// S1M-03: the closed session can never emit occupancy again, so its
@@ -530,6 +592,7 @@ func (s *Session) Close(reason Disconnect) error {
 	}
 	sessionID := s.session
 	userID := s.user
+	namespace := s.namespace
 	metricsCharged := s.metricsCharged
 	att := s.attachment
 	s.attachment = nil
@@ -589,11 +652,13 @@ func (s *Session) Close(reason Disconnect) error {
 
 	// Only remove the hub entry (and the matching cluster state) when this
 	// session still owns it: a failed resume or a takeover must not evict
-	// the session currently being served.
+	// the session currently being served. The release carries this session's
+	// identity so the one-round-trip release script (S1M-10 §5) SREMs the
+	// right user-index member next to the owner-set member.
 	if sessionID != "" {
 		if s.rt.Hub().RemoveSessionIfMatches(sessionID, s) {
-			if err := s.rt.DeleteClusterSessionState(context.Background(), sessionID); err != nil {
-				log.WarnContext(context.Background(), "failed to delete cluster session state", "session", sessionID, "error", err)
+			if err := s.rt.ReleaseClusterSessionState(context.Background(), sessionID, namespace, userID); err != nil {
+				log.WarnContext(context.Background(), "failed to release cluster session state", "session", sessionID, "error", err)
 			}
 		}
 	}

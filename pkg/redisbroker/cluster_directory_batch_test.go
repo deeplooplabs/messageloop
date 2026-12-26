@@ -65,7 +65,6 @@ func TestSessionDirectory_GetSessionLeasesMGET(t *testing.T) {
 			UserID:        user,
 			Namespace:     "dev",
 			LeaseVersion:  1,
-			ExpiresAt:     time.Now().Add(time.Minute),
 		}
 	}
 	for _, l := range []*cluster.ClusterSessionLease{lease("sess-1", "U"), lease("sess-3", "U")} {

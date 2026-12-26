@@ -55,6 +55,14 @@ func main() {
 		}
 
 		node := runtime.NewNode(&cfg.Server)
+		// cluster.resume_window (S1M-10): the detached retention window the
+		// session expiry timers read. NewNode defaults it to 10m; an explicit
+		// value overrides (0 disables the detached retention timer), and an
+		// empty or unparsable value keeps the default (Validate rejects the
+		// latter before startup reaches here).
+		if d, err := time.ParseDuration(cfg.Cluster.ResumeWindow); err == nil {
+			node.SetResumeWindow(d)
+		}
 		reg := prometheus.NewRegistry()
 		reg.MustRegister(
 			collectors.NewGoCollector(),

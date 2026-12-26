@@ -57,6 +57,15 @@ type ClusterConfig struct {
 	Enabled bool   `yaml:"enabled" json:"enabled" mapstructure:"enabled"`
 	NodeID  string `yaml:"node_id" json:"node_id" mapstructure:"node_id"`
 	Backend string `yaml:"backend" json:"backend" mapstructure:"backend"`
+	// ResumeWindow is the detached retention window (S1M-10, design §3.2
+	// detached 保留期): a session left Detached is deregistered (release + hub
+	// removal) after this long. Duration string; omitted → the runtime default
+	// (10m); explicit values must parse and be non-negative. 0 disables the
+	// detached retention timer entirely — with no TTL on session leases
+	// nothing else times a detached handover out, which matches today's
+	// semantics where a Detached session is always resolved synchronously by
+	// the local resume (reattach or explicit close).
+	ResumeWindow string `yaml:"resume_window" json:"resume_window" mapstructure:"resume_window"`
 	// HMACKey is the inline HMAC-SHA256 key for the cluster command bus
 	// (at least 32 bytes). Exactly one of HMACKey / HMACKeyFile must be set
 	// when the cluster is enabled. The key never enters Redis, logs, or
@@ -858,6 +867,20 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("only one of hmac_key or hmac_key_file may be set")
 		case key != "" && len([]byte(key)) < minClusterHMACKeyBytes:
 			return fmt.Errorf("cluster.hmac_key must be at least 32 bytes")
+		}
+	}
+
+	// cluster.resume_window (S1M-10, design §3.2 detached 保留期): an explicit
+	// value must parse as a duration and be non-negative. Omitted keeps the
+	// runtime default; an explicit 0 disables the detached retention timer
+	// (the detached handover resolves synchronously, as today).
+	if c.Cluster.ResumeWindow != "" {
+		d, err := time.ParseDuration(c.Cluster.ResumeWindow)
+		if err != nil {
+			return fmt.Errorf("invalid duration for cluster.resume_window: %w", err)
+		}
+		if d < 0 {
+			return fmt.Errorf("cluster.resume_window must be >= 0 (0 disables the detached retention timer), got %q", c.Cluster.ResumeWindow)
 		}
 	}
 

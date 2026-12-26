@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"testing"
+	"time"
 
 	clientpb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2"
 	"github.com/stretchr/testify/assert"
@@ -175,4 +176,78 @@ func TestSession_ChainedResume_CurrentConnectionDeathClosesSession(t *testing.T)
 		assert.Nil(t, node.hub.LookupSession("sess-chain-loop"))
 		assert.Zero(t, node.hub.NumSubscribers(resumeTestChannel))
 	})
+}
+
+// --- S1M-10: the resume_window detached-expiry timer (design §3.2 detached
+// 保留期). Detach arms the expiry; a session still Detached when it fires is
+// deregistered (release + hub removal), a reattach inside the window
+// disarms it, and window 0 keeps today's timer-free semantics. ---
+
+// TestSession_ResumeWindowExpiryDeregistersDetachedSession verifies the
+// expiry path: Detach + window elapsed → the full close (release with the
+// session's identity, hub removal, subscription teardown).
+func TestSession_ResumeWindowExpiryDeregistersDetachedSession(t *testing.T) {
+	node := newFakeRuntime()
+	node.resumeWindow = 30 * time.Millisecond
+
+	sess := newResumableSession(t, node, "sess-rw-expire")
+	sess.Detach(Disconnect{})
+	require.Equal(t, SessionDetached, sess.State())
+
+	require.Eventually(t, func() bool { return sess.State() == SessionClosed },
+		2*time.Second, 5*time.Millisecond, "the resume_window expiry must close the detached session")
+	assert.Nil(t, node.hub.LookupSession("sess-rw-expire"), "the hub entry must be removed")
+	assert.Zero(t, node.hub.NumSubscribers(resumeTestChannel), "the subscriptions must be torn down")
+	require.NotNil(t, node.releasedSession, "the cluster state must be released")
+	assert.Equal(t, "sess-rw-expire", node.releasedSession.sessionID)
+	assert.Equal(t, "user-1", node.releasedSession.userID, "the release must carry the user-set identity")
+}
+
+// TestSession_ResumeWindowReattachInsideWindowSurvives verifies the in-window
+// regression: a reattach (local resume) before the expiry cancels the timer —
+// the session is still Attached and serving well after the window would have
+// fired had the reattach not disarmed it. Nothing is released by the expiry.
+func TestSession_ResumeWindowReattachInsideWindowSurvives(t *testing.T) {
+	node := newFakeRuntime()
+	node.resumeWindow = 60 * time.Millisecond
+
+	sess := newResumableSession(t, node, "sess-rw-reattach")
+	shellY, transportZ, closeConnY := newResumeShell(t, node)
+	resumeOnto(t, shellY, sess)
+	require.Equal(t, SessionAttached, sess.State())
+
+	// Outlive the window: the reattach disarmed the timer, so the session
+	// must still be serving — no expiry close, no release.
+	time.Sleep(200 * time.Millisecond)
+	assertSessionServing(t, node, sess, transportZ)
+	assert.Nil(t, node.releasedSession, "the expiry must not release a reattached session")
+
+	// The current connection's death closes the session normally.
+	require.NoError(t, closeConnY())
+	assert.Equal(t, SessionClosed, sess.State())
+	require.NotNil(t, node.releasedSession)
+	assert.Equal(t, "sess-rw-reattach", node.releasedSession.sessionID)
+}
+
+// TestSession_ResumeWindowZeroDisablesExpiry pins the 0-value semantics: no
+// retention timer is armed, so a Detached session is only resolved by the
+// synchronous handover (reattach or explicit Close) — today's behavior.
+func TestSession_ResumeWindowZeroDisablesExpiry(t *testing.T) {
+	node := newFakeRuntime()
+	require.Zero(t, node.resumeWindow, "the default fake runtime configures no window")
+
+	sess := newResumableSession(t, node, "sess-rw-zero")
+	sess.Detach(Disconnect{})
+	require.Equal(t, SessionDetached, sess.State())
+
+	// Well past any plausible timer tick: still Detached, still registered.
+	time.Sleep(60 * time.Millisecond)
+	assert.Equal(t, SessionDetached, sess.State())
+	assert.Same(t, sess, node.hub.LookupSession("sess-rw-zero"))
+	assert.Nil(t, node.releasedSession, "no release may run without a window")
+
+	// The synchronous handover still resolves it (explicit Close).
+	require.NoError(t, sess.Close(Disconnect{}))
+	assert.Equal(t, SessionClosed, sess.State())
+	require.NotNil(t, node.releasedSession)
 }

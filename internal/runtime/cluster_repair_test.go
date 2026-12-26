@@ -136,11 +136,11 @@ func TestClusterRepairer_OnLeaveInvalidatesDeadIncarnation(t *testing.T) {
 	directory.putNodeLease(&ClusterNodeLease{NodeID: "node-b", IncarnationID: "inc-b", ExpiresAt: time.Now().Add(time.Minute)})
 	directory.putSessionLease(&ClusterSessionLease{
 		SessionID: "sess-b", NodeID: "node-b", IncarnationID: "inc-b",
-		UserID: "U1", LeaseVersion: 3, ExpiresAt: time.Now().Add(10 * time.Minute),
+		UserID: "U1", LeaseVersion: 3,
 	})
 	directory.putSessionLease(&ClusterSessionLease{
 		SessionID: "sess-self", NodeID: "node-self", IncarnationID: "inc-self",
-		UserID: "U2", LeaseVersion: 1, ExpiresAt: time.Now().Add(10 * time.Minute),
+		UserID: "U2", LeaseVersion: 1,
 	})
 	store := &repairTestQueryStore{}
 
@@ -189,7 +189,7 @@ func TestClusterRepairer_NeverOnLeavesSelf(t *testing.T) {
 	directory.putNodeLease(&ClusterNodeLease{NodeID: "node-self", IncarnationID: "inc-self", ExpiresAt: time.Now().Add(time.Minute)})
 	directory.putSessionLease(&ClusterSessionLease{
 		SessionID: "sess-self", NodeID: "node-self", IncarnationID: "inc-self",
-		LeaseVersion: 1, ExpiresAt: time.Now().Add(10 * time.Minute),
+		LeaseVersion: 1,
 	})
 
 	var leaves []string
@@ -217,7 +217,7 @@ func TestClusterRepairer_ExpiredNodeLeaseCountsAsLeft(t *testing.T) {
 	directory.putNodeLease(&ClusterNodeLease{NodeID: "node-b", IncarnationID: "inc-b", ExpiresAt: time.Now().Add(time.Minute)})
 	directory.putSessionLease(&ClusterSessionLease{
 		SessionID: "sess-b", NodeID: "node-b", IncarnationID: "inc-b",
-		LeaseVersion: 1, ExpiresAt: time.Now().Add(10 * time.Minute),
+		LeaseVersion: 1,
 	})
 
 	var leaves []string

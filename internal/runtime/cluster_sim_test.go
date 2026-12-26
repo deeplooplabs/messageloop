@@ -186,7 +186,6 @@ func TestSim_DeadNodeOnLeave(t *testing.T) {
 			NodeID:        nodeID,
 			IncarnationID: incarnationID,
 			StartedAt:     time.Now(),
-			ExpiresAt:     time.Now().Add(time.Hour),
 		}, time.Hour))
 	}
 	putNodeLease("node-a", "inc-a")
@@ -213,7 +212,6 @@ func TestSim_DeadNodeOnLeave(t *testing.T) {
 		NodeID:        "node-b",
 		IncarnationID: "inc-b",
 		LeaseVersion:  1,
-		ExpiresAt:     time.Now().Add(time.Hour),
 	}, time.Hour)
 	require.NoError(t, err)
 	require.True(t, ok, "CAS(nil) succeeds after OnLeave")
@@ -233,7 +231,6 @@ func TestSim_CasNilOnlyOneWins(t *testing.T) {
 			NodeID:        nodeID,
 			IncarnationID: incarnationID,
 			LeaseVersion:  1,
-			ExpiresAt:     time.Now().Add(time.Hour),
 		}
 	}
 
@@ -262,4 +259,44 @@ func TestSim_CasNilOnlyOneWins(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, winner, lease.NodeID, "the loser must not overwrite the winner's lease")
 	require.Equal(t, uint64(1), lease.LeaseVersion)
+}
+
+// TestSim_ClaimAndReleaseOwnerSets (S1M-10 §2/§5 caller cutover): AddClient
+// registers through the one-round-trip claim (owner set + user index joined
+// by the script, adopted epoch recorded on the session) and the close path
+// releases through the owner-exact release (owner-set member, user-set
+// member, lease, snapshot and offsets all go in one step).
+func TestSim_ClaimAndReleaseOwnerSets(t *testing.T) {
+	w := sim.NewWorld()
+	ctx := context.Background()
+
+	client, err := w.AddClient(w.A, "sess-cutover", "user-cutover", "client-cutover")
+	require.NoError(t, err)
+	requireLease(t, w, "sess-cutover", "node-a", "inc-a", 1)
+
+	// The claim joined both sets and the client adopted the granted epoch.
+	require.Contains(t, w.Dir.OwnerSessions("node-a", "inc-a"), "sess-cutover")
+	sessions, err := w.Dir.ListUserSessions(ctx, "", "user-cutover")
+	require.NoError(t, err)
+	require.Contains(t, sessions, "sess-cutover")
+	require.Equal(t, uint64(1), client.SnapshotIdentity().LeaseVersion)
+
+	// A same-fence re-entry (the subscribe saga path) keeps the fencing.
+	require.NoError(t, runtime.SimSyncClusterSessionState(w.A, ctx, client))
+	requireLease(t, w, "sess-cutover", "node-a", "inc-a", 1)
+	require.Contains(t, w.Dir.OwnerSessions("node-a", "inc-a"), "sess-cutover")
+
+	// The close path releases everything in one owner-exact round trip.
+	require.NoError(t, client.Close(protocol.Disconnect{}))
+	require.Nil(t, w.A.Hub().LookupSession("sess-cutover"), "the hub entry must go")
+	lease, err := w.Dir.GetSessionLease(ctx, "sess-cutover")
+	require.NoError(t, err)
+	require.Nil(t, lease, "the release deletes the lease")
+	snapshot, err := w.Dir.GetSessionSnapshot(ctx, "sess-cutover")
+	require.NoError(t, err)
+	require.Nil(t, snapshot, "the release deletes the snapshot")
+	require.Empty(t, w.Dir.OwnerSessions("node-a", "inc-a"), "the owner-set member must go")
+	sessions, err = w.Dir.ListUserSessions(ctx, "", "user-cutover")
+	require.NoError(t, err)
+	require.Empty(t, sessions, "the user-set member must go")
 }

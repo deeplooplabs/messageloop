@@ -161,7 +161,8 @@ func clusterTestNode(t *testing.T, directory SessionDirectory) *Node {
 }
 
 // TestClusterSessionSync_RefreshKeepsVersion verifies §6.1: two consecutive
-// syncs of the same client refresh the lease TTL but never bump the version.
+// syncs of the same client never bump the version — and, since S1M-10, read
+// nothing first (the locally adopted fencing IS the expected CAS state).
 func TestClusterSessionSync_RefreshKeepsVersion(t *testing.T) {
 	directory := &fakeSessionDirectory{}
 	node := clusterTestNode(t, directory)
@@ -175,16 +176,20 @@ func TestClusterSessionSync_RefreshKeepsVersion(t *testing.T) {
 	first, err := directory.GetSessionLease(context.Background(), "sess-refresh")
 	require.NoError(t, err)
 	require.NotNil(t, first)
+	getsAfterRegistration := directory.getCalls
 
 	time.Sleep(time.Millisecond)
 	require.NoError(t, node.syncClusterSessionState(context.Background(), client))
+	// Assert BEFORE the verification read below: the only GetSessionLease
+	// call between the two counter snapshots must be this test's own.
+	require.Equal(t, getsAfterRegistration, directory.getCalls,
+		"a successful same-fence refresh must not GET first (S1M-10: CAS with the local expected)")
 	second, err := directory.GetSessionLease(context.Background(), "sess-refresh")
 	require.NoError(t, err)
 	require.NotNil(t, second)
 
 	require.Equal(t, first.LeaseVersion, second.LeaseVersion, "refresh must not bump the lease version")
 	require.Equal(t, "node-a", second.NodeID)
-	require.True(t, second.ExpiresAt.After(first.ExpiresAt), "refresh must extend the lease TTL")
 }
 
 // TestClusterSessionSync_FencedWhenAnotherOwnerWins verifies §6.2 (the core
@@ -205,7 +210,6 @@ func TestClusterSessionSync_FencedWhenAnotherOwnerWins(t *testing.T) {
 		NodeID:        "node-b",
 		IncarnationID: "inc-b",
 		LeaseVersion:  2,
-		ExpiresAt:     time.Now().Add(time.Hour),
 	}
 
 	err = node.syncClusterSessionState(context.Background(), client)
@@ -255,7 +259,6 @@ func TestClusterSessionSync_ConcurrentCASNilOnlyOneWins(t *testing.T) {
 				NodeID:        "node-a",
 				IncarnationID: "inc-a",
 				LeaseVersion:  1,
-				ExpiresAt:     time.Now().Add(time.Minute),
 			}
 			ok, err := directory.CompareAndSwapSessionLease(context.Background(), nil, claim, time.Minute)
 			require.NoError(t, err)
@@ -319,7 +322,6 @@ func TestClusterSessionSync_Metrics_RefreshFencedCounted(t *testing.T) {
 				NodeID:        "node-b",
 				IncarnationID: "inc-b",
 				LeaseVersion:  2,
-				ExpiresAt:     time.Now().Add(time.Hour),
 			}},
 		},
 		{
@@ -329,7 +331,6 @@ func TestClusterSessionSync_Metrics_RefreshFencedCounted(t *testing.T) {
 				NodeID:        "node-a",
 				IncarnationID: "inc-a",
 				LeaseVersion:  5,
-				ExpiresAt:     time.Now().Add(time.Hour),
 			}},
 		},
 		{
@@ -341,7 +342,6 @@ func TestClusterSessionSync_Metrics_RefreshFencedCounted(t *testing.T) {
 					NodeID:        "node-a",
 					IncarnationID: "inc-a",
 					LeaseVersion:  1,
-					ExpiresAt:     time.Now().Add(time.Hour),
 				},
 			},
 		},
@@ -383,7 +383,12 @@ func TestSyncClusterSessionState_FallbackForDirectoriesWithoutAtomicWrite(t *tes
 	require.NoError(t, err)
 	require.NotNil(t, lease)
 	require.Equal(t, uint64(1), lease.LeaseVersion)
-	require.Equal(t, 1, directory.casCalls, "the fallback claims the lease through the plain CAS")
+	// S1M-10: no leading GET, so the fallback claims through TWO plain CAS
+	// steps — CAS(expected=local fencing) loses against the absent record,
+	// the single fallback GET classifies nil, and CAS(nil) claims. The pinned
+	// property is unchanged: the lease is claimed through the plain CAS, never
+	// a blind SET.
+	require.Equal(t, 2, directory.casCalls, "the fallback claims the lease through the plain CAS")
 }
 
 // TestNoopSessionDirectory_ImplementsAtomicWrite pins the noop directory's

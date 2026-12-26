@@ -34,6 +34,10 @@ type fakeSessionDirectory struct {
 	// casErr makes CompareAndSwapSessionLease fail with a store error.
 	casErr error
 
+	// getCalls counts GetSessionLease reads so tests can pin the S1M-10
+	// no-leading-GET refresh path (design §3.2 订阅变化).
+	getCalls int
+
 	// user index state: userSessions backs ListUserSessions and is mutated
 	// by Add/RemoveUserSession; the call slices record every call for
 	// assertions.
@@ -108,6 +112,7 @@ func fakeLeaseEqual(left, right *ClusterSessionLease) bool {
 func (f *fakeSessionDirectory) GetSessionLease(_ context.Context, sessionID string) (*ClusterSessionLease, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.getCalls++
 	if f.leases != nil {
 		return f.leases[sessionID], nil
 	}

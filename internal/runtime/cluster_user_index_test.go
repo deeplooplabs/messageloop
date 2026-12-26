@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -175,15 +174,17 @@ func (d *repairListerDirectory) ListSessionLeases(context.Context) ([]*ClusterSe
 
 // TestClusterUserIndexRepairer_RebuildsMemberships verifies the repairer's
 // user-index pass: it SCANs the lease prefix and re-adds memberships for
-// non-empty users, skipping anonymous and expired leases.
+// non-empty users. S1M-10: session leases carry no TTL, so the old
+// "skip expired leases" rule is gone — every non-anonymous lease is
+// re-indexed (stale entries are filtered at expansion time).
 func TestClusterUserIndexRepairer_RebuildsMemberships(t *testing.T) {
 	ctx := context.Background()
 	directory := &repairListerDirectory{
 		fakeSessionDirectory: &fakeSessionDirectory{},
 		leases: []*ClusterSessionLease{
-			{SessionID: "sess-1", UserID: "U1", ExpiresAt: time.Now().Add(time.Minute)},
-			{SessionID: "sess-anon", UserID: "", ExpiresAt: time.Now().Add(time.Minute)},
-			{SessionID: "sess-expired", UserID: "U3", ExpiresAt: time.Now().Add(-time.Second)},
+			{SessionID: "sess-1", UserID: "U1"},
+			{SessionID: "sess-anon", UserID: ""},
+			{SessionID: "sess-2", UserID: "U3"},
 		},
 	}
 	repairer := NewClusterRepairer(nil, directory, nil, ClusterRepairerConfig{})
@@ -197,7 +198,7 @@ func TestClusterUserIndexRepairer_RebuildsMemberships(t *testing.T) {
 	assert.Equal(t, []string{"sess-1"}, ids)
 	ids, err = directory.ListUserSessions(ctx, "", "U3")
 	require.NoError(t, err)
-	assert.Empty(t, ids, "expired leases must not be re-added")
+	assert.Equal(t, []string{"sess-2"}, ids, "every non-anonymous lease must be re-indexed (no TTL filter since S1M-10)")
 	for _, entry := range directory.addedUsers {
 		assert.NotEqual(t, "sess-anon", entry.sessionID, "anonymous leases must never enter the index")
 	}

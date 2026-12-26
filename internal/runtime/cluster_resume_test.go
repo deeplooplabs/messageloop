@@ -250,7 +250,6 @@ func TestResumeRemoteSession_UsesCAS(t *testing.T) {
 			NodeID:        "node-b",
 			IncarnationID: "inc-b",
 			LeaseVersion:  7,
-			ExpiresAt:     time.Now().Add(time.Hour),
 		},
 		snapshot: &ClusterSessionSnapshot{
 			SessionID:     "sess-remote",
@@ -293,7 +292,6 @@ func TestResumeRemoteSession_CASConflictAborts(t *testing.T) {
 			NodeID:        "node-b",
 			IncarnationID: "inc-b",
 			LeaseVersion:  7,
-			ExpiresAt:     time.Now().Add(time.Hour),
 		},
 		snapshot: &ClusterSessionSnapshot{
 			SessionID:     "sess-remote",
@@ -380,7 +378,6 @@ func resumeSoftFailFixture(t *testing.T, snapshot *ClusterSessionSnapshot, broke
 			NodeID:        "node-b",
 			IncarnationID: "inc-b",
 			LeaseVersion:  3,
-			ExpiresAt:     time.Now().Add(time.Hour),
 		},
 		snapshot: snapshot,
 	}}
@@ -703,14 +700,12 @@ func TestResumeRemoteSession_TakeoverFailureRollsBackCAS(t *testing.T) {
 		NodeID:        "node-b",
 		IncarnationID: "inc-b",
 		LeaseVersion:  7,
-		ExpiresAt:     time.Now().Add(time.Hour),
 	}
 	directory := &fakeSessionDirectory{
 		lease: original,
 		nodeLease: &ClusterNodeLease{
 			NodeID:        "node-b",
 			IncarnationID: "inc-b",
-			ExpiresAt:     time.Now().Add(time.Hour),
 		},
 		snapshot: &ClusterSessionSnapshot{
 			SessionID:     "sess-rollback",
@@ -758,7 +753,6 @@ func TestResumeRemoteSession_TakeoverFailureDeadNodeKeepsClaim(t *testing.T) {
 			NodeID:        "node-b",
 			IncarnationID: "inc-b",
 			LeaseVersion:  7,
-			ExpiresAt:     time.Now().Add(time.Hour),
 		},
 		// nodeLease is left nil: the old node is dead.
 		snapshot: &ClusterSessionSnapshot{
@@ -801,7 +795,6 @@ func TestResumeRemoteSession_NodeLeaseLookupErrorStillRollsBack(t *testing.T) {
 		NodeID:        "node-b",
 		IncarnationID: "inc-b",
 		LeaseVersion:  7,
-		ExpiresAt:     time.Now().Add(time.Hour),
 	}
 	directory := &fakeSessionDirectory{
 		lease:        original,
@@ -873,7 +866,6 @@ func TestResumeRemoteSession_Metrics_TakeoverClaimFencedCounted(t *testing.T) {
 			NodeID:        "node-b",
 			IncarnationID: "inc-b",
 			LeaseVersion:  7,
-			ExpiresAt:     time.Now().Add(time.Hour),
 		},
 		snapshot: &ClusterSessionSnapshot{
 			SessionID: "sess-remote",
@@ -904,7 +896,6 @@ func TestResumeRemoteSession_Metrics_TakeoverObserved(t *testing.T) {
 			NodeID:        "node-b",
 			IncarnationID: "inc-b",
 			LeaseVersion:  7,
-			ExpiresAt:     time.Now().Add(time.Hour),
 		},
 		snapshot: &ClusterSessionSnapshot{
 			SessionID:     "sess-remote",
@@ -936,7 +927,6 @@ func TestResumeRemoteSession_Metrics_NoRemoteOwnerSkipsTiming(t *testing.T) {
 			NodeID:        "node-a",
 			IncarnationID: "inc-a",
 			LeaseVersion:  3,
-			ExpiresAt:     time.Now().Add(time.Hour),
 		},
 		snapshot: &ClusterSessionSnapshot{
 			SessionID: "sess-local",
@@ -969,7 +959,6 @@ func TestResumeRemoteSession_SameNodeOlderEpochSkipsTakeover(t *testing.T) {
 			NodeID:        "node-a",
 			IncarnationID: "1",
 			LeaseVersion:  7,
-			ExpiresAt:     time.Now().Add(time.Hour),
 		},
 		snapshot: &ClusterSessionSnapshot{
 			SessionID:     "sess-epoch",
@@ -1014,7 +1003,6 @@ func TestResumeRemoteSession_NonEpochIncarnationDoesNotSkip(t *testing.T) {
 			NodeID:        "node-a",
 			IncarnationID: "inc-a-old",
 			LeaseVersion:  7,
-			ExpiresAt:     time.Now().Add(time.Hour),
 		},
 		snapshot: &ClusterSessionSnapshot{
 			SessionID:     "sess-nonepoch",
@@ -1056,7 +1044,6 @@ func TestResumeRemoteSession_CrossUserDenied(t *testing.T) {
 			IncarnationID: "inc-b",
 			UserID:        "user-1",
 			LeaseVersion:  7,
-			ExpiresAt:     time.Now().Add(time.Hour),
 		},
 		snapshot: &ClusterSessionSnapshot{SessionID: "sess-remote", UserID: "user-1"},
 	}

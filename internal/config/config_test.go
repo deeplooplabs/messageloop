@@ -1033,3 +1033,38 @@ server:
 `), &cfg))
 	assert.Equal(t, 30000, cfg.Server.Limits.MaxConnections)
 }
+
+// S1M-10 (design §3.2 detached 保留期): cluster.resume_window parses and must
+// be non-negative; omitted keeps the runtime default.
+func TestValidate_ClusterResumeWindow(t *testing.T) {
+	base := func() *Config {
+		return &Config{
+			Transport: validTransport(),
+			Server:    validServer(),
+			Broker: BrokerConfig{
+				Type:  "redis",
+				Redis: RedisConfig{Addr: "localhost:6379", StreamApproximate: true},
+			},
+			Cluster: ClusterConfig{Enabled: true, NodeID: "node-a", Backend: "redis", HMACKey: "0123456789abcdef0123456789abcdef"},
+		}
+	}
+
+	cfg := base()
+	assert.NoError(t, cfg.Validate(), "an omitted resume_window is valid (runtime default applies)")
+
+	cfg = base()
+	cfg.Cluster.ResumeWindow = "10m"
+	assert.NoError(t, cfg.Validate(), "an explicit positive window is valid")
+
+	cfg = base()
+	cfg.Cluster.ResumeWindow = "0s"
+	assert.NoError(t, cfg.Validate(), "an explicit 0 disables the detached retention timer (S1M-10 §6)")
+
+	cfg = base()
+	cfg.Cluster.ResumeWindow = "-5m"
+	assert.ErrorContains(t, cfg.Validate(), "cluster.resume_window must be >= 0")
+
+	cfg = base()
+	cfg.Cluster.ResumeWindow = "garbage"
+	assert.ErrorContains(t, cfg.Validate(), "invalid duration for cluster.resume_window")
+}

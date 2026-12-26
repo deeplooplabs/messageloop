@@ -56,7 +56,12 @@ type Node struct {
 	// serverNamespace is the static server.namespace fallback for sessions
 	// whose auth proxy returns none (config.Server.Namespace).
 	serverNamespace string
-	healthCheck     func(context.Context) error
+	// resumeWindow is the detached retention window (cluster.resume_window,
+	// S1M-10): a SessionDetached session is deregistered after this long.
+	// NewNode defaults it to DefaultResumeWindow; cmd wiring overrides it via
+	// SetResumeWindow. 0 disables the detached expiry timer.
+	resumeWindow time.Duration
+	healthCheck  func(context.Context) error
 	// occupancy tracking (B2/S1M-03): the per-(channel, session) applied-gen
 	// dedup table moved onto the subject Session (Session.AdvanceOccupancyGen,
 	// cleaned by UntrackChannel/Close). occGens is the remaining node-level
@@ -100,12 +105,13 @@ func NewNode(cfg *config.Server) *Node {
 	}
 
 	node := &Node{
-		hub:         session.NewHub(0, limits.MaxConnectionsPerUser),
-		rpcTimeout:  proxy.DefaultRPCTimeout,
-		limits:      limits,
-		surveys:     make(map[string]*Survey),
-		presence:    NewMemoryPresenceStore(),
-		requireAuth: cfg != nil && cfg.RequireAuth,
+		hub:          session.NewHub(0, limits.MaxConnectionsPerUser),
+		rpcTimeout:   proxy.DefaultRPCTimeout,
+		limits:       limits,
+		surveys:      make(map[string]*Survey),
+		presence:     NewMemoryPresenceStore(),
+		requireAuth:  cfg != nil && cfg.RequireAuth,
+		resumeWindow: DefaultResumeWindow,
 	}
 	if cfg != nil {
 		node.serverNamespace = cfg.Namespace
@@ -945,36 +951,18 @@ func (n *Node) GetHeartbeatConfig() HeartbeatConfig {
 	return HeartbeatConfig{}
 }
 
-// sessionLeaseTTL returns the cluster session lease TTL for the configured
-// heartbeat. With second-scale idle/ping the lease shrinks below the 600s
-// default (it must be strictly longer than idle + the 10s throttled refresh
-// window plus headroom), while a disabled heartbeat keeps the 600s default
-// so a live-but-silent session is never taken over early.
-func (n *Node) sessionLeaseTTL() time.Duration {
-	idle, ping := n.heartbeatIdleAndPing()
-	if idle == 0 && ping == 0 {
-		return defaultClusterSessionLeaseTTL
-	}
-	ttl := 30 * time.Second
-	if t := 2 * idle; t > ttl {
-		ttl = t
-	}
-	if t := 3 * ping; t > ttl {
-		ttl = t
-	}
-	if t := idle + pingClusterRefreshInterval + 10*time.Second; t > ttl {
-		ttl = t
-	}
-	return ttl
+// ResumeWindow returns the detached retention window (cluster.resume_window,
+// S1M-10): a session left Detached for this long is deregistered (release +
+// hub removal) by its own expiry timer. 0 disables the timer.
+func (n *Node) ResumeWindow() time.Duration {
+	return n.resumeWindow
 }
 
-// heartbeatIdleAndPing returns the configured idle timeout and ping interval.
-func (n *Node) heartbeatIdleAndPing() (time.Duration, time.Duration) {
-	if n.heartbeatManager == nil {
-		return 0, 0
-	}
-	cfg := n.heartbeatManager.Config()
-	return cfg.IdleTimeout, cfg.PingInterval
+// SetResumeWindow overrides the detached retention window (late injection,
+// the SetMetrics precedent): cmd wiring applies cluster.resume_window here;
+// NewNode defaults it to DefaultResumeWindow.
+func (n *Node) SetResumeWindow(window time.Duration) {
+	n.resumeWindow = window
 }
 
 // MaxMessageSize returns the max inbound message size in bytes.

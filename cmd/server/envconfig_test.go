@@ -287,3 +287,43 @@ broker:
 	assert.Equal(t, 0, cfg.Server.Limits.MaxConnections, "omitting the key must keep 0 (unlimited)")
 	require.NoError(t, cfg.Validate())
 }
+
+// S1M-10: cluster.resume_window is env-bindable (MESSAGELOOP_CLUSTER_RESUME_WINDOW)
+// and its YAML key parses into the ClusterConfig field.
+func TestBindConfigWithEnvClusterResumeWindow(t *testing.T) {
+	t.Setenv("MESSAGELOOP_CLUSTER_RESUME_WINDOW", "2m")
+
+	source := newTestConfigSource(t, `
+transport:
+  websocket:
+    addr: ":9080"
+    path: "/ws"
+broker:
+  type: memory
+cluster:
+  resume_window: 10m
+`)
+	var cfg config.Config
+	require.NoError(t, source.Unmarshal(&cfg))
+	assert.Equal(t, "2m", cfg.Cluster.ResumeWindow, "the env override wins over the file value")
+}
+
+func TestClusterResumeWindowYAMLKeyParses(t *testing.T) {
+	source := newTestConfigSource(t, `
+transport:
+  websocket:
+    addr: ":9080"
+    path: "/ws"
+  grpc:
+    addr: ":9082"
+broker:
+  type: memory
+server:
+  namespace: dev
+cluster:
+  resume_window: 90s
+`)
+	var cfg config.Config
+	require.NoError(t, source.Unmarshal(&cfg))
+	assert.Equal(t, "90s", cfg.Cluster.ResumeWindow)
+}

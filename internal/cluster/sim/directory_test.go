@@ -16,7 +16,6 @@ func testLease(sessionID, nodeID, incarnationID string, version uint64) *cluster
 		NodeID:        nodeID,
 		IncarnationID: incarnationID,
 		LeaseVersion:  version,
-		ExpiresAt:     time.Now().Add(time.Hour),
 	}
 }
 

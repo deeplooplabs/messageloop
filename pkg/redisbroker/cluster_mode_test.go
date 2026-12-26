@@ -65,7 +65,6 @@ func TestRedisCluster_FencedPublishAndTakeover(t *testing.T) {
 		SessionID:     sessionID,
 		NodeID:        "node-a",
 		IncarnationID: "inc-a",
-		ExpiresAt:     time.Now().Add(time.Hour),
 	}
 	ok, err := directory.CompareAndSwapSessionLease(ctx, nil, ownerA, time.Minute)
 	require.NoError(t, err)
@@ -115,7 +114,6 @@ func TestRedisCluster_FencedPublishAndTakeover(t *testing.T) {
 		SessionID:     sessionID,
 		NodeID:        "node-b",
 		IncarnationID: "inc-b",
-		ExpiresAt:     time.Now().Add(time.Hour),
 	}
 	ok, err = directory.CompareAndSwapSessionLease(ctx, ownerA, ownerB, time.Minute)
 	require.NoError(t, err)
@@ -176,7 +174,6 @@ func TestRedisCluster_StateCASAndMonotonicEpoch(t *testing.T) {
 		IncarnationID: "inc-state",
 		UserID:        "user-state",
 		Namespace:     "dev",
-		ExpiresAt:     time.Now().Add(time.Hour),
 	}
 	snapshot := &cluster.ClusterSessionSnapshot{
 		SessionID: sessionID,
@@ -219,7 +216,6 @@ func TestRedisCluster_StateCASAndMonotonicEpoch(t *testing.T) {
 		SessionID:     sessionID,
 		NodeID:        "node-state",
 		IncarnationID: "inc-state",
-		ExpiresAt:     time.Now().Add(time.Hour),
 	}
 	ok, err = directory.CompareAndSwapSessionLease(ctx, nil, recreated, time.Minute)
 	require.NoError(t, err)

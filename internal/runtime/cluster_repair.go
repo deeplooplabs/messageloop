@@ -262,10 +262,11 @@ func (r *clusterRepairer) repairProjections(ctx context.Context) error {
 }
 
 // repairUserIndex rescans every session lease and re-adds the membership of
-// non-empty users, refreshing member TTLs to each lease's remaining lifetime
-// so members expire together with their lease. Missing or user-changed leases
-// are not enumerated here: stale set entries are filtered at expansion time
-// (GetSessionLease re-check).
+// non-empty users. Missing or user-changed leases are not enumerated here:
+// stale set entries are filtered at expansion time (GetSessionLease re-check).
+// S1M-10: session leases carry no TTL, so the interim member key (retired in
+// S1M-12) no longer follows a lease lifetime and uses the snapshot TTL — the
+// same bound the claim path writes it with.
 func (r *clusterRepairer) repairUserIndex(ctx context.Context) error {
 	if r.sessionLister == nil || r.directory == nil {
 		return nil
@@ -278,11 +279,7 @@ func (r *clusterRepairer) repairUserIndex(ctx context.Context) error {
 		if lease == nil || lease.SessionID == "" || lease.UserID == "" {
 			continue
 		}
-		ttl := time.Until(lease.ExpiresAt)
-		if ttl <= 0 {
-			continue
-		}
-		if err := r.directory.AddUserSession(ctx, lease.Namespace, lease.UserID, lease.SessionID, ttl); err != nil {
+		if err := r.directory.AddUserSession(ctx, lease.Namespace, lease.UserID, lease.SessionID, defaultClusterSessionSnapshotTTL); err != nil {
 			return err
 		}
 	}

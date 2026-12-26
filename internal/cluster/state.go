@@ -27,18 +27,20 @@ type ClusterNodeLease struct {
 }
 
 // ClusterSessionLease represents ownership of a resumable client session.
+// It carries no expiry: since S1M-09 the record is written without a TTL and
+// liveness derives from the owning node incarnation, so the record is ended
+// only by the owner-exact release (or a takeover), never by time.
 type ClusterSessionLease struct {
-	SessionID      string    `json:"session_id"`
-	NodeID         string    `json:"node_id"`
-	IncarnationID  string    `json:"incarnation_id"`
-	UserID         string    `json:"user_id,omitempty"`
-	Namespace      string    `json:"namespace,omitempty"`
-	ClientID       string    `json:"client_id,omitempty"`
-	LeaseVersion   uint64    `json:"lease_version"`
-	Authenticated  bool      `json:"authenticated"`
-	ConnectedAt    int64     `json:"connected_at,omitempty"`
-	LastActivityAt int64     `json:"last_activity_at,omitempty"`
-	ExpiresAt      time.Time `json:"expires_at"`
+	SessionID      string `json:"session_id"`
+	NodeID         string `json:"node_id"`
+	IncarnationID  string `json:"incarnation_id"`
+	UserID         string `json:"user_id,omitempty"`
+	Namespace      string `json:"namespace,omitempty"`
+	ClientID       string `json:"client_id,omitempty"`
+	LeaseVersion   uint64 `json:"lease_version"`
+	Authenticated  bool   `json:"authenticated"`
+	ConnectedAt    int64  `json:"connected_at,omitempty"`
+	LastActivityAt int64  `json:"last_activity_at,omitempty"`
 }
 
 // ClusterSubscriptionSnapshot stores the resumable state for one subscription key.

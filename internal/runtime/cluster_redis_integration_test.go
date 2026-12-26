@@ -387,7 +387,6 @@ func TestClusterRedis_CompareAndSwapSessionState_Atomic(t *testing.T) {
 		IncarnationID: "1",
 		UserID:        "user-1",
 		LeaseVersion:  1,
-		ExpiresAt:     time.Now().Add(10 * time.Minute),
 	}
 	snapshotV1 := &clusterpkg.ClusterSessionSnapshot{
 		SessionID:     "sess-atomic",
@@ -488,7 +487,6 @@ func TestClusterRedis_DeleteSessionLeaseIfOwner(t *testing.T) {
 		IncarnationID: "1",
 		UserID:        "user-1",
 		LeaseVersion:  2,
-		ExpiresAt:     time.Now().Add(10 * time.Minute),
 	}
 	ok, err := directory.CompareAndSwapSessionLease(ctx, nil, lease, 10*time.Minute)
 	require.NoError(t, err)
@@ -1079,7 +1077,6 @@ func TestClusterRedis_ExpandUserSessionsUsesBatchLeases(t *testing.T) {
 			UserID:        userID,
 			Namespace:     namespace,
 			LeaseVersion:  1,
-			ExpiresAt:     time.Now().Add(time.Minute),
 		}
 	}
 	for _, l := range []*clusterpkg.ClusterSessionLease{
@@ -1129,4 +1126,82 @@ func TestClusterRedis_ExpandUserSessionsUsesBatchLeases(t *testing.T) {
 
 	expanded := node.ExpandUserSessions(ctx, clusterIntegrationNamespace, "user-u")
 	require.Equal(t, []string{"sess-expand-1", "sess-expand-2"}, expanded)
+}
+
+// clusterClaimReleaseCutoverDB isolates the S1M-10 caller-cutover test on a
+// DB of its own: other suites (e.g. the redisbroker batch tests) flush their
+// DBs at setup/cleanup, and cross-package test binaries run in parallel, so
+// sharing a DB would race a mid-test flush. The owner/user keys are
+// additionally namespaced by a dedicated node identity.
+const clusterClaimReleaseCutoverDB = 9
+
+// TestClusterRedis_ClaimReleaseCallerCutover drives the S1M-10 caller
+// semantics against the real scripts (design §3.2 注册/注销): AddClient
+// registers through the one-round-trip claim (lease without a PX, snapshot,
+// owner-set join and user-index entry in one pipeline), and the close path
+// releases everything (lease, snapshot, owner-set member, user-set member)
+// in one owner-exact round trip.
+func TestClusterRedis_ClaimReleaseCallerCutover(t *testing.T) {
+	redisCfg := requireClusterRedis(t, clusterClaimReleaseCutoverDB)
+	ctx := context.Background()
+
+	directory := redisbroker.NewSessionDirectory(redisCfg)
+	t.Cleanup(func() { _ = directory.Shutdown(ctx) })
+
+	nodeID, incarnationID := "node-s1m10", "inc-s1m10"
+	node := newPhaseAClusterNode(t, nodeID, incarnationID, directory, nil)
+
+	client, _, err := runtime.NewClient(ctx, node, simNoopTransport{}, shared.JSONMarshaler{})
+	require.NoError(t, err)
+	const sessionID = "sess-s1m10-cutover"
+	client.ForceTestIDs(sessionID, "user-s1m10", "client-s1m10")
+
+	require.NoError(t, node.AddClient(client))
+
+	opts := redisbroker.NewOptions(redisCfg)
+	redisClient := redis.NewClient(&redis.Options{Addr: redisCfg.Addr, Password: redisCfg.Password, DB: redisCfg.DB})
+	t.Cleanup(func() { _ = redisClient.Close() })
+
+	ownerKey := opts.ClusterPrefix + "owner:" + nodeID + ":" + incarnationID + ":sessions"
+	userKey := opts.ClusterPrefix + "user:sessions::user-s1m10"
+	leaseKey := opts.ClusterSessionLeasePrefix + sessionID
+	snapshotKey := opts.ClusterSessionSnapshotPrefix + sessionID
+
+	// Claim: one round trip wrote lease + snapshot and joined both sets.
+	ownerMembers, err := redisClient.SMembers(ctx, ownerKey).Result()
+	require.NoError(t, err)
+	require.Contains(t, ownerMembers, sessionID, "the claim must join the owner set")
+	userMembers, err := redisClient.SMembers(ctx, userKey).Result()
+	require.NoError(t, err)
+	require.Contains(t, userMembers, sessionID, "the claim must join the user index (same pipeline)")
+	leaseTTL, err := redisClient.PTTL(ctx, leaseKey).Result()
+	require.NoError(t, err)
+	require.Equal(t, time.Duration(-1), leaseTTL, "session leases are TTL-less (S1M-10)")
+
+	stored, err := directory.GetSessionLease(ctx, sessionID)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	require.Equal(t, nodeID, stored.NodeID)
+	require.Equal(t, client.SnapshotIdentity().LeaseVersion, stored.LeaseVersion,
+		"the session must adopt the epoch the claim granted")
+
+	// Close: the owner-exact release deletes lease, snapshot, offsets and
+	// both set members in one round trip.
+	require.NoError(t, client.Close(protocol.Disconnect{}))
+
+	require.Zero(t, mustRedisExists(t, redisClient, ctx, leaseKey), "the release deletes the lease")
+	require.Zero(t, mustRedisExists(t, redisClient, ctx, snapshotKey), "the release deletes the snapshot")
+	ownerMembers, err = redisClient.SMembers(ctx, ownerKey).Result()
+	require.NoError(t, err)
+	require.Empty(t, ownerMembers, "the release SREMs the owner-set member")
+	userMembers, err = redisClient.SMembers(ctx, userKey).Result()
+	require.NoError(t, err)
+	require.Empty(t, userMembers, "the release SREMs the user-index member")
+}
+
+func mustRedisExists(t *testing.T, client *redis.Client, ctx context.Context, key string) int64 {
+	t.Helper()
+	n, err := client.Exists(ctx, key).Result()
+	require.NoError(t, err)
+	return n
 }

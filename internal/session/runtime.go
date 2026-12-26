@@ -141,7 +141,19 @@ type Runtime interface {
 
 	// cluster 编排
 	SyncClusterSessionState(ctx context.Context, c *Session) error
+	// DeleteClusterSessionState keeps its pre-S1M-10 signature for callers
+	// without the closing session's identity: the release then falls back to
+	// the owner-set-as-user-set SREM (the design's anonymous-session rule).
 	DeleteClusterSessionState(ctx context.Context, sessionID string) error
+	// ReleaseClusterSessionState is the owner-bearing release (S1M-10 §5):
+	// the closing session supplies (namespace, userID) so the one-round-trip
+	// release script SREMs the right user-index member alongside the
+	// owner-set member.
+	ReleaseClusterSessionState(ctx context.Context, sessionID, namespace, userID string) error
+	// ResumeWindow is the detached retention window (cluster.resume_window,
+	// S1M-10): Detach arms an expiry timer from it and deregisters a session
+	// left Detached for this long. 0 disables the timer.
+	ResumeWindow() time.Duration
 	AdjustClusterChannelSubscriptionsTimeout(channel string, delta int64)
 	ResumeRemoteSession(ctx context.Context, c *Session, sessionID, authUser string) (*cluster.ClusterSessionSnapshot, bool, error)
 	RestoreSessionSubscriptions(ctx context.Context, c *Session, subs []cluster.ClusterSubscriptionSnapshot) []RestoreFailure
@@ -362,6 +374,10 @@ func (s *Session) SetClientIDForTest(clientID string) {
 	s.mu.Unlock()
 }
 
+// ThrottledClusterRefresh and SetLastClusterSyncNanoForTest were deleted with
+// the per-ping cluster refresh (S1M-10 §4): ping/pong no longer touch the
+// cluster state at all.
+
 // Marshal is the exported form of marshal for leave-root tests.
 func (s *Session) Marshal(msg any) ([]byte, error) { return s.marshal(msg) }
 
@@ -380,12 +396,6 @@ func (s *Session) HandleRPC(ctx context.Context, in *clientpb.InboundMessage, rp
 func (s *Session) HandleUnsubscribe(ctx context.Context, in *clientpb.InboundMessage, unsubscribe *clientpb.Unsubscribe) error {
 	return s.handleUnsubscribe(ctx, in, unsubscribe)
 }
-
-// ThrottledClusterRefresh is the exported form of throttledClusterRefresh.
-func (s *Session) ThrottledClusterRefresh() { s.throttledClusterRefresh() }
-
-// SetLastClusterSyncNanoForTest writes lastClusterSyncNano (leave-root tests).
-func (s *Session) SetLastClusterSyncNanoForTest(nano int64) { s.lastClusterSyncNano.Store(nano) }
 
 // SetJitterForTest pins heartbeat jitter (heartbeat_test.go).
 func (hm *HeartbeatManager) SetJitterForTest(fn func(time.Duration) time.Duration) {

@@ -303,12 +303,6 @@ const (
 	SystemMethodAuthenticate = "$authenticate"
 )
 
-// pingClusterRefreshInterval throttles the presence / cluster state refresh
-// triggered by client pings: pings arriving within this window only refresh
-// lastActivity and are answered with a pong, avoiding a goroutine pair plus
-// Redis round-trips per ping for malicious or chatty clients.
-const pingClusterRefreshInterval = 10 * time.Second
-
 func (c *Session) handleConnect(ctx context.Context, in *clientpb.InboundMessage, connect *clientpb.Connect) error {
 	c.mu.RLock()
 	authenticated := c.authenticated
@@ -1482,7 +1476,6 @@ func (c *Session) handleUnsubscribe(ctx context.Context, in *clientpb.InboundMes
 
 func (c *Session) handlePing(ctx context.Context, in *clientpb.InboundMessage, ping *clientpb.Ping) error {
 	c.ResetActivity()
-	c.throttledClusterRefresh()
 
 	log.DebugContext(ctx, "received ping, sending pong", "message_id", in.Id)
 	err := c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
@@ -1499,52 +1492,20 @@ func (c *Session) handlePing(ctx context.Context, in *clientpb.InboundMessage, p
 }
 
 // handlePong handles inbound pong replies to server-initiated pings. No
-// reply is sent: the pong itself only proves liveness. It must run the same
-// throttled presence / cluster refresh as handlePing — a client that only
-// answers server pings (and never sends its own) would otherwise let the
-// Redis session lease and presence member TTLs expire.
+// reply is sent: the pong itself only proves liveness. Since S1M-10 (design
+// §3.2 刷新) neither ping nor pong touches the cluster state or presence:
+// session leases carry no TTL and liveness derives from the owning node
+// incarnation, so the steady state is zero Redis round trips per ping.
 func (c *Session) handlePong(ctx context.Context, in *clientpb.InboundMessage, pong *clientpb.Pong) error {
 	c.ResetActivity()
-	c.throttledClusterRefresh()
 	return nil
 }
 
-// throttledClusterRefresh runs the expensive presence/cluster refresh work
-// at most once per pingClusterRefreshInterval. The CAS guard makes sure only
-// one caller wins the window. Shared by handlePing and handlePong so the
-// two liveness paths refresh identically.
-func (c *Session) throttledClusterRefresh() {
-	now := time.Now().UnixNano()
-	if last := c.lastClusterSyncNano.Load(); now-last >= int64(pingClusterRefreshInterval) &&
-		c.lastClusterSyncNano.CompareAndSwap(last, now) {
-		go c.refreshPresence()
-		go func() {
-			clusterCtx, cancel := context.WithTimeout(c.contextSnapshot(), 10*time.Second)
-			defer cancel()
-			if err := c.rt.SyncClusterSessionState(clusterCtx, c); err != nil {
-				if errors.Is(err, ErrSessionFenced) {
-					// Another node claimed the session: this attachment's
-					// fencing is gone. Disconnect (3502) without unbinding
-					// the directory lease or deleting cluster state — the
-					// new owner is serving the session.
-					log.WarnContext(clusterCtx, "session fenced by another owner, disconnecting", "session", c.SessionID())
-					c.disconnectFenced()
-					return
-				}
-				log.WarnContext(clusterCtx, "failed to refresh cluster session state", "session", c.SessionID(), "error", err)
-			}
-		}()
-	}
-}
-
-// disconnectFenced closes a client whose session fencing was invalidated by
-// another owner (ErrSessionFenced from the directory refresh). It runs the
-// Fence verb: local subscriptions and the hub registration are dropped, but
-// the Directory is not unbound and no presence leave is emitted — the session
-// now belongs to the new owner, and touching the directory would clobber it.
-func (c *Session) disconnectFenced() {
-	_ = c.FenceForTakeover(DisconnectStale)
-}
+// S1M-10 (design §3.2 刷新): the per-ping throttledClusterRefresh and
+// refreshPresence are gone. A fenced attachment is discovered by the CAS
+// predicate at the next shared-state write (subscribe saga / connect-path
+// sync), by the at-least-once Evict command, or by the node self-audit
+// (S1M-11) — never by liveness traffic anymore.
 
 func (c *Session) handleSubRefresh(ctx context.Context, in *clientpb.InboundMessage, refresh *clientpb.SubRefresh) error {
 	// Publish presence leave events with bounded concurrency, same as
@@ -1919,38 +1880,7 @@ func (c *Session) handlePresenceQuery(ctx context.Context, in *clientpb.InboundM
 	}))
 }
 
-// refreshPresence re-adds presence entries for all subscribed channels to reset TTL.
-func (c *Session) refreshPresence() {
-	c.mu.RLock()
-	channels := make([]string, 0, len(c.subscribedChannels))
-	for ch := range c.subscribedChannels {
-		channels = append(channels, ch)
-	}
-	session := c.session
-	user := c.user
-	connAt := c.connectedAt.UnixMilli()
-	c.mu.RUnlock()
-
-	if len(channels) == 0 {
-		return
-	}
-	info := &PresenceInfo{
-		ClientID:        session,
-		SessionID:       session,
-		ConnectClientID: c.ClientID(),
-		UserID:          user,
-		ConnectedAt:     connAt,
-	}
-	for _, ch := range channels {
-		// Ephemeral, wildcard and presence=false subscriptions never
-		// register presence, so their TTL must not be refreshed here either.
-		ephemeral := false
-		if stored, ok := c.rt.Hub().LookupSubscriber(ch, c); ok {
-			ephemeral = stored.Ephemeral
-		}
-		if !c.rt.ShouldTrackPresence(ch, ephemeral) {
-			continue
-		}
-		_ = c.rt.Presence().Add(c.contextSnapshot(), ch, info)
-	}
-}
+// refreshPresence was removed with the per-ping refresh (S1M-10 §4). Presence
+// member keys (TTL 60s) lose their ping-driven renewal until presence is made
+// explicit in S1M-12 — an accepted interim degradation, not shipped standalone
+// (design §8: no compatibility constraints within R2).

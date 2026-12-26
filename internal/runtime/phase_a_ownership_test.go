@@ -96,7 +96,6 @@ func TestTakeoverRollbackEpochMonotonic(t *testing.T) {
 		IncarnationID: "inc-b",
 		UserID:        "user-1",
 		LeaseVersion:  7,
-		ExpiresAt:     time.Now().Add(time.Hour),
 	}
 	ok, err := directory.CompareAndSwapSessionLease(ctx, nil, original, time.Minute)
 	require.NoError(t, err)
@@ -114,7 +113,6 @@ func TestTakeoverRollbackEpochMonotonic(t *testing.T) {
 		NodeID:        "node-b",
 		IncarnationID: "inc-b",
 		StartedAt:     time.Now(),
-		ExpiresAt:     time.Now().Add(time.Hour),
 	}, time.Minute))
 
 	bus := &phaseACommandBus{result: &clusterpkg.ClusterCommandResult{
@@ -158,7 +156,6 @@ func TestTakeoverUnknownFinalStateDoesNotRollback(t *testing.T) {
 		NodeID:        "node-b",
 		IncarnationID: "inc-b",
 		LeaseVersion:  4,
-		ExpiresAt:     time.Now().Add(time.Hour),
 	}
 	ok, err := directory.CompareAndSwapSessionLease(ctx, nil, original, time.Minute)
 	require.NoError(t, err)
@@ -298,7 +295,7 @@ func TestLeaseExpirationReclaimEpochMonotonic(t *testing.T) {
 
 	first := &clusterpkg.ClusterSessionLease{
 		SessionID: "sess-phasea-expiry", NodeID: "node-a", IncarnationID: "inc-a",
-		LeaseVersion: 1, ExpiresAt: time.Now().Add(time.Hour),
+		LeaseVersion: 1,
 	}
 	ok, err := directory.CompareAndSwapSessionLease(ctx, nil, first, time.Minute)
 	require.NoError(t, err)
@@ -316,7 +313,7 @@ func TestLeaseExpirationReclaimEpochMonotonic(t *testing.T) {
 
 	reclaimed := &clusterpkg.ClusterSessionLease{
 		SessionID: "sess-phasea-expiry", NodeID: "node-a", IncarnationID: "inc-a",
-		LeaseVersion: 1, ExpiresAt: time.Now().Add(time.Hour),
+		LeaseVersion: 1,
 	}
 	ok, err = directory.CompareAndSwapSessionLease(ctx, nil, reclaimed, time.Minute)
 	require.NoError(t, err)
@@ -338,7 +335,7 @@ func TestLeaseDeleteRecreateEpochMonotonic(t *testing.T) {
 
 	first := &clusterpkg.ClusterSessionLease{
 		SessionID: "sess-phasea-delete", NodeID: "node-a", IncarnationID: "inc-a",
-		LeaseVersion: 1, ExpiresAt: time.Now().Add(time.Hour),
+		LeaseVersion: 1,
 	}
 	ok, err := directory.CompareAndSwapSessionLease(ctx, nil, first, time.Minute)
 	require.NoError(t, err)
@@ -348,7 +345,7 @@ func TestLeaseDeleteRecreateEpochMonotonic(t *testing.T) {
 
 	recreated := &clusterpkg.ClusterSessionLease{
 		SessionID: "sess-phasea-delete", NodeID: "node-b", IncarnationID: "inc-b",
-		LeaseVersion: 1, ExpiresAt: time.Now().Add(time.Hour),
+		LeaseVersion: 1,
 	}
 	ok, err = directory.CompareAndSwapSessionLease(ctx, nil, recreated, time.Minute)
 	require.NoError(t, err)
@@ -359,7 +356,7 @@ func TestLeaseDeleteRecreateEpochMonotonic(t *testing.T) {
 	require.NoError(t, directory.DeleteSessionLease(ctx, "sess-phasea-delete"))
 	third := &clusterpkg.ClusterSessionLease{
 		SessionID: "sess-phasea-delete", NodeID: "node-a", IncarnationID: "inc-a",
-		LeaseVersion: 1, ExpiresAt: time.Now().Add(time.Hour),
+		LeaseVersion: 1,
 	}
 	ok, err = directory.CompareAndSwapSessionLease(ctx, nil, third, time.Minute)
 	require.NoError(t, err)
@@ -381,7 +378,6 @@ func TestLeaseEpochRepeatedTransitionsMonotonic(t *testing.T) {
 			NodeID:        nodeID,
 			IncarnationID: incarnationID,
 			LeaseVersion:  1,
-			ExpiresAt:     time.Now().Add(time.Hour),
 		}
 		ok, err := directory.CompareAndSwapSessionLease(ctx, expected, desired, ttl)
 		require.NoError(t, err)
@@ -396,7 +392,6 @@ func TestLeaseEpochRepeatedTransitionsMonotonic(t *testing.T) {
 		NodeID:        "node-a",
 		IncarnationID: "inc-a",
 		LeaseVersion:  10,
-		ExpiresAt:     time.Now().Add(time.Hour),
 	}
 	ok, err := directory.CompareAndSwapSessionLease(ctx, nil, a10, time.Minute)
 	require.NoError(t, err)

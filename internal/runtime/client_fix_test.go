@@ -605,7 +605,6 @@ func TestClientSession_HandleMessage_Connect_InvalidTokenNoTakeover(t *testing.T
 			NodeID:        "node-b",
 			IncarnationID: "inc-b",
 			LeaseVersion:  3,
-			ExpiresAt:     time.Now().Add(time.Hour),
 		},
 		snapshot: &ClusterSessionSnapshot{
 			SessionID:     "sess-remote",
@@ -727,7 +726,6 @@ func TestClientSession_HandleMessage_Connect_ResumeRemoteSendsTakeover(t *testin
 			NodeID:        "node-b",
 			IncarnationID: "inc-b",
 			LeaseVersion:  7,
-			ExpiresAt:     time.Now().Add(time.Hour),
 		},
 		snapshot: &ClusterSessionSnapshot{
 			SessionID:     "sess-remote",
@@ -782,7 +780,6 @@ func TestNode_DeleteClusterSessionState_RemoteLeasePreserved(t *testing.T) {
 			SessionID:     "sess-remote",
 			NodeID:        "node-b",
 			IncarnationID: "inc-b",
-			ExpiresAt:     time.Now().Add(time.Hour),
 		},
 		snapshot: &ClusterSessionSnapshot{SessionID: "sess-remote"},
 	}}
@@ -796,7 +793,7 @@ func TestNode_DeleteClusterSessionState_RemoteLeasePreserved(t *testing.T) {
 	node := NewNode(nil)
 	node.SetCluster(runtime)
 
-	err = node.deleteClusterSessionState(context.Background(), "sess-remote")
+	err = node.deleteClusterSessionState(context.Background(), "sess-remote", "", "")
 	require.NoError(t, err)
 	assert.False(t, directory.deletedLease, "foreign lease must not be deleted")
 	assert.False(t, directory.deletedSnapshot, "foreign snapshot must not be deleted")
@@ -808,7 +805,6 @@ func TestNode_DeleteClusterSessionState_OwnLeaseDeleted(t *testing.T) {
 			SessionID:     "sess-local",
 			NodeID:        "node-a",
 			IncarnationID: "inc-a",
-			ExpiresAt:     time.Now().Add(time.Hour),
 		},
 		snapshot: &ClusterSessionSnapshot{SessionID: "sess-local"},
 	}}
@@ -822,37 +818,16 @@ func TestNode_DeleteClusterSessionState_OwnLeaseDeleted(t *testing.T) {
 	node := NewNode(nil)
 	node.SetCluster(runtime)
 
-	err = node.deleteClusterSessionState(context.Background(), "sess-local")
+	err = node.deleteClusterSessionState(context.Background(), "sess-local", "", "")
 	require.NoError(t, err)
 	assert.True(t, directory.deletedLease, "own lease must be deleted")
 	assert.True(t, directory.deletedSnapshot, "own snapshot must be deleted")
 }
 
-func TestNode_DeleteClusterSessionState_ExpiredLeaseDeleted(t *testing.T) {
-	directory := &recordingSessionDirectory{fakeSessionDirectory: &fakeSessionDirectory{
-		lease: &ClusterSessionLease{
-			SessionID:     "sess-stale",
-			NodeID:        "node-b",
-			IncarnationID: "inc-b",
-			ExpiresAt:     time.Now().Add(-time.Minute),
-		},
-		snapshot: &ClusterSessionSnapshot{SessionID: "sess-stale"},
-	}}
-	runtime, err := NewCluster(ClusterOptions{Enabled: true, NodeID: "node-a", IncarnationID: "inc-a", Backend: "memory"}, ClusterDependencies{
-		SessionDirectory: directory,
-		CommandBus:       &fakeClusterCommandBus{},
-		QueryStore:       fakeQueryStore{},
-	})
-	require.NoError(t, err)
-
-	node := NewNode(nil)
-	node.SetCluster(runtime)
-
-	err = node.deleteClusterSessionState(context.Background(), "sess-stale")
-	require.NoError(t, err)
-	assert.True(t, directory.deletedLease, "expired lease must be deleted")
-	assert.True(t, directory.deletedSnapshot, "expired snapshot must be deleted")
-}
+// TestNode_DeleteClusterSessionState_ExpiredLeaseDeleted was removed with the
+// session-lease expiry itself (S1M-10 §6): leases no longer carry a TTL, so
+// "expired foreign lease" is not a state that can exist — the owner-exact
+// release/gate is the only safety rule on this path.
 
 func TestNode_DeleteClusterSessionState_NoLeaseDeleted(t *testing.T) {
 	directory := &recordingSessionDirectory{fakeSessionDirectory: &fakeSessionDirectory{}}
@@ -866,7 +841,7 @@ func TestNode_DeleteClusterSessionState_NoLeaseDeleted(t *testing.T) {
 	node := NewNode(nil)
 	node.SetCluster(runtime)
 
-	err = node.deleteClusterSessionState(context.Background(), "sess-missing")
+	err = node.deleteClusterSessionState(context.Background(), "sess-missing", "", "")
 	require.NoError(t, err)
 	assert.True(t, directory.deletedLease, "missing lease must be deleted (cleanup)")
 	assert.True(t, directory.deletedSnapshot, "missing snapshot must be deleted (cleanup)")
@@ -962,7 +937,7 @@ func TestClient_Close_RemovesAllSubscriptions(t *testing.T) {
 	assert.Empty(t, client.SubscriptionList())
 }
 
-// --- P2-21: pings must throttle the presence/cluster refresh work ---
+// --- S1M-10: pings must not touch the cluster state at all ---
 
 // countingSessionDirectory counts every lease (CAS) / snapshot write so
 // tests can observe how often syncClusterSessionState runs.
@@ -993,7 +968,11 @@ func (c *countingSessionDirectory) count() int {
 	return c.puts
 }
 
-func TestClient_HandlePing_ThrottlesClusterRefresh(t *testing.T) {
+// TestClient_HandlePing_NoClusterRefresh pins the S1M-10 steady state (design
+// §2.1 #1/#4, §3.2 刷新): ping/pong only refresh lastActivity and answer with
+// a pong — the cluster directory sees ZERO additional traffic, no matter how
+// chatty the client is.
+func TestClient_HandlePing_NoClusterRefresh(t *testing.T) {
 	ctx := context.Background()
 	directory := &countingSessionDirectory{fakeSessionDirectory: &fakeSessionDirectory{}}
 	runtime, err := NewCluster(ClusterOptions{Enabled: true, NodeID: "node-a", IncarnationID: "inc-a", Backend: "memory"}, ClusterDependencies{
@@ -1016,12 +995,12 @@ func TestClient_HandlePing_ThrottlesClusterRefresh(t *testing.T) {
 	}
 	require.NoError(t, client.HandleMessage(ctx, connectMsg))
 
-	// Baseline after connect: each cluster sync writes a lease (via CAS)
-	// and a snapshot.
+	// Baseline after connect: the connect-path cluster sync writes the lease
+	// (via claim/CAS) and the snapshot. Pings must never add to it.
 	baseline := directory.count()
 
-	// A burst of pings within the throttle interval must only trigger one
-	// refresh (lease + snapshot), not one goroutine pair per ping.
+	// A burst of pings plus a pong: every one of them must leave the
+	// directory untouched (the throttled refresh path was deleted).
 	const burst = 5
 	for i := 0; i < burst; i++ {
 		pingMsg := &clientpb.InboundMessage{
@@ -1030,37 +1009,36 @@ func TestClient_HandlePing_ThrottlesClusterRefresh(t *testing.T) {
 		}
 		require.NoError(t, client.HandleMessage(ctx, pingMsg))
 	}
-	require.Eventually(t, func() bool { return directory.count() >= baseline+2 }, time.Second, 10*time.Millisecond)
-	require.Never(t, func() bool { return directory.count() > baseline+2 }, 150*time.Millisecond, 10*time.Millisecond,
-		"a burst of pings within the interval must trigger exactly one refresh")
-	assert.Equal(t, baseline+2, directory.count(),
-		"a burst of pings within the interval must trigger exactly one refresh")
+	require.NoError(t, client.HandleMessage(ctx, &clientpb.InboundMessage{
+		Id:       "pong-1",
+		Envelope: &clientpb.InboundMessage_Pong{Pong: &clientpb.Pong{}},
+	}))
+	// Give any hypothetical async refresh goroutine a generous window to
+	// (wrongly) land before asserting the directory stayed quiet.
+	require.Never(t, func() bool { return directory.count() != baseline }, 300*time.Millisecond, 10*time.Millisecond,
+		"ping/pong must not touch the cluster directory at all (S1M-10)")
+	assert.Equal(t, baseline, directory.count())
 
-	// Simulate the interval elapsing: the next ping refreshes again.
-	client.SetLastClusterSyncNanoForTest(time.Now().Add(-pingClusterRefreshInterval).UnixNano())
-	latePing := &clientpb.InboundMessage{
-		Id:       "ping-late",
-		Envelope: &clientpb.InboundMessage_Ping{Ping: &clientpb.Ping{}},
-	}
-	require.NoError(t, client.HandleMessage(ctx, latePing))
-	require.Eventually(t, func() bool { return directory.count() >= baseline+4 }, time.Second, 10*time.Millisecond)
-	assert.Equal(t, baseline+4, directory.count())
+	// The connection stays open and answers pings.
+	require.False(t, transport.isClosed())
 }
 
-// --- PR-KA-A1: a fenced ping refresh must disconnect with 3502 ---
+// --- S1M-10: fenced discovery rides the shared-state CAS predicates ---
 
-// TestClient_PingRefresh_FencedDisconnects verifies §6.4: when the directory
-// no longer recognizes this node's fencing (another node claimed the
-// session), the throttled ping refresh disconnects the client with 3502 and
-// leaves the new owner's lease untouched.
-func TestClient_PingRefresh_FencedDisconnects(t *testing.T) {
+// TestClient_Subscribe_FencedLeaseLeftIntact verifies the §3.2 刷新 rule
+// against a real flow: when the directory no longer recognizes this node's
+// fencing (another node claimed the session), the subscribe saga's
+// cluster.session step fails with ErrSessionFenced — without unbinding the
+// new owner's lease. (The ping-refresh discovery path was deleted with the
+// per-ping refresh; liveness discovery is the CAS predicate + the Evict
+// command now.)
+func TestClient_Subscribe_FencedLeaseLeftIntact(t *testing.T) {
 	ctx := context.Background()
 	directory := &fakeSessionDirectory{lease: &ClusterSessionLease{
 		SessionID:     "sess-fenced",
 		NodeID:        "node-b",
 		IncarnationID: "inc-b",
 		LeaseVersion:  3,
-		ExpiresAt:     time.Now().Add(time.Hour),
 	}}
 	runtime, err := NewCluster(ClusterOptions{Enabled: true, NodeID: "node-a", IncarnationID: "inc-a", Backend: "memory"}, ClusterDependencies{
 		SessionDirectory: directory,
@@ -1076,14 +1054,16 @@ func TestClient_PingRefresh_FencedDisconnects(t *testing.T) {
 	client, _, err := NewClient(ctx, node, transport, JSONMarshaler{})
 	require.NoError(t, err)
 	client.ForceTestIDs("sess-fenced", "user-fenced", "client-fenced")
+	client.MarkAuthenticated()
 
-	// Drive the refresh branch directly (the 10s throttle is not a
-	// synchronization point): the sync must detect the fencing and close
-	// the connection with DisconnectStale (3502) without unbinding the
-	// directory lease.
-	client.ThrottledClusterRefresh()
-	require.Eventually(t, func() bool { return transport.isClosed() }, time.Second, 10*time.Millisecond)
-	assert.Equal(t, DisconnectStale.Code, transport.getCloseReason().Code)
+	subMsg := &clientpb.InboundMessage{
+		Id: "sub-1",
+		Envelope: &clientpb.InboundMessage_Subscribe{Subscribe: &clientpb.Subscribe{
+			Subscriptions: []*clientpb.Subscription{{Channel: "fenced.ch"}},
+		}},
+	}
+	err = client.HandleMessage(ctx, subMsg)
+	require.ErrorIs(t, err, ErrSessionFenced, "the fenced CAS must refuse the subscription")
 
 	// The new owner's lease is untouched: no delete, no write-back.
 	lease, err := directory.GetSessionLease(ctx, "sess-fenced")
@@ -1091,6 +1071,8 @@ func TestClient_PingRefresh_FencedDisconnects(t *testing.T) {
 	require.NotNil(t, lease)
 	require.Equal(t, "node-b", lease.NodeID)
 	require.Equal(t, uint64(3), lease.LeaseVersion)
+	assert.Zero(t, node.Hub().NumSubscribers("fenced.ch"),
+		"a fenced subscribe must not leave the subscription behind")
 }
 
 // --- P2-22: clients without an epoch must recover from the beginning ---

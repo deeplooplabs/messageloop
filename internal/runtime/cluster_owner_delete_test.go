@@ -100,11 +100,11 @@ func TestNode_DeleteClusterSessionState_CASDeleteOwnerMatch(t *testing.T) {
 	directory := newOwnerDeletingDirectory()
 	directory.putSessionLease(&ClusterSessionLease{
 		SessionID: "sess-own", NodeID: "node-a", IncarnationID: "inc-a",
-		LeaseVersion: 2, ExpiresAt: time.Now().Add(time.Hour),
+		LeaseVersion: 2,
 	})
 	node := ownerDeleteTestNode(t, directory)
 
-	require.NoError(t, node.deleteClusterSessionState(context.Background(), "sess-own"))
+	require.NoError(t, node.deleteClusterSessionState(context.Background(), "sess-own", "", ""))
 
 	require.Equal(t, []ownerDeleteCall{{
 		sessionID: "sess-own", nodeID: "node-a", incarnationID: "inc-a", deleted: true,
@@ -121,19 +121,19 @@ func TestNode_DeleteClusterSessionState_CASDeleteSurvivesTakeoverBetweenReadAndD
 	directory := newOwnerDeletingDirectory()
 	directory.putSessionLease(&ClusterSessionLease{
 		SessionID: "sess-race", NodeID: "node-a", IncarnationID: "inc-a",
-		LeaseVersion: 1, ExpiresAt: time.Now().Add(time.Hour),
+		LeaseVersion: 1,
 	})
 	// Re-own the lease right after deleteClusterSessionState's read: the
 	// resume CAS bumped the version and handed the session to node-b.
 	directory.afterGetSessionLease = func() {
 		directory.putSessionLease(&ClusterSessionLease{
 			SessionID: "sess-race", NodeID: "node-b", IncarnationID: "inc-b",
-			LeaseVersion: 2, ExpiresAt: time.Now().Add(time.Hour),
+			LeaseVersion: 2,
 		})
 	}
 	node := ownerDeleteTestNode(t, directory)
 
-	require.NoError(t, node.deleteClusterSessionState(context.Background(), "sess-race"))
+	require.NoError(t, node.deleteClusterSessionState(context.Background(), "sess-race", "", ""))
 
 	require.Len(t, directory.ownerDeletes, 1)
 	assert.False(t, directory.ownerDeletes[0].deleted,
@@ -152,7 +152,7 @@ func TestNode_DeleteClusterSessionState_CASDeleteMissingLease(t *testing.T) {
 	directory := newOwnerDeletingDirectory()
 	node := ownerDeleteTestNode(t, directory)
 
-	require.NoError(t, node.deleteClusterSessionState(context.Background(), "sess-missing"))
+	require.NoError(t, node.deleteClusterSessionState(context.Background(), "sess-missing", "", ""))
 
 	require.Equal(t, []ownerDeleteCall{{
 		sessionID: "sess-missing", nodeID: "node-a", incarnationID: "inc-a", deleted: false,
@@ -174,11 +174,11 @@ func TestClusterRepairer_OnLeave_CASDeleteKeepsTakenOverLease(t *testing.T) {
 	// node-c below, between the priming beat and the OnLeave beat.
 	directory.putSessionLease(&ClusterSessionLease{
 		SessionID: "sess-gone", NodeID: "node-b", IncarnationID: "inc-b",
-		UserID: "U1", LeaseVersion: 3, ExpiresAt: time.Now().Add(10 * time.Minute),
+		UserID: "U1", LeaseVersion: 3,
 	})
 	directory.putSessionLease(&ClusterSessionLease{
 		SessionID: "sess-taken", NodeID: "node-b", IncarnationID: "inc-b",
-		UserID: "U2", LeaseVersion: 5, ExpiresAt: time.Now().Add(10 * time.Minute),
+		UserID: "U2", LeaseVersion: 5,
 	})
 
 	repairer := NewClusterRepairer(nil, directory, nil, ClusterRepairerConfig{
@@ -195,7 +195,7 @@ func TestClusterRepairer_OnLeave_CASDeleteKeepsTakenOverLease(t *testing.T) {
 	directory.mu.Lock()
 	directory.sessionLeases["sess-taken"] = &ClusterSessionLease{
 		SessionID: "sess-taken", NodeID: "node-c", IncarnationID: "inc-c",
-		UserID: "U2", LeaseVersion: 6, ExpiresAt: time.Now().Add(10 * time.Minute),
+		UserID: "U2", LeaseVersion: 6,
 	}
 	directory.mu.Unlock()
 
@@ -289,7 +289,7 @@ func TestClusterRepairer_OnLeave_FallbackWithoutOwnerDeleter(t *testing.T) {
 	}
 	directory.putSessionLease(&ClusterSessionLease{
 		SessionID: "sess-b", NodeID: "node-b", IncarnationID: "inc-b",
-		LeaseVersion: 1, ExpiresAt: time.Now().Add(10 * time.Minute),
+		LeaseVersion: 1,
 	})
 
 	var iface SessionDirectory = directory

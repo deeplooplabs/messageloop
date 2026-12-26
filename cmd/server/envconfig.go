@@ -95,6 +95,7 @@ var envConfigKeys = []string{
 	"cluster.enabled",
 	"cluster.node_id",
 	"cluster.backend",
+	"cluster.resume_window",
 	"cluster.hmac_key",
 	"cluster.hmac_key_file",
 }

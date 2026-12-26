@@ -238,7 +238,6 @@ func remoteResumeTestNode(t *testing.T, snapshot *ClusterSessionSnapshot, histor
 			NodeID:        "node-b",
 			IncarnationID: "inc-b",
 			LeaseVersion:  3,
-			ExpiresAt:     time.Now().Add(time.Hour),
 		},
 		snapshot: snapshot,
 	}

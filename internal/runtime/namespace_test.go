@@ -3,7 +3,6 @@ package runtime
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -149,7 +148,6 @@ func TestConnect_RemoteResumeNamespaceMismatchDenied(t *testing.T) {
 			IncarnationID: "inc-b",
 			Namespace:     "acme",
 			LeaseVersion:  7,
-			ExpiresAt:     time.Now().Add(time.Hour),
 		},
 	}
 	bus := &fakeClusterCommandBus{result: &ClusterCommandResult{Status: ClusterCommandStatusSucceeded}}

@@ -124,9 +124,23 @@ func (r nodeRuntime) SyncClusterSessionState(ctx context.Context, c *session.Ses
 	return r.n.syncClusterSessionState(ctx, c)
 }
 
+// DeleteClusterSessionState keeps its S1M-10 signature for directories and
+// tests that close a session without its identity: the release then keys the
+// owner set as the user-set fallback (the design's anonymous-session rule).
 func (r nodeRuntime) DeleteClusterSessionState(ctx context.Context, sessionID string) error {
-	return r.n.deleteClusterSessionState(ctx, sessionID)
+	return r.n.deleteClusterSessionState(ctx, sessionID, "", "")
 }
+
+// ReleaseClusterSessionState is the S1M-10 owner-bearing release: the closing
+// session supplies (namespace, userID) so the release script's KEYS[5] SREMs
+// the right user-index member in the same round trip.
+func (r nodeRuntime) ReleaseClusterSessionState(ctx context.Context, sessionID, namespace, userID string) error {
+	return r.n.deleteClusterSessionState(ctx, sessionID, namespace, userID)
+}
+
+// ResumeWindow exposes the detached retention window (cluster.resume_window,
+// S1M-10) to the session plane: Detach arms its expiry timer from here.
+func (r nodeRuntime) ResumeWindow() time.Duration { return r.n.resumeWindow }
 
 func (r nodeRuntime) AdjustClusterChannelSubscriptionsTimeout(channel string, delta int64) {
 	r.n.adjustClusterChannelSubscriptionsTimeout(channel, delta)
@@ -191,7 +205,3 @@ func publicationID(channel string, offset uint64) string {
 }
 
 const broadcastParallelLimit = 64
-
-// pingClusterRefreshInterval is a root copy of the session-package const so
-// node.go (lease TTL formula) and client_fix_test.go keep compiling.
-const pingClusterRefreshInterval = 10 * time.Second

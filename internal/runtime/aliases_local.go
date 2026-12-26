@@ -186,6 +186,8 @@ type (
 	ClusterChannelInfo            = cluster.ClusterChannelInfo
 	ClusterCommandHandler         = cluster.ClusterCommandHandler
 	SessionStateCompareAndSwapper = cluster.SessionStateCompareAndSwapper
+	SessionStateClaimer           = cluster.SessionStateClaimer
+	SessionStateReleaser          = cluster.SessionStateReleaser
 	SessionLeaseOwnerDeleter      = cluster.SessionLeaseOwnerDeleter
 	NodeEpochAllocator            = cluster.NodeEpochAllocator
 	MemoryNodeEpochAllocator      = cluster.MemoryNodeEpochAllocator
