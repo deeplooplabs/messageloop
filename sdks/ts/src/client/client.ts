@@ -56,6 +56,44 @@ const surveyRejectCodes = new Set([
 ]);
 
 /**
+ * Full-jitter reconnect delay for attempt `attempts` (0-based):
+ *
+ *   delay = random(0, min(maxMs, initialMs × multiplier^attempts))
+ *
+ * `r` is the injected uniform sample in [0,1) (production callers pass
+ * Math.random()) so the computation stays a pure, testable function. Every
+ * attempt samples independently: the upper bound still grows exponentially
+ * with `attempts` up to `maxMs`, but simultaneous disconnects no longer
+ * reconnect in lockstep. Degenerate inputs are defended: negative attempts
+ * count as 0, a non-positive (or NaN) bound collapses to 0, and `r` outside
+ * [0,1) is clamped into it.
+ */
+export function jitteredDelay(
+  initialMs: number,
+  multiplier: number,
+  attempts: number,
+  maxMs: number,
+  r: number
+): number {
+  const n = attempts > 0 ? attempts : 0;
+  let bound = initialMs * Math.pow(multiplier, n);
+  if (bound > maxMs) {
+    bound = maxMs;
+  }
+  if (!(bound > 0)) {
+    // Covers non-positive and NaN bounds from degenerate inputs.
+    return 0;
+  }
+  if (!(r >= 0)) {
+    // Covers negative and NaN samples.
+    r = 0;
+  } else if (r >= 1) {
+    r = 1 - Number.EPSILON / 2;
+  }
+  return bound * r;
+}
+
+/**
  * MessageLoop client for connecting to the messaging server.
  */
 export class MessageLoopClient implements IClient {
@@ -951,11 +989,16 @@ export class MessageLoopClient implements IClient {
     this.isReconnecting = true;
     this.setConnectionState("reconnecting");
 
-    // Calculate delay with exponential backoff
-    const delay = Math.min(
-      this.options.reconnectInitialDelay *
-        Math.pow(this.options.reconnectBackoffMultiplier, this.reconnectAttempts),
-      this.options.reconnectMaxDelay
+    // Calculate delay with full jitter: every attempt samples its own delay
+    // uniformly from [0, min(max, initial × multiplier^attempts)); the bound
+    // still grows exponentially with each failed attempt, but mass reconnects
+    // after a node failure or rolling publish no longer share one rhythm.
+    const delay = jitteredDelay(
+      this.options.reconnectInitialDelay,
+      this.options.reconnectBackoffMultiplier,
+      this.reconnectAttempts,
+      this.options.reconnectMaxDelay,
+      Math.random()
     );
 
     this.reconnectAttempts++;

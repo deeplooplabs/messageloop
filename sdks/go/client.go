@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -2318,7 +2319,6 @@ func (c *client) reconnectLoop() {
 	}
 	c.mu.Unlock()
 
-	delay := c.opts.ReconnectInitialDelay
 	for attempt := 1; ; attempt++ {
 		if c.closed.Load() {
 			c.reconnecting.Store(false)
@@ -2353,6 +2353,19 @@ func (c *client) reconnectLoop() {
 			reconnectingHandler(attempt)
 		}
 
+		// Full jitter: every attempt samples its own delay uniformly from
+		// [0, min(max, initial × factor^n)); the bound still grows
+		// exponentially with each failed attempt, but mass reconnects after a
+		// node failure or rolling publish no longer share one rhythm
+		// (design 2026-12-26 §2.1 #4). attempt is 1-based, the function's n
+		// counts from 0.
+		delay := jitteredDelay(
+			c.opts.ReconnectInitialDelay,
+			c.opts.ReconnectBackoffFactor,
+			attempt-1,
+			c.opts.ReconnectMaxDelay,
+			rand.Float64(),
+		)
 		select {
 		case <-c.ctx.Done():
 			c.reconnecting.Store(false)
@@ -2370,10 +2383,6 @@ func (c *client) reconnectLoop() {
 			}
 			if errorHandler != nil {
 				errorHandler(fmt.Errorf("reconnect attempt %d failed: %w", attempt, err))
-			}
-			delay = time.Duration(float64(delay) * c.opts.ReconnectBackoffFactor)
-			if delay > c.opts.ReconnectMaxDelay {
-				delay = c.opts.ReconnectMaxDelay
 			}
 			continue
 		}
