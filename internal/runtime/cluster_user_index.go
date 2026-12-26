@@ -7,6 +7,7 @@ import (
 	"github.com/lynxland/x/log"
 
 	"github.com/deeplooplabs/messageloop/internal/cluster"
+	"github.com/deeplooplabs/messageloop/internal/occupancy"
 )
 
 // ExpandUserSessions resolves (namespace, userID) to the deduplicated, sorted
@@ -35,7 +36,7 @@ func (n *Node) ExpandUserSessions(ctx context.Context, namespace, userID string)
 		if err != nil {
 			log.WarnContext(ctx, "failed to list user sessions from cluster index", err, "namespace", namespace, "user_id", userID)
 		}
-		for _, sid := range expandClusterLeases(ctx, directory, ids, namespace, userID) {
+		for _, sid := range expandClusterLeases(ctx, directory, n.ownerLivenessGate(), ids, namespace, userID) {
 			seen[sid] = struct{}{}
 		}
 	}
@@ -55,9 +56,23 @@ func (n *Node) ExpandUserSessions(ctx context.Context, namespace, userID string)
 // the plain SessionDirectory interface when the directory does not implement
 // the extension or the batch call fails. The filter semantics are identical
 // on both paths: the lease must exist and its UserID/Namespace must match.
-func expandClusterLeases(ctx context.Context, directory SessionDirectory, ids []string, namespace, userID string) []string {
+// Since S1M-12 the lease carries no TTL — liveness derives from the owner
+// incarnation — so a matched lease additionally passes the owner-alive gate:
+// an entry whose owner is dead per the membership view AND the conclusive
+// node-lease re-check is skipped (a conclusive admin operation must not act
+// on it); a view lag is vetoed by the re-check and the entry stays.
+func expandClusterLeases(ctx context.Context, directory SessionDirectory, gate occupancy.OwnerLiveness, ids []string, namespace, userID string) []string {
 	if len(ids) == 0 {
 		return nil
+	}
+	ownerAlive := func(lease *cluster.ClusterSessionLease) bool {
+		if gate == nil || lease.NodeID == "" || lease.IncarnationID == "" {
+			return true
+		}
+		if gate.OwnerAlive(lease.NodeID, lease.IncarnationID) {
+			return true
+		}
+		return gate.ConfirmOwnerAlive(ctx, lease.NodeID, lease.IncarnationID)
 	}
 	if batch, ok := directory.(cluster.SessionLeaseBatchGetter); ok {
 		leases, err := batch.GetSessionLeases(ctx, ids)
@@ -65,6 +80,9 @@ func expandClusterLeases(ctx context.Context, directory SessionDirectory, ids []
 			matched := make([]string, 0, len(ids))
 			for i, lease := range leases {
 				if lease == nil || lease.UserID != userID || lease.Namespace != namespace {
+					continue
+				}
+				if !ownerAlive(lease) {
 					continue
 				}
 				matched = append(matched, ids[i])
@@ -77,6 +95,9 @@ func expandClusterLeases(ctx context.Context, directory SessionDirectory, ids []
 	for _, sid := range ids {
 		lease, err := directory.GetSessionLease(ctx, sid)
 		if err != nil || lease == nil || lease.UserID != userID || lease.Namespace != namespace {
+			continue
+		}
+		if !ownerAlive(lease) {
 			continue
 		}
 		matched = append(matched, sid)

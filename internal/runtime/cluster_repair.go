@@ -9,6 +9,7 @@ import (
 	"github.com/lynxland/x/log"
 
 	"github.com/deeplooplabs/messageloop/internal/cluster"
+	"github.com/deeplooplabs/messageloop/internal/occupancy"
 )
 
 // Defaults for the cluster control-plane periods and windows (S1M-11, design
@@ -658,6 +659,59 @@ func (r *clusterRepairer) confirmDeparture(ctx context.Context, member nodeIncar
 	return !lease.ExpiresAt.IsZero() && !lease.ExpiresAt.After(time.Now())
 }
 
+// OwnerAlive implements the presence read-repair gate's view stage
+// (occupancy.OwnerLiveness, S1M-12, design §3.2:226-232): whether the
+// membership SCAN's alive set currently contains the incarnation. The view
+// may lag up to one membership beat, so callers must confirm a miss before
+// pruning anything. The node's own incarnation is always alive: a SCAN
+// hiccup must not make the node read-repair its own members (the same rule
+// that keeps membershipOnce from OnLeave-ing itself). An unprimed view
+// (repairer without a node-lease lister, or before the first SCAN) reports
+// everything alive — a view that never observed the cluster must not prune.
+func (r *clusterRepairer) OwnerAlive(nodeID, incarnationID string) bool {
+	selfNode, selfIncarnation := r.self()
+	if nodeID == selfNode && incarnationID == selfIncarnation {
+		return true
+	}
+	r.membershipMu.Lock()
+	defer r.membershipMu.Unlock()
+	if !r.primed {
+		return true
+	}
+	_, ok := r.alive[nodeIncarnation{nodeID: nodeID, incarnationID: incarnationID}]
+	return ok
+}
+
+// ConfirmOwnerAlive implements the gate's conclusive stage: a direct GET of
+// the node lease (the confirmDeparture pattern) after the view said dead.
+// A live lease vetoes the view (the member stays); a miss or an
+// authoritative expired record confirms the death (read repair authorized);
+// a backend error keeps the member alive — a wrong prune costs more than a
+// delayed one.
+func (r *clusterRepairer) ConfirmOwnerAlive(ctx context.Context, nodeID, incarnationID string) bool {
+	selfNode, selfIncarnation := r.self()
+	if nodeID == selfNode && incarnationID == selfIncarnation {
+		return true
+	}
+	getter, ok := r.directory.(interface {
+		GetNodeLease(ctx context.Context, nodeID, incarnationID string) (*ClusterNodeLease, error)
+	})
+	if !ok {
+		// No point-read available: the view alone never authorizes a prune.
+		return true
+	}
+	lease, err := getter.GetNodeLease(ctx, nodeID, incarnationID)
+	if err != nil {
+		log.WarnContext(ctx, "presence owner re-check failed; keeping the member",
+			"node", nodeID, "incarnation", incarnationID, "error", err)
+		return true
+	}
+	if lease == nil {
+		return false
+	}
+	return lease.ExpiresAt.IsZero() || lease.ExpiresAt.After(time.Now())
+}
+
 // stabilityWindowSatisfied implements the stable window rule (S1M-11, design
 // §3.3:281): OnLeave cleanup may only fire when now − lastRedisErrorAt ≥
 // node_lease_ttl — otherwise one slow Redis failover (longer than the lease
@@ -1254,3 +1308,8 @@ func (r *clusterRepairer) self() (string, string) {
 }
 
 var _ ClusterRepairer = (*clusterRepairer)(nil)
+
+// The repairer doubles as the presence read-repair gate (S1M-12): the
+// membership view feeds OwnerAlive, the directory's node-lease point read
+// backs ConfirmOwnerAlive.
+var _ occupancy.OwnerLiveness = (*clusterRepairer)(nil)

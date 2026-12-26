@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/lynxland/x/log"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/deeplooplabs/messageloop/internal/config"
@@ -14,16 +15,25 @@ import (
 	"github.com/deeplooplabs/messageloop/internal/occupancy"
 )
 
-// redisPresenceStore implements occupancy.PresenceStore using one TTL key per
-// (channel, client) membership plus a Redis set index per channel.
+// redisPresenceStore implements occupancy.PresenceStore using one TTL-less
+// key per (channel, client) membership plus a Redis set index per channel
+// (S1M-12, design §3.2:226-232): membership liveness derives from the owner
+// incarnation's node lease — reads filter members whose owner died and
+// read-repair them away (remove + synthetic leave).
 type redisPresenceStore struct {
 	client redis.UniversalClient
 	opts   *Options
-	// synLeaveHook is invoked for every ghost member pruned by an existing
-	// Get/refresh path whose TTL evaporated (B2 §5.3). Set via
-	// SetSyntheticLeaveHook before the store is used concurrently; the
-	// pruned client ID is the membership key (session ID in v1.0).
+	// synLeaveHook is invoked for every member removed by a read repair
+	// (owner confirmed dead, S1M-12; formerly the TTL-evaporation ghost path,
+	// B2 §5.3). Set via SetSyntheticLeaveHook before the store is used
+	// concurrently; the pruned client ID is the membership key (session ID in
+	// v1.0).
 	synLeaveHook func(ctx context.Context, ch, clientID string)
+	// liveness is the read-repair gate (occupancy.OwnerLiveness): the
+	// membership view plus the conclusive node-lease GET. Nil (standalone or
+	// not yet wired) disables owner filtering — records without owner fields
+	// never filter anyway. Set via SetOwnerLiveness before concurrent use.
+	liveness occupancy.OwnerLiveness
 }
 
 // NewPresenceStore returns a Redis-backed PresenceStore.
@@ -49,11 +59,20 @@ func (s *redisPresenceStore) occupancyGenKey(ch string) string {
 	return fmt.Sprintf("%socc:gen:%s", s.opts.PresencePrefix, ch)
 }
 
-// SetSyntheticLeaveHook registers the callback invoked for every ghost member
-// pruned because its TTL key evaporated (B2 §5.3). The memory store has no
-// TTL and never reports.
+// SetSyntheticLeaveHook registers the callback invoked for every member a
+// read repair removes (owner incarnation confirmed dead, S1M-12; formerly
+// the TTL-evaporation ghost path, B2 §5.3). The memory store has no owner
+// model and never reports.
 func (s *redisPresenceStore) SetSyntheticLeaveHook(hook func(ctx context.Context, ch, clientID string)) {
 	s.synLeaveHook = hook
+}
+
+// SetOwnerLiveness registers the read-repair gate (occupancy.OwnerLiveness):
+// the membership view plus the conclusive node-lease point read that together
+// authorize pruning a dead owner's members. Nil disables owner filtering.
+// Must be called before the store is used concurrently.
+func (s *redisPresenceStore) SetOwnerLiveness(liveness occupancy.OwnerLiveness) {
+	s.liveness = liveness
 }
 
 // NextOccupancyGen returns a cluster-wide strictly-increasing generation per
@@ -88,18 +107,22 @@ end
 return 0
 `)
 
-// Add records or refreshes the client's presence with an independent TTL.
-// The index key shares the member TTL so stale indexes cannot outlive their
-// members.
+// Add records the client's presence. The member key and the channel index
+// are both TTL-less (S1M-12, design §3.2:226-232): membership is derived
+// from the owner incarnation's node liveness and removed explicitly by
+// presenceRemoveScript (unsubscribe / disconnect / death-cleanup phase 2 /
+// read repair) — the index cannot outlive its members because every removal
+// prunes it, so there is no TTL to write and nothing to renew. The JSON
+// record carries the owner incarnation (NodeID/IncarnationID, omitempty) so
+// reads can filter a dead owner's members.
 func (s *redisPresenceStore) Add(ctx context.Context, ch string, info *occupancy.PresenceInfo) error {
 	data, err := json.Marshal(info)
 	if err != nil {
 		return err
 	}
 	pipe := s.client.Pipeline()
-	pipe.Set(ctx, s.memberKey(ch, info.ClientID), data, s.opts.PresenceTTL)
+	pipe.Set(ctx, s.memberKey(ch, info.ClientID), data, 0)
 	pipe.SAdd(ctx, s.indexKey(ch), info.ClientID)
-	pipe.Expire(ctx, s.indexKey(ch), s.opts.PresenceTTL)
 	_, err = pipe.Exec(ctx)
 	return err
 }
@@ -116,7 +139,14 @@ func (s *redisPresenceStore) Remove(ctx context.Context, ch, clientID string) er
 	).Err()
 }
 
-// Get returns all currently present clients in ch.
+// Get returns all currently present clients in ch. Members whose owner
+// incarnation is dead per the liveness gate are read-repaired away: the
+// cached membership view flags them, a conclusive node-lease GET confirms
+// the death (a live owner vetoes the view and the member stays — the
+// "review vetoes the view" invariant), and only a doubly-dead verdict
+// removes the member (presenceRemoveScript) and synthesizes the leave via
+// the hook. Records without owner fields (standalone writes, legacy keys)
+// are never filtered.
 func (s *redisPresenceStore) Get(ctx context.Context, ch string) (map[string]*occupancy.PresenceInfo, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -140,11 +170,22 @@ func (s *redisPresenceStore) Get(ctx context.Context, ch string) (map[string]*oc
 		return nil, err
 	}
 
-	staleClientIDs := make([]string, 0)
+	// racedClientIDs: members the SMembers snapshot still listed but whose
+	// key is already gone. With TTL-less members (S1M-12) this can only be a
+	// Remove that committed between the snapshot and the GETs —
+	// presenceRemoveScript already SREM'd the index, so this SREM is an
+	// idempotent backstop only. No synthetic leave fires: the Remove emitted
+	// its own, and the TTL-evaporation ghost path (B2 §5.3) is retired with
+	// the member TTL. An undecodable blob (shape drift) is skipped for the
+	// same reason: removal is owner-death's exclusive decision, and an
+	// unknown owner must never synthesize a leave for a possibly-live
+	// session.
+	racedClientIDs := make([]string, 0)
+	repairClientIDs := make([]string, 0)
 	for clientID, cmd := range cmds {
 		data, cmdErr := cmd.Result()
 		if errors.Is(cmdErr, redis.Nil) {
-			staleClientIDs = append(staleClientIDs, clientID)
+			racedClientIDs = append(racedClientIDs, clientID)
 			continue
 		}
 		if cmdErr != nil {
@@ -152,26 +193,52 @@ func (s *redisPresenceStore) Get(ctx context.Context, ch string) (map[string]*oc
 		}
 		var info occupancy.PresenceInfo
 		if err := json.Unmarshal([]byte(data), &info); err != nil {
-			staleClientIDs = append(staleClientIDs, clientID)
+			continue
+		}
+		if !s.ownerAlive(ctx, &info) {
+			repairClientIDs = append(repairClientIDs, clientID)
 			continue
 		}
 		result[clientID] = &info
 	}
 
-	if len(staleClientIDs) > 0 {
-		_ = s.client.SRem(ctx, s.indexKey(ch), staleClientIDs).Err()
-		// Ghost members whose TTL key evaporated synthesize a leave at the
-		// existing pruning point (B2 §5.3): the node turns each pruned
-		// membership into an occupancy leave so covered subscribers learn the
-		// session vanished.
+	if len(racedClientIDs) > 0 {
+		_ = s.client.SRem(ctx, s.indexKey(ch), racedClientIDs).Err()
+	}
+
+	// Read repair (S1M-12): the owner is doubly dead (view + conclusive GET),
+	// so each member goes through the same presenceRemoveScript every
+	// explicit removal uses, and the covered subscribers learn the session
+	// vanished via the synthetic leave — the fan-out path is unchanged, only
+	// the trigger moved from TTL evaporation to owner death.
+	for _, clientID := range repairClientIDs {
+		if err := s.Remove(ctx, ch, clientID); err != nil {
+			log.WarnContext(ctx, "presence read repair failed; keeping the member for the next read",
+				"error", err, "channel", ch, "client", clientID)
+			continue
+		}
 		if s.synLeaveHook != nil {
-			for _, clientID := range staleClientIDs {
-				s.synLeaveHook(ctx, ch, clientID)
-			}
+			s.synLeaveHook(ctx, ch, clientID)
 		}
 	}
 
 	return result, nil
+}
+
+// ownerAlive applies the two-stage read-repair gate (occupancy.OwnerLiveness).
+// No gate (standalone / not wired) or a record without owner fields: no
+// filtering. View alive: keep. View dead: confirm with the conclusive
+// point read — alive vetoes the view, dead authorizes the repair, and a
+// backend error keeps the member (a wrong prune costs more than a delayed
+// one).
+func (s *redisPresenceStore) ownerAlive(ctx context.Context, info *occupancy.PresenceInfo) bool {
+	if s.liveness == nil || info.NodeID == "" || info.IncarnationID == "" {
+		return true
+	}
+	if s.liveness.OwnerAlive(info.NodeID, info.IncarnationID) {
+		return true
+	}
+	return s.liveness.ConfirmOwnerAlive(ctx, info.NodeID, info.IncarnationID)
 }
 
 var _ occupancy.PresenceStore = (*redisPresenceStore)(nil)

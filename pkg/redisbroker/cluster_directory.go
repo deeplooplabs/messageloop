@@ -187,16 +187,14 @@ func (d *redisSessionDirectory) sessionEpochKey(sessionID string) string {
 	return d.opts.ClusterPrefix + "session_epoch:" + sessionID
 }
 
-// userMemberKey is the per-session member key of the (namespace, user)
-// →sessions index. It carries the same TTL as the session lease so the member
-// expires together with the lease; the set index (userSessionsKey) is trimmed
-// by RemoveUserSession and rebuilt by the periodic repair.
-func (d *redisSessionDirectory) userMemberKey(namespace, userID, sessionID string) string {
-	return fmt.Sprintf("%suser:member:%s:%s:%s", d.opts.ClusterPrefix, namespace, userID, sessionID)
-}
-
 // userSessionsKey is the set of session IDs currently indexed for a
-// (namespace, user) identity.
+// (namespace, user) identity. Since S1M-12 the index has no per-session
+// member keys (design §3.2:139/:236): the set is the only state, written by
+// the claim/CAS paths and pruned by release / DeleteSessionLeaseIfOwner; a
+// set entry whose lease is stale (dead owner, moved identity) is filtered at
+// expansion time by the lease and owner-liveness re-checks. Legacy
+// ml:{prefix}:user:member:* keys carry a TTL and expire on their own — never
+// migrated.
 func (d *redisSessionDirectory) userSessionsKey(namespace, userID string) string {
 	return fmt.Sprintf("%suser:sessions:%s:%s", d.opts.ClusterPrefix, namespace, userID)
 }
@@ -596,10 +594,10 @@ return {1, allocated}
 // round trip (SessionStateClaimer, S1M-09). The script above is the atomic
 // core; the user-index entry rides the SAME TxPipeline (design §3.2 注册
 // "同一 pipeline 里跟上"), so the connect path pays exactly one round trip.
-// Until S1M-12 retires the per-session member keys the entry writes the
-// member key plus the set SADD — otherwise the read-time trim of
-// ListUserSessions would immediately drop the fresh membership — with the
-// member TTL following the snapshot lifetime this claim commits.
+// Since S1M-12 the entry is a set SADD only — the per-session member key is
+// retired (design §3.2:139/:236) and the expansion re-checks leases and
+// owner liveness instead, so a fresh SADD can never be dropped by a
+// read-time member-key trim.
 func (d *redisSessionDirectory) ClaimSessionState(ctx context.Context, lease *cluster.ClusterSessionLease, snapshot *cluster.ClusterSessionSnapshot, snapshotTTL time.Duration) (bool, uint64, error) {
 	if lease == nil || lease.SessionID == "" {
 		return false, 0, nil
@@ -627,16 +625,11 @@ func (d *redisSessionDirectory) ClaimSessionState(ctx context.Context, lease *cl
 	// dance cannot observe a NOSCRIPT reply from a queued command before Exec,
 	// and a first-use failure would poison the one round trip this method
 	// exists to provide. Eval always sends the full source.
-	memberTTL := snapshotTTL
-	if memberTTL <= 0 {
-		memberTTL = defaultClusterOwnerSessionsTTL
-	}
 	pipe := d.client.TxPipeline()
 	result := claimSessionStateScript.Eval(ctx, pipe, keys,
 		string(desiredJSON), snapshotJSON,
 		ttlMilliseconds(snapshotTTL), ttlMilliseconds(defaultClusterOwnerSessionsTTL))
 	if lease.UserID != "" {
-		pipe.Set(ctx, d.userMemberKey(lease.Namespace, lease.UserID, lease.SessionID), "1", memberTTL)
 		pipe.SAdd(ctx, d.userSessionsKey(lease.Namespace, lease.UserID), lease.SessionID)
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
@@ -692,10 +685,9 @@ return 1
 // ReleaseSessionState performs the owner-exact cleanup of one session's
 // cluster state in one round trip (SessionStateReleaser, S1M-09). A session
 // without an authenticated user passes the owner set key as KEYS[5] (design
-// §3.2 注销: SREM is idempotent and the member must go regardless). The
-// user-index member key (userMemberKey) is left to its TTL — the script's
-// KEYS layout is fixed at five keys and the read-time trim tolerates the
-// orphan until S1M-12 retires the member keys.
+// §3.2 注销: SREM is idempotent and the member must go regardless). KEYS[5]
+// is the user sessions set (S1M-12: the per-session member key is retired —
+// the set SREM is the whole user-index face of a release).
 func (d *redisSessionDirectory) ReleaseSessionState(ctx context.Context, sessionID string, expectedOwner cluster.ClusterNodeProjection, namespace, userID string) (bool, error) {
 	if sessionID == "" || expectedOwner.NodeID == "" || expectedOwner.IncarnationID == "" {
 		return false, nil
@@ -982,79 +974,36 @@ func (d *redisSessionDirectory) getJSON(ctx context.Context, key string, target 
 	return true, nil
 }
 
-// AddUserSession records a session's membership in a (namespace, user) index:
-// a per-session member key with the session lease TTL plus a set member. The
-// set itself has no TTL; stale members expire with their member keys and are
-// filtered at expansion time.
-func (d *redisSessionDirectory) AddUserSession(ctx context.Context, namespace, userID, sessionID string, ttl time.Duration) error {
+// AddUserSession records a session's membership in a (namespace, user) index
+// set (S1M-12: the set is the only state — the per-session member key is
+// retired, design §3.2:139/:236). The ttl argument is accepted for the
+// SessionDirectory signature and ignored: membership liveness derives from
+// the owning node incarnation and the expansion's lease/owner-liveness
+// re-checks, not from a key expiry.
+func (d *redisSessionDirectory) AddUserSession(ctx context.Context, namespace, userID, sessionID string, _ time.Duration) error {
 	if userID == "" || sessionID == "" {
 		return nil
 	}
-	if ttl <= 0 {
-		ttl = time.Second
-	}
-	pipe := d.client.TxPipeline()
-	pipe.Set(ctx, d.userMemberKey(namespace, userID, sessionID), "1", ttl)
-	pipe.SAdd(ctx, d.userSessionsKey(namespace, userID), sessionID)
-	_, err := pipe.Exec(ctx)
-	return err
+	return d.client.SAdd(ctx, d.userSessionsKey(namespace, userID), sessionID).Err()
 }
 
 func (d *redisSessionDirectory) RemoveUserSession(ctx context.Context, namespace, userID, sessionID string) error {
 	if userID == "" || sessionID == "" {
 		return nil
 	}
-	pipe := d.client.TxPipeline()
-	pipe.Del(ctx, d.userMemberKey(namespace, userID, sessionID))
-	pipe.SRem(ctx, d.userSessionsKey(namespace, userID), sessionID)
-	_, err := pipe.Exec(ctx)
-	return err
+	return d.client.SRem(ctx, d.userSessionsKey(namespace, userID), sessionID).Err()
 }
 
+// ListUserSessions returns the raw index set of a (namespace, user) pair.
+// Since S1M-12 there are no member keys to trim against: stale entries (a
+// dead owner's lingering lease, a lost release) are filtered by the
+// expansion's lease and owner-liveness re-checks and converge through the
+// owner-exact release / CAS paths — this read stays a single SMembers.
 func (d *redisSessionDirectory) ListUserSessions(ctx context.Context, namespace, userID string) ([]string, error) {
 	if userID == "" {
 		return nil, nil
 	}
-	setKey := d.userSessionsKey(namespace, userID)
-	members, err := d.client.SMembers(ctx, setKey).Result()
-	if err != nil {
-		return nil, err
-	}
-	// Read-time差集清理 (P1-18): the set itself has no TTL and the repairer
-	// only adds, so members whose per-session member key expired through
-	// lease TTL (node restart beyond the lease, long partitions) accumulated
-	// forever — unbounded growth plus a rising SMembers/expansion cost.
-	// MGET the member keys and SREM the ones that are gone, so the set
-	// converges to the live sessions without any extra repair pass.
-	if len(members) == 0 {
-		return members, nil
-	}
-	memberKeys := make([]string, 0, len(members))
-	for _, sid := range members {
-		memberKeys = append(memberKeys, d.userMemberKey(namespace, userID, sid))
-	}
-	exists, err := d.client.MGet(ctx, memberKeys...).Result()
-	if err != nil {
-		// Best effort: on error return the unfiltered set (the expansion
-		// path already tolerates stale members).
-		return members, nil
-	}
-	stale := make([]interface{}, 0, len(members))
-	live := make([]string, 0, len(members))
-	for i, sid := range members {
-		if exists[i] == nil {
-			stale = append(stale, sid)
-		} else {
-			live = append(live, sid)
-		}
-	}
-	if len(stale) > 0 {
-		if err := d.client.SRem(ctx, setKey, stale...).Err(); err != nil {
-			log.WarnContext(ctx, "failed to trim expired user-session index members",
-				"namespace", namespace, "stale", len(stale), "error", err)
-		}
-	}
-	return live, nil
+	return d.client.SMembers(ctx, d.userSessionsKey(namespace, userID)).Result()
 }
 
 // ListSessionLeases enumerates every stored session lease (SCAN

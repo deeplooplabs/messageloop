@@ -158,15 +158,15 @@ func TestSessionDirectory_ClaimSessionState_PredicateMatrix(t *testing.T) {
 	requireOwnerMember(ownerSetA, true)
 	requireEpoch("1")
 
-	// The user-index entry rides the same pipeline: set member + member key.
+	// The user-index entry rides the same pipeline: a set SADD only (S1M-12
+	// retired the per-session member key — a claim writes zero member keys).
 	userSet := directory.userSessionsKey("dev", "user-1")
 	member, err := admin.SIsMember(ctx, userSet, sid).Result()
 	require.NoError(t, err)
 	require.True(t, member)
-	memberKeyExists, err := admin.Exists(ctx, directory.userMemberKey("dev", "user-1", sid)).Result()
+	memberKeys, err := admin.Keys(ctx, directory.opts.ClusterPrefix+"user:member:*").Result()
 	require.NoError(t, err)
-	require.Equal(t, int64(1), memberKeyExists,
-		"until S1M-12 retires member keys, a claim must keep the member key alive")
+	require.Empty(t, memberKeys, "a claim must not write any user-index member key")
 
 	// Branch 2 — same-fence re-entry at the adopted version: snapshot
 	// refreshed, idempotent SADD, owner-set TTL refreshed, counter unmoved.

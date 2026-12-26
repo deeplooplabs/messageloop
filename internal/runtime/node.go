@@ -250,13 +250,23 @@ func (n *Node) Run(ctx context.Context) error {
 		}
 	}
 
-	// The presence store's TTL-evaporation prune point (Redis only) feeds the
-	// occupancy emit path: every ghost member pruned by an existing Get
-	// synthesizes a leave with a fresh generation (B2 §5.3).
+	// The presence store's read-repair point (Redis only) feeds the occupancy
+	// emit path: every member a read prunes synthesizes a leave with a fresh
+	// generation (B2 §5.3). Since S1M-12 the trigger is a doubly-confirmed
+	// dead owner (membership view + conclusive node-lease GET), not a TTL
+	// evaporation.
 	if reporter, ok := n.presence.(SyntheticLeaveReporter); ok {
 		reporter.SetSyntheticLeaveHook(func(ctx context.Context, ch, clientID string) {
 			n.onSyntheticLeave(ctx, ch, clientID)
 		})
+	}
+	// S1M-12: wire the read-repair gate into the TTL-less presence store —
+	// the repairer's membership view answers OwnerAlive, and the directory's
+	// node-lease point read confirms before anything is pruned. Without a
+	// cluster (or a no-op repairer) the gate stays unset: owner fields are
+	// empty and filtering degenerates to no filtering.
+	if setter, ok := n.presence.(occupancy.OwnerLivenessSetter); ok {
+		setter.SetOwnerLiveness(n.ownerLivenessGate())
 	}
 
 	// S1M-13: the periodic offsets-HASH flush rides the node lifecycle —
@@ -391,7 +401,10 @@ func (n *Node) Presence(ctx context.Context, ch string) (map[string]*PresenceInf
 
 // SetPresenceForSession records presence for one subscribed session.
 // ClientID is the session ID in v1.0; SessionID carries the same value
-// formally, and ConnectClientID is the Connect.client_id.
+// formally, and ConnectClientID is the Connect.client_id. NodeID/
+// IncarnationID stamp the owning incarnation (S1M-12, design §3.2:140) so
+// reads can filter this node's members once it dies; both are empty in
+// standalone mode, where filtering degenerates to no filtering.
 func (n *Node) SetPresenceForSession(ctx context.Context, ch string, c *Client) error {
 	if c == nil {
 		return nil
@@ -402,6 +415,8 @@ func (n *Node) SetPresenceForSession(ctx context.Context, ch string, c *Client) 
 		ConnectClientID: c.ClientID(),
 		UserID:          c.UserID(),
 		ConnectedAt:     c.ConnectedAt().UnixMilli(),
+		NodeID:          n.ClusterNodeID(),
+		IncarnationID:   n.ClusterIncarnationID(),
 	})
 }
 
@@ -411,6 +426,24 @@ func (n *Node) ClearPresenceForSession(ctx context.Context, ch string, c *Client
 		return nil
 	}
 	return n.presence.Remove(ctx, ch, c.SessionID())
+}
+
+// ownerLivenessGate adapts the cluster control plane into the presence
+// store's read-repair gate (S1M-12): the repairer's membership view answers
+// OwnerAlive (lag-tolerant, never prunes on its own), and the directory's
+// node-lease point read backs ConfirmOwnerAlive — the same conclusive-GET
+// shape as the membership confirmDeparture re-check. Nil without a concrete
+// repairer (standalone, noop): reads never filter. The user-index expansion
+// reuses the same gate for its per-entry owner re-check.
+func (n *Node) ownerLivenessGate() occupancy.OwnerLiveness {
+	if n.cluster == nil {
+		return nil
+	}
+	repairer, ok := n.cluster.deps.Repairer.(*clusterRepairer)
+	if !ok {
+		return nil
+	}
+	return repairer
 }
 
 func (n *Node) subLock(ch string) *sync.Mutex {

@@ -47,7 +47,6 @@ const (
 	clusterModeCommandStateDefaultPrefix  = "ml:" + clusterKeyTag + ":cluster:cmd:state:"
 	defaultStreamMaxLength                = 10000
 	defaultHistoryTTL                     = 24 * time.Hour
-	defaultPresenceTTL                    = 60 * time.Second
 	defaultPoolSize                       = 32
 	defaultLiveConnections                = 4
 	maxLiveConnections                    = 64
@@ -89,7 +88,6 @@ type Options struct {
 	StreamMaxLength              int64
 	StreamApproximate            bool
 	HistoryTTL                   time.Duration
-	PresenceTTL                  time.Duration
 	StreamPrefix                 string
 	PubSubPrefix                 string
 	PresencePrefix               string
@@ -124,7 +122,6 @@ func NewOptions(cfg config.RedisConfig) *Options {
 		StreamMaxLength:              defaultStreamMaxLength,
 		StreamApproximate:            true,
 		HistoryTTL:                   defaultHistoryTTL,
-		PresenceTTL:                  defaultPresenceTTL,
 		StreamPrefix:                 defaultStreamPrefix,
 		PubSubPrefix:                 defaultPubSubPrefix,
 		PresencePrefix:               defaultPresencePrefix,

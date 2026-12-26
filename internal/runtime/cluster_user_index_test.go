@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -425,4 +426,86 @@ func TestNewCluster_DerivesSelfAuditRepairer(t *testing.T) {
 	})
 	require.IsType(t, &clusterRepairer{}, repairer,
 		"an owner-set-listing directory must get the real repairer (self-audit capable)")
+}
+
+// gateNodeLeaseDirectory extends the batch fake with the node-lease lister
+// the S1M-12 membership view needs, so a real repairer can prime its alive
+// set from the fake's scripted nodeLeases map.
+type gateNodeLeaseDirectory struct {
+	*batchSessionDirectory
+}
+
+func (d *gateNodeLeaseDirectory) ListNodeLeases(context.Context) ([]*ClusterNodeLease, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	leases := make([]*ClusterNodeLease, 0, len(d.nodeLeases))
+	for _, lease := range d.nodeLeases {
+		if lease != nil {
+			leases = append(leases, lease)
+		}
+	}
+	return leases, nil
+}
+
+// TestExpandUserSessions_OwnerAliveGate pins the S1M-12 owner-liveness
+// re-check of the user-index expansion: session leases carry no TTL (their
+// liveness derives from the owning node incarnation), so an entry whose
+// owner is dead per the membership view AND the conclusive node-lease GET is
+// skipped; a view lag the GET vetoes keeps the entry; a view-alive owner is
+// never confirmed. Both expansion paths (batch + fallback) apply the same
+// filter.
+func TestExpandUserSessions_OwnerAliveGate(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	directory := &gateNodeLeaseDirectory{batchSessionDirectory: &batchSessionDirectory{
+		fakeSessionDirectory: &fakeSessionDirectory{
+			// node-dead's lease is absent: the view AND the conclusive GET
+			// both say dead. node-lag's lease exists but joins AFTER the
+			// view is primed: view says dead, the GET vetoes.
+			nodeLeases: map[string]*ClusterNodeLease{
+				"node-live:inc-live": {NodeID: "node-live", IncarnationID: "inc-live", ExpiresAt: now.Add(time.Hour)},
+			},
+			userSessions: map[string][]string{
+				"\x00U": {"sess-live", "sess-lag", "sess-dead", "sess-ownerless"},
+			},
+			leases: map[string]*ClusterSessionLease{
+				"sess-live":      {SessionID: "sess-live", UserID: "U", NodeID: "node-live", IncarnationID: "inc-live"},
+				"sess-lag":       {SessionID: "sess-lag", UserID: "U", NodeID: "node-lag", IncarnationID: "inc-lag"},
+				"sess-dead":      {SessionID: "sess-dead", UserID: "U", NodeID: "node-dead", IncarnationID: "inc-dead"},
+				"sess-ownerless": {SessionID: "sess-ownerless", UserID: "U"},
+			},
+		},
+	}}
+
+	// Prime the membership view BEFORE node-lag's lease appears: the view
+	// then says node-lag is dead while the point read says alive.
+	repairer := NewClusterRepairer(nil, directory, nil, ClusterRepairerConfig{
+		NodeID: "gate-node", IncarnationID: "gate-inc",
+	}).(*clusterRepairer)
+	require.NoError(t, repairer.membershipOnce(ctx))
+	directory.mu.Lock()
+	directory.nodeLeases["node-lag:inc-lag"] = &ClusterNodeLease{
+		NodeID: "node-lag", IncarnationID: "inc-lag", ExpiresAt: now.Add(time.Hour),
+	}
+	directory.mu.Unlock()
+
+	runtime, err := NewCluster(ClusterOptions{Enabled: true, NodeID: "gate-node", IncarnationID: "gate-inc", Backend: "memory"}, ClusterDependencies{
+		SessionDirectory: directory,
+		CommandBus:       &fakeClusterCommandBus{},
+		QueryStore:       fakeQueryStore{},
+		Repairer:         repairer,
+	})
+	require.NoError(t, err)
+	node := NewNode(nil)
+	node.SetCluster(runtime)
+
+	expanded := node.ExpandUserSessions(ctx, "", "U")
+	assert.Equal(t, []string{"sess-lag", "sess-live", "sess-ownerless"}, expanded,
+		"view-alive, GET-vetoed and ownerless entries stay; only the doubly-dead owner's entry is skipped")
+
+	// The fallback path (per-session reads) applies the identical filter.
+	directory.batchErr = errors.New("mget unavailable")
+	expanded = node.ExpandUserSessions(ctx, "", "U")
+	assert.Equal(t, []string{"sess-lag", "sess-live", "sess-ownerless"}, expanded,
+		"the fallback must apply the same owner-liveness filter")
 }
