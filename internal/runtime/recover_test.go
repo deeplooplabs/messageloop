@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -722,13 +723,16 @@ func TestSubscribe_NoCursorResumesFromDeliveredOffset(t *testing.T) {
 	}))
 
 	// Deliver three live publications: the hub records DeliveredOffset=3.
+	// S1M-17: the record is backfilled by the session writer after each
+	// transport write, so the assertion waits for it.
 	transport.resetMessages()
 	require.NoError(t, node.hub.BroadcastPublication("del.ch", &Publication{Channel: "del.ch", Offset: 1, Payload: []byte("a")}))
 	require.NoError(t, node.hub.BroadcastPublication("del.ch", &Publication{Channel: "del.ch", Offset: 2, Payload: []byte("b")}))
 	require.NoError(t, node.hub.BroadcastPublication("del.ch", &Publication{Channel: "del.ch", Offset: 3, Payload: []byte("c")}))
-	sub, ok := node.Hub().LookupSubscriber("del.ch", client)
-	require.True(t, ok)
-	require.Equal(t, uint64(3), sub.DeliveredOffset)
+	require.Eventually(t, func() bool {
+		sub, ok := node.Hub().LookupSubscriber("del.ch", client)
+		return ok && sub.DeliveredOffset == 3
+	}, 2*time.Second, time.Millisecond)
 
 	// Re-subscribe with recover=true but no cursor: resume from delivered+1.
 	_, msgs := subscribeAckMsgs(t, client, transport, "sub-2", []*clientpb.Subscription{

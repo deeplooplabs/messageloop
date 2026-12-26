@@ -68,7 +68,9 @@ var (
 var broadcastEnqueueHookForTest atomic.Pointer[func()]
 
 // SetBroadcastEnqueueHookForTest installs a test-only observer invoked after
-// a frame is accepted by the send queue and before its write is confirmed.
+// a frame is accepted by the send queue (both the blocking enqueueBytes and
+// the S1M-17 non-blocking entries). Since the non-blocking fan-out no longer
+// observes the write confirmation, "accepted" is the only observable step.
 // A nil hook restores the default no-op behavior.
 func SetBroadcastEnqueueHookForTest(fn func()) {
 	if fn == nil {
@@ -233,8 +235,19 @@ type queuedFrame struct {
 	// done is signaled with the write result once the frame was handed to
 	// the transport (or failed). Send waits on it, so a caller observes the
 	// write outcome synchronously while ordering and Control priority stay
-	// with the single writer goroutine.
+	// with the single writer goroutine. Frames enqueued through the
+	// non-blocking fan-out entry (S1M-17) leave it nil: nobody observes
+	// their write result, and the writer and queue close skip the signal.
 	done chan error
+	// channel/maxOffset are the writer-backfill fields (S1M-17, B1 §7.2):
+	// once the transport write returns nil, the writer merges maxOffset into
+	// the hub's per-subscription checkpoint for channel via
+	// Hub.MergeMaxWrittenOffset. The zero offset means "no backfill": the
+	// blocking path (PublishAck, RPC reply, recover replay) and transient
+	// frames never set it, so a replay frame can never advance the
+	// checkpoint across an unproven gap (B1 §7.3).
+	channel   string
+	maxOffset uint64
 }
 
 // sendQueue is the session's single outbound queue with two lanes: Control
@@ -314,7 +327,9 @@ func (q *sendQueue) close() {
 	q.control = nil
 	q.data = nil
 	for _, frame := range frames {
-		frame.done <- ErrSessionNotAttached
+		if frame.done != nil {
+			frame.done <- ErrSessionNotAttached
+		}
 	}
 	q.notFull.Broadcast()
 }
@@ -778,7 +793,19 @@ func (s *Session) writerLoop(att *Attachment, queue *sendQueue) {
 			return
 		}
 		err := s.writeFrame(att, frame)
-		frame.done <- err
+		if err == nil && frame.maxOffset > 0 && s.rt != nil {
+			// Writer backfill (S1M-17, B1 §7.2): the transport write returned
+			// success, so the frame's channel maximum is now a confirmed
+			// transport write — merge it into the hub checkpoint here, on the
+			// writer goroutine, instead of a post-broadcast pass on the
+			// fan-out caller. A frame whose write failed, or that the queue
+			// dropped on Detach/Fence/Close, never reaches this line: those
+			// frames do not backfill, matching the pre-S1M-17 contract.
+			s.rt.Hub().MergeMaxWrittenOffset(frame.channel, s, frame.maxOffset)
+		}
+		if frame.done != nil {
+			frame.done <- err
+		}
 		if err != nil {
 			s.handleWriteError(att, err)
 			return
@@ -948,6 +975,99 @@ func (s *Session) enqueueBytes(ctx context.Context, frameBytes []byte, control b
 		return ErrSessionNotAttached
 	}
 	return att.Transport.Write(frame.bytes)
+}
+
+// tryEnqueueBytes is the non-blocking core of the outbound send path
+// (S1M-17): it validates an already-marshaled frame against the session's
+// current attachment and appends it to the send queue, returning as soon as
+// the queue accepted the frame — the write result is never observed by the
+// caller, because there is none to wait on. The writer goroutine backfills
+// the frame's checkpoint fields (queuedFrame.channel/maxOffset) after a
+// successful transport write instead.
+//
+// The checks match enqueueBytes: the outbound frame cap (ErrOutboundTooLarge)
+// and the marshaler-consistency check under the same lock that reads the
+// attachment (errMarshalerChanged — the caller re-marshals with the current
+// encoding and retries, never delivering bytes in the wrong wire format). A
+// full lane keeps the existing queue-full policy (ErrSendQueueFull → Close
+// with DisconnectSlowConsumer); a Detached/Closed session fails fast with
+// ErrSessionNotAttached (its queue is closed). An Authenticating session
+// accepts the frame into the pending pre-attach queue, which Attach carries
+// over — the fan-out never targets such a session (subscriptions require a
+// completed Connect, which implies Attached), so unlike enqueueBytes there
+// is no pre-attach direct write here: the non-blocking entry never writes.
+func (s *Session) tryEnqueueBytes(frameBytes []byte, control bool, marshaler Marshaler, backfillCh string, backfillOffset uint64) error {
+	// The outbound frame cap applies per queue frame, exactly like the
+	// blocking path: every frame honors MaxMessageSize (§4.3).
+	if max := s.rt.MaxMessageSize(); max > 0 && len(frameBytes) > max {
+		return ErrOutboundTooLarge
+	}
+	s.mu.RLock()
+	if s.attachmentMarshalerLocked() != marshaler {
+		s.mu.RUnlock()
+		return errMarshalerChanged
+	}
+	out := s.out
+	s.mu.RUnlock()
+	frame := &queuedFrame{
+		bytes:     frameBytes,
+		control:   control,
+		channel:   backfillCh,
+		maxOffset: backfillOffset,
+	}
+	if err := out.tryEnqueue(frame); err != nil {
+		if errors.Is(err, ErrSendQueueFull) {
+			// Data or Control lane full: the peer is not draining fast
+			// enough (§7: Data full → 3512 SlowConsumer; Control full →
+			// the peer is considered dead, 3512 as well).
+			_ = s.Close(DisconnectSlowConsumer)
+		}
+		return err
+	}
+	if hook := broadcastEnqueueHookForTest.Load(); hook != nil {
+		(*hook)()
+	}
+	return nil
+}
+
+// SendAsync is the non-blocking counterpart of Send (S1M-17, design §3.4):
+// it marshals msg with the session's current attachment encoding and
+// enqueues the frame without waiting for the write result. It backs the
+// presence and GapNotice fan-outs — transient signal frames that carry no
+// checkpoint backfill (a zero queuedFrame.maxOffset). The wire-encoding
+// guard matches enqueue: a mid-flight attachment change (resume/reattach)
+// retries with the fresh marshaler instead of delivering bytes in the wrong
+// encoding. The error surface matches Send's failure modes
+// (ErrOutboundTooLarge, ErrSendQueueFull — which closes the session with
+// 3512 —, ErrSessionNotAttached); callers log them and count delivery
+// failures, exactly like the former blocking Send callers.
+func (c *Session) SendAsync(ctx context.Context, msg *clientpb.OutboundMessage) error {
+	s := c.canonical()
+	if log.FromContext(ctx).Enabled(ctx, slog.LevelDebug) {
+		log.DebugContext(ctx, "sending message", "message", jsonLog(msg))
+	}
+	for {
+		s.mu.RLock()
+		marshaler := s.attachmentMarshalerLocked()
+		s.mu.RUnlock()
+		buf := getBuffer()
+		b, err := marshaler.MarshalAppend((*buf)[:0], msg)
+		if err != nil {
+			putBuffer(buf)
+			return err
+		}
+		// The queued frame is written asynchronously by the writer goroutine,
+		// so the bytes must outlive the pooled buffer: copy before enqueueing.
+		frameBytes := append([]byte(nil), b...)
+		putBuffer(buf)
+		err = s.tryEnqueueBytes(frameBytes, outboundFrameClass(msg), marshaler, "", 0)
+		if !errors.Is(err, errMarshalerChanged) {
+			return err
+		}
+		// A resume/reattach swapped the attachment to a different encoding
+		// between marshaling and enqueueing: re-marshal with the current
+		// marshaler and retry.
+	}
 }
 
 // attachmentMarshalerLocked returns the marshaler of the current attachment

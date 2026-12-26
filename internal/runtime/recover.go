@@ -428,6 +428,17 @@ func (n *Node) recoveryCursor(currentEpoch string, sub *clientpb.Subscription, s
 			// every takeover.
 			return 0, false, false, 0, "resume has no server-recorded, flushed or client cursor offset"
 		}
+		// B1 §7.2 use 1 (S1M-17): the new owner adopts the resume checkpoint
+		// into its own hub right at this consumption point, BEFORE any
+		// replay — so a snapshot taken after a resume that saw no live or
+		// replay write already carries the adopted value (B1 §8.3 "Snapshot
+		// adoption") and the next takeover can never lose it. A successful
+		// replay merges its higher checkpoint on top through finishRecovery
+		// (max-guarded); an epoch reset or a fresh start returns before this
+		// line, so invalidated offsets are never adopted. MergeMaxWrittenOffset
+		// no-ops for wildcards and for channels whose local registration
+		// failed (no subscription is created).
+		n.hub.MergeMaxWrittenOffset(sub.Channel, c, checkpoint)
 		return checkpoint, true, false, checkpoint + 1, ""
 	}
 
@@ -576,6 +587,18 @@ func (n *Node) observeRecoveryGap(reason HistoryGapReason) {
 // metrics and log line for one recovery attempt (§4.2: every recover=true
 // channel ends with exactly one RecoverComplete).
 func (n *Node) finishRecovery(ctx context.Context, c *Session, in *clientpb.InboundMessage, res ChannelRecovery, path string) ChannelRecovery {
+	// B1 §7.2/§7.3 (S1M-17): the recovery checkpoint is merged into the hub
+	// exactly once, here at the closing point — the same value the
+	// RecoverComplete below echoes (res.Offset, B1 §7.3 safeCheckpoint). The
+	// replay frames themselves carry no backfill fields (they ride the
+	// blocking Send), so a gap can never leak a per-frame merge across an
+	// unproven hole: with a gap the echo stays at the pre-replay checkpoint
+	// and the hub follows it. The MergeMaxWrittenOffset guards (offset>0,
+	// exact channel, live subscription, max) make skipped, wildcard and
+	// already-removed channels no-ops.
+	if res.OffsetSet {
+		n.hub.MergeMaxWrittenOffset(res.Channel, c, res.Offset)
+	}
 	if c != nil {
 		complete := &clientpb.RecoverComplete{
 			Channel:   res.Channel,

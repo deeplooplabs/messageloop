@@ -61,9 +61,9 @@ func TestNode_OnGapFansOutGapNotice(t *testing.T) {
 	_, transportA := connectAndSubscribe(t, node, "client-a", &clientpb.Subscription{Channel: ch})
 	_, transportW := connectAndSubscribe(t, node, "client-w", &clientpb.Subscription{Channel: "gap.**"})
 	_, transportX := connectAndSubscribe(t, node, "client-x", &clientpb.Subscription{Channel: "other.ch"})
-	transportA.messages = nil
-	transportW.messages = nil
-	transportX.messages = nil
+	transportA.resetMessages()
+	transportW.resetMessages()
+	transportX.resetMessages()
 
 	node.onGap(CatchUpGap{Channel: ch, Reason: HistoryGapMiddle, LastGoodSeq: 2, LastGoodOffset: 12345})
 
@@ -90,7 +90,7 @@ func TestNode_OnGapReplayTruncated(t *testing.T) {
 
 	const ch = "gap.trunc"
 	_, transportA := connectAndSubscribe(t, node, "client-a", &clientpb.Subscription{Channel: ch})
-	transportA.messages = nil
+	transportA.resetMessages()
 
 	node.onGap(CatchUpGap{Channel: ch, Reason: HistoryGapReplayTruncated, LastGoodOffset: 777})
 
@@ -100,7 +100,7 @@ func TestNode_OnGapReplayTruncated(t *testing.T) {
 	require.Equal(t, uint64(777), notices[0].GetPosition().GetOffset())
 
 	// An unknown last-good offset stays unset on the wire.
-	transportA.messages = nil
+	transportA.resetMessages()
 	node.onGap(CatchUpGap{Channel: ch, Reason: HistoryGapReplayTruncated})
 	notices = waitForGapNotices(t, transportA, 1)
 	require.Len(t, notices, 1)
@@ -165,7 +165,7 @@ func TestNode_OnGapNoLocalSubscribers(t *testing.T) {
 	require.NoError(t, node.Run(ctx))
 
 	_, transportX := connectAndSubscribe(t, node, "client-x", &clientpb.Subscription{Channel: "other.ch"})
-	transportX.messages = nil
+	transportX.resetMessages()
 
 	node.onGap(CatchUpGap{Channel: "gap.nobody", Reason: HistoryGapMiddle, LastGoodSeq: 1, LastGoodOffset: 1})
 

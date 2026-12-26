@@ -223,5 +223,3 @@ func index(s string, numBuckets int) int {
 func publicationID(channel string, offset uint64) string {
 	return fmt.Sprintf("%s-%d", channel, offset)
 }
-
-const broadcastParallelLimit = 64

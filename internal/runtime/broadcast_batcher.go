@@ -75,11 +75,16 @@ func newPublicationBatcher(node *Node, settings config.BatchingSettings) *public
 	}
 	b.immediate = node.hub.BroadcastPublication
 	b.broadcast = node.hub.BroadcastPublications
-	// The batching threshold must count the real fan-out set (P1-6③):
-	// NumSubscribers reads only the exact-subscription map, so a channel
-	// whose subscribers all arrived through a wildcard pattern never
-	// reached MinSubscribers and was never batched.
-	b.subCount = node.hub.NumMatchingSubscribers
+	// The batching threshold must count the real fan-out set (P1-6③) at O(1)
+	// cost on wildcard-free hubs (S1M-17, design §3.4): while the hub holds
+	// no wildcard subscription, NumSubscribersForBatching reads only the
+	// exact-subscription map (no pattern can cover ch, so the counts are
+	// identical) instead of paying the exact-map sweep plus matcher lookup
+	// of NumMatchingSubscribers on every persistent delivery; with any
+	// wildcard subscription present it falls back to the matching sweep. The
+	// gate re-checks wildcard registrations on every call, so adding or
+	// removing one switches the path dynamically.
+	b.subCount = node.hub.NumSubscribersForBatching
 	b.policyFor = node.ChannelPolicy
 	return b
 }
@@ -182,11 +187,11 @@ func (b *publicationBatcher) removeAccumulator(ch string, acc *channelAccumulato
 // is a barrier, not just a signal: see closed for why the flag is flipped
 // before the flushers are stopped.
 //
-// The wait is bounded: a final flush still fighting the 10s broadcast write
-// budget is abandoned, and whatever it carried is recovered by clients
-// through history catch-up after the restart — the same semantics as today's
-// process exit. The post-wait sweep drains an append that slipped past its
-// flusher's shutdown branch; it never broadcasts over an in-flight one (see
+// The wait is bounded: a final flush still fighting a slow fan-out is
+// abandoned, and whatever it carried is recovered by clients through history
+// catch-up after the restart — the same semantics as today's process exit.
+// The post-wait sweep drains an append that slipped past its flusher's
+// shutdown branch; it never broadcasts over an in-flight one (see
 // flushAbandoned).
 //
 // The return value counts channels whose buffered messages were abandoned

@@ -210,19 +210,47 @@ func (c *Session) Send(ctx context.Context, msg *clientpb.OutboundMessage) error
 	return s.enqueue(ctx, msg)
 }
 
-// sendFrame enqueues an already-marshaled frame. The broadcast fan-out uses
-// it to serialize a shared publication once per wire encoding instead of once
-// per subscriber; frameBytes must stay unchanged until the call returns.
-// marshaler is the marshaler frameBytes were produced with: if the session's
-// attachment changed to a different encoding in the meantime (resume/reattach
-// race), the send falls back to re-marshaling msg with the current encoding.
-func (c *Session) sendFrame(ctx context.Context, frameBytes []byte, control bool, marshaler Marshaler, msg *clientpb.OutboundMessage) error {
+// sendFrameAsync is the non-blocking fan-out entry (S1M-17): it enqueues an
+// already-marshaled frame and returns as soon as the send queue accepted it —
+// the write result is observed by nobody (the session writer backfills the
+// frame's channel checkpoint after a successful transport write). The
+// broadcast fan-out uses it to serialize a shared publication once per wire
+// encoding instead of once per subscriber; frameBytes must stay unchanged
+// until the call returns. marshaler is the marshaler frameBytes were
+// produced with: if the session's attachment changed to a different encoding
+// in the meantime (resume/reattach race), msg is re-marshaled with the
+// current encoding — the fan-out must never deliver bytes in the wrong wire
+// format. backfillCh/backfillOffset ride the frame for the writer's
+// MergeMaxWrittenOffset backfill; a zero offset means no backfill (transient
+// publications).
+func (c *Session) sendFrameAsync(frameBytes []byte, control bool, marshaler Marshaler, msg *clientpb.OutboundMessage, backfillCh string, backfillOffset uint64) error {
 	s := c.canonical()
-	err := s.enqueueBytes(ctx, frameBytes, control, marshaler)
-	if errors.Is(err, errMarshalerChanged) {
-		return s.enqueue(ctx, msg)
+	for {
+		s.mu.RLock()
+		current := s.attachmentMarshalerLocked()
+		s.mu.RUnlock()
+		if current != marshaler {
+			// The attachment encoding changed between the fan-out's marshal
+			// and this enqueue: re-marshal with the current marshaler and
+			// retry the enqueue check (the same retry shape enqueue uses).
+			// The queued frame is written asynchronously by the writer
+			// goroutine, so the bytes must outlive the pooled buffer: copy
+			// before enqueueing.
+			buf := getBuffer()
+			b, err := current.MarshalAppend((*buf)[:0], msg)
+			if err != nil {
+				putBuffer(buf)
+				return err
+			}
+			frameBytes = append([]byte(nil), b...)
+			putBuffer(buf)
+			marshaler = current
+		}
+		err := s.tryEnqueueBytes(frameBytes, control, marshaler, backfillCh, backfillOffset)
+		if !errors.Is(err, errMarshalerChanged) {
+			return err
+		}
 	}
-	return err
 }
 
 // currentMarshaler returns the marshaler of the session's current attachment.
@@ -2014,8 +2042,3 @@ func (c *Session) handlePresenceQuery(ctx context.Context, in *clientpb.InboundM
 		}
 	}))
 }
-
-// refreshPresence was removed with the per-ping refresh (S1M-10 §4). Presence
-// member keys (TTL 60s) lose their ping-driven renewal until presence is made
-// explicit in S1M-12 — an accepted interim degradation, not shipped standalone
-// (design §8: no compatibility constraints within R2).

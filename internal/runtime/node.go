@@ -2003,25 +2003,23 @@ func (n *Node) deliverPresenceEvent(ch string, evt *clientpb.PresenceEvent, gen 
 	n.fanOutToRecipients(ch, recipients, out, excludeSession)
 }
 
-// presenceGapWriteBudget bounds each presence/gap-notice Send the same way
-// the publication fan-out bounds its writes (session.broadcastWriteBudget,
-// same value): Send waits for the writer's write confirmation, and without
-// a budget one slow subscriber would hold the fan-out — and on the memory
-// broker the whole publish path — for the transport's full write timeout.
-const presenceGapWriteBudget = 10 * time.Second
-
 // fanOutToRecipients delivers one presence envelope to every non-ephemeral
-// recipient except the excluded session. Every Send carries the
-// presenceGapWriteBudget, and the fan-out is always parallel (bounded by
-// broadcastParallelLimit) — the former ≤8-serial branch let ONE slow
-// subscriber stall the presence delivery of the other seven (P1-4), and on
-// the Redis broker the serial sends occupied the delivery worker that
-// publications on every channel share.
+// recipient except the excluded session, through the session plane's
+// non-blocking send entry (S1M-17, design §3.4): each frame is enqueued onto
+// the recipient's send queue without waiting for a write confirmation, so a
+// slow subscriber can no longer hold — and on the Redis broker occupy — the
+// delivery worker that publications on every channel share (the former
+// per-send write budget and the parallel-wave machinery existed only to
+// bound that wait). Enqueue failures are warned and counted
+// (PresenceFailures/DeliveryFailures), never fatal: the frame's recipient
+// recovers through the next event or a snapshot.
 func (n *Node) fanOutToRecipients(ch string, recipients []PresenceRecipient, out *clientpb.OutboundMessage, excludeSession string) {
-	ctx, cancel := context.WithTimeout(context.Background(), presenceGapWriteBudget)
-	defer cancel()
-	send := func(r PresenceRecipient) {
-		if err := r.Client.Send(ctx, out); err != nil {
+	ctx := context.Background()
+	for _, r := range recipients {
+		if r.Ephemeral || r.Client.SessionID() == excludeSession {
+			continue
+		}
+		if err := r.Client.SendAsync(ctx, out); err != nil {
 			log.WarnContext(ctx, "failed to send presence event", err, "channel", ch, "session", r.Client.SessionID())
 			if n.metrics != nil {
 				n.metrics.PresenceFailures.WithLabelValues("deliver").Inc()
@@ -2029,24 +2027,6 @@ func (n *Node) fanOutToRecipients(ch string, recipients []PresenceRecipient, out
 			}
 		}
 	}
-
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, broadcastParallelLimit)
-	for _, r := range recipients {
-		if r.Ephemeral || r.Client.SessionID() == excludeSession {
-			continue
-		}
-		sem <- struct{}{}
-		wg.Add(1)
-		go func(r PresenceRecipient) {
-			defer func() {
-				<-sem
-				wg.Done()
-			}()
-			send(r)
-		}(r)
-	}
-	wg.Wait()
 }
 
 // gapNoticeReasonV2 maps a catch-up gap reason to the client-wire GapReason
@@ -2084,13 +2064,14 @@ func gapNoticeReasonLabel(reason HistoryGapReason) string {
 // Delivery counts no MessagesDelivered.
 //
 // It never blocks the caller: it runs on the broker's catch-up consumer
-// goroutine, whose handler contract forbids blocking, while Send waits for
-// the writer's write confirmation (budgeted at broadcastWriteBudget). One
-// slow subscriber would otherwise stall live consumption for every channel
-// on this node — and a stalled Redis consumer starts dropping from its
-// 1024-entry buffer. Only the cheap part (subscriber snapshot, envelope
-// build, counter) stays here; the fan-out is handed to a background
-// goroutine bounded by gapSlots.
+// goroutine, whose handler contract forbids blocking. Since S1M-17 the fan-out
+// itself enqueues without waiting for a write confirmation, but the enqueue
+// path can still do real blocking work — a full lane closes the slow
+// subscriber with 3512 right here (presence leave, subscription removal,
+// cluster release), and a burst of gapped channels must queue up instead of
+// dropping notices or stalling the broker. So only the cheap part
+// (subscriber snapshot, envelope build, counter) stays on the consumer; the
+// fan-out keeps its background hand-off, bounded by gapSlots.
 func (n *Node) onGap(gap CatchUpGap) {
 	recipients := n.hub.GetMatchingSubscribers(gap.Channel)
 	if len(recipients) == 0 {
@@ -2126,36 +2107,20 @@ func (n *Node) onGap(gap CatchUpGap) {
 const gapFanoutConcurrency = 16
 
 // sendGapNotice delivers one gap notice to the recipient snapshot taken by
-// onGap, with the same budget-and-parallel rhythm as the presence fan-out
-// (P1-4): every Send carries presenceGapWriteBudget and the fan-out is
-// always parallel — the ≤8-serial branch let one slow subscriber stall the
-// notice (and with it a gapSlots slot) for the other recipients.
+// onGap, through the session plane's non-blocking send entry (S1M-17): the
+// enqueue never waits for a write confirmation, so one slow subscriber can
+// no longer stall the notice (and with it a gapSlots slot) for the other
+// recipients. Failures are warned and counted as delivery failures.
 func (n *Node) sendGapNotice(ch string, recipients []*session.Session, out *clientpb.OutboundMessage) {
-	ctx, cancel := context.WithTimeout(context.Background(), presenceGapWriteBudget)
-	defer cancel()
-	send := func(c *session.Session) {
-		if err := c.Send(ctx, out); err != nil {
+	ctx := context.Background()
+	for _, c := range recipients {
+		if err := c.SendAsync(ctx, out); err != nil {
 			log.WarnContext(ctx, "failed to send gap notice", "error", err, "channel", ch, "session", c.SessionID())
 			if n.metrics != nil {
 				n.metrics.DeliveryFailures.Inc()
 			}
 		}
 	}
-
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, broadcastParallelLimit)
-	for _, c := range recipients {
-		sem <- struct{}{}
-		wg.Add(1)
-		go func(c *session.Session) {
-			defer func() {
-				<-sem
-				wg.Done()
-			}()
-			send(c)
-		}(c)
-	}
-	wg.Wait()
 }
 
 // PresenceSnapshotLimit resolves the presence snapshot cap for ch: the

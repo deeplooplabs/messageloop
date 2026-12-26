@@ -14,14 +14,17 @@ import (
 // TestHub_BroadcastPublications_MultiMessage pins the batching frame shape:
 // N publications for one channel ride ONE frame per subscriber, messages in
 // offset order with the stable channel-offset IDs, and the batch records the
-// maximum offset as delivered.
+// maximum offset as delivered. Since S1M-17 the record happens via the
+// writer backfill after the frame's write completes, so both the wire and
+// the checkpoint assertions sync on the transports' write record.
 func TestHub_BroadcastPublications_MultiMessage(t *testing.T) {
-	h := newHub(0, 0)
+	rt := newFakeRuntime()
+	h := rt.hub
 
 	transport1 := &mockTransport{}
 	transport2 := &mockTransport{}
-	client1 := newTestClientWithTransport(t, "session-1", "user-1", transport1)
-	client2 := newTestClientWithTransport(t, "session-2", "user-2", transport2)
+	client1 := newTestClientOnRuntime(t, rt, "session-1", "user-1", transport1)
+	client2 := newTestClientOnRuntime(t, rt, "session-2", "user-2", transport2)
 	_, _ = h.AddSub("test-channel", Subscriber{Session: client1, Ephemeral: false})
 	_, _ = h.AddSub("test-channel", Subscriber{Session: client2, Ephemeral: false})
 
@@ -32,6 +35,7 @@ func TestHub_BroadcastPublications_MultiMessage(t *testing.T) {
 	}
 	require.NoError(t, h.BroadcastPublications("test-channel", pubs))
 
+	waitForTransportMessages(t, 1, transport1, transport2)
 	for name, tr := range map[string]*mockTransport{"client1": transport1, "client2": transport2} {
 		require.Equal(t, 1, tr.getMessageCount(), "%s must receive exactly one frame for the whole batch", name)
 		var out clientpb.OutboundMessage
@@ -46,11 +50,13 @@ func TestHub_BroadcastPublications_MultiMessage(t *testing.T) {
 		}
 	}
 
-	// The delivered-offset bookkeeping records the batch maximum: the frame
-	// delivers all three messages atomically per subscriber.
-	sub, ok := h.LookupSubscriber("test-channel", client1)
-	require.True(t, ok)
-	assert.Equal(t, uint64(3), sub.DeliveredOffset, "the batch maximum offset must be recorded as delivered")
+	// The writer backfill records the batch maximum: the frame carries the
+	// whole batch atomically per subscriber, so one merge per written frame
+	// records offset 3 ("Batch max written", B1 §8.1).
+	require.Eventually(t, func() bool {
+		sub, ok := h.LookupSubscriber("test-channel", client1)
+		return ok && sub.DeliveredOffset == 3
+	}, 2*time.Second, time.Millisecond, "the batch maximum offset must be recorded as delivered")
 }
 
 // TestHub_BroadcastPublications_EmptyBatch is a cheap no-op.
@@ -76,6 +82,7 @@ func TestHub_BroadcastPublications_MultiJSONSplice(t *testing.T) {
 	}
 	require.NoError(t, h.BroadcastPublications("test-channel", pubs))
 
+	waitForTransportMessages(t, 1, transport)
 	require.Equal(t, 1, transport.getMessageCount())
 	frame := transport.getMessage(0)
 	assert.True(t, bytes.Contains(frame, []byte("123456789012345678")),
@@ -108,6 +115,7 @@ func TestHub_BroadcastPublications_MixedJSONFallsBackToProtojson(t *testing.T) {
 	}
 	require.NoError(t, h.BroadcastPublications("test-channel", pubs))
 
+	waitForTransportMessages(t, 1, transport)
 	require.Equal(t, 1, transport.getMessageCount())
 	frame := transport.getMessage(0)
 	// structpb cannot hold an array: the whole frame degrades per-kind (the

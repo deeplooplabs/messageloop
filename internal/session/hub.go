@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"sort"
 	"sync"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/lynxland/x/log"
@@ -21,26 +20,11 @@ import (
 
 const (
 	numHubShards = 64
-	// broadcastParallelLimit caps the number of concurrent per-subscriber
-	// sends during a publication broadcast to avoid unbounded goroutine
-	// growth on channels with thousands of subscribers.
-	broadcastParallelLimit = 64
 	// drainAllWorkers bounds DrainAll's concurrency (S1M-04): a million-
 	// connection node must not spawn one goroutine per session just to
 	// deliver disconnects.
 	drainAllWorkers = 256
 )
-
-// broadcastWriteBudget bounds how long one BroadcastPublication call waits
-// for a subscriber's write confirmation (the queued frame's done signal). It
-// aligns with the default transport write budgets (WS write deadline, gRPC
-// send budget — both 10s and never 0, which Validate rejects), so a healthy
-// write never crosses it. A subscriber that misses the budget is counted as
-// a delivery failure and its last-delivered offset is not advanced, so
-// recovery re-sends: over-delivery (deduped by the stable message ID, gaps
-// surfaced by C6 GapNotice), never message loss. A var so tests can shrink
-// it; see TestHub_BroadcastPublication_SlowWriterHitsBudget.
-var broadcastWriteBudget = 10 * time.Second
 
 // publicationID builds the stable, globally unique message ID for a
 // publication: channel + offset. Realtime delivery and connect-time history
@@ -285,12 +269,15 @@ type Subscriber struct {
 	Session   *Session
 	Ephemeral bool
 	// DeliveredOffset is the highest offset of a publication successfully
-	// delivered to Session on this exact channel. Maintained by the broadcast
-	// path under the subShard lock (see recordDeliveredOffsets) and read by
-	// the cluster snapshot path via LookupSubscriber; it feeds
-	// ClusterSessionSnapshot.ChannelOffsets for exact cross-node resume.
-	// Zero when nothing was delivered yet (transient publications carry
-	// offset 0 and never update it). Wildcard subscriptions never track it.
+	// delivered to Session on this exact channel. Maintained under the
+	// subShard lock through Hub.MergeMaxWrittenOffset (B1 §7.2) — by the
+	// session writer's backfill after a confirmed transport write (S1M-17),
+	// by the recovery-replay checkpoint merge and by the new-owner resume
+	// seed — and read by the cluster snapshot path via LookupSubscriber; it
+	// feeds ClusterSessionSnapshot.ChannelOffsets for exact cross-node
+	// resume. Zero when nothing was delivered yet (transient publications
+	// carry offset 0 and never update it). Wildcard subscriptions never
+	// track it.
 	//
 	// Semantics (B1 §7.1, comment-only clarification — the name stays): this
 	// is the Max CONFIRMED TRANSPORT WRITE offset — a frame handed to the
@@ -416,12 +403,25 @@ func (h *Hub) BroadcastPublication(ch string, pub *Publication) error {
 // BroadcastPublications fans a batch of publications for one channel out to
 // every subscriber in a single frame per wire encoding: the batch's messages
 // ride one Publication envelope (clientpb.Publication.Messages is repeated),
-// so the per-subscriber enqueue and write-confirm cost is paid once per
-// batch instead of once per message. All publications must belong to ch,
-// arrive in offset order, and carry an offset > 0 — the batching delivery
-// path (internal/runtime publicationBatcher) guarantees all three, and
-// transient (offset 0) publications always go through the single form. A
-// one-element slice behaves exactly like the pre-batching fan-out.
+// so the per-subscriber enqueue cost is paid once per batch instead of once
+// per message. All publications must belong to ch, arrive in offset order,
+// and carry an offset > 0 — the batching delivery path (internal/runtime
+// publicationBatcher) guarantees all three, and transient (offset 0)
+// publications always go through the single form. A one-element slice
+// behaves exactly like the pre-batching fan-out.
+//
+// The fan-out is non-blocking (S1M-17, design §3.4): each subscriber's frame
+// is enqueued onto its session's send queue and the call returns without
+// waiting for any write confirmation — one slow consumer can no longer hold
+// the broadcast (and, on the broker delivery worker, every channel sharing
+// it) past its own enqueue. The write result is observed on each session's
+// writer goroutine, which backfills the delivered-offset checkpoint
+// (MergeMaxWrittenOffset) after a successful transport write; a frame whose
+// write fails or that a queue close drops on Detach never backfills, so
+// recovery re-sends it (over-delivery deduped by the stable message ID, gaps
+// surfaced by C6 GapNotice — never loss). Delivery order is carried by the
+// single FIFO queue exactly as before: it never depended on the write
+// confirmation.
 func (h *Hub) BroadcastPublications(ch string, pubs []*Publication) error {
 	if len(pubs) == 0 {
 		return nil
@@ -436,17 +436,10 @@ func (h *Hub) BroadcastPublications(ch string, pubs []*Publication) error {
 		clients = append(clients, client)
 	}
 
-	// Every frame confirmation waits under one shared budget (C4-B): a
-	// subscriber whose writer does not confirm in time is treated as not
-	// delivered, and one slow write can no longer stall the fan-out past the
-	// budget — the slow-consumer lanes and heartbeat own the cleanup.
-	ctx, cancel := context.WithTimeout(context.Background(), broadcastWriteBudget)
-	defer cancel()
-
 	// One clientpb.Message per publication, preserving the original payload
 	// oneof variant (Binary/Text/JSON). The message position carries the
-	// broker StreamEpoch plus the channel offset, and maxOffset feeds the
-	// delivered-offset bookkeeping below.
+	// broker StreamEpoch plus the channel offset, and maxOffset rides each
+	// queued frame as the writer-backfill checkpoint.
 	msgs := make([]*clientpb.Message, len(pubs))
 	maxOffset := uint64(0)
 	for i, pub := range pubs {
@@ -519,8 +512,6 @@ func (h *Hub) BroadcastPublications(ch string, pubs []*Publication) error {
 		}}
 	})
 
-	const broadcastParallelThreshold = 8
-
 	// Serialize the publication once per distinct wire encoding: subscribers
 	// sharing a marshaler receive the same frame bytes, so the fan-out pays
 	// one MarshalAppend (and one heap copy) per encoding instead of per
@@ -544,7 +535,7 @@ func (h *Hub) BroadcastPublications(ch string, pubs []*Publication) error {
 			// Swap in the empty-Struct placeholders so protojson emits the
 			// splice points, then graft the raw payload bytes in. The loop
 			// is sequential: the swap is restored before the next encoding
-			// marshals, and sendFrame's re-marshal fallback always sees the
+			// marshals, and sendFrameAsync's re-marshal fallback always sees the
 			// real payloads.
 			for i, msg := range msgs {
 				msg.Payload = jsonPlaceholders[i]
@@ -589,77 +580,46 @@ func (h *Hub) BroadcastPublications(ch string, pubs []*Publication) error {
 		putBuffer(buf)
 	}
 
-	// delivered marks the positions of clients that received the publication,
-	// so the last-delivered-offset bookkeeping below only counts successful
-	// sends. One slot per client: each fan-out goroutine writes only its own
-	// index, so no locking is needed.
-	delivered := make([]bool, len(clients))
-
-	// sendOne delivers the pre-marshaled frame to one subscriber and records
-	// the outcome; a marshal failure for the client's encoding fails all of
-	// that encoding's sends with the same error.
-	sendOne := func(i int, client *Session) {
+	// Non-blocking fan-out (S1M-17): enqueue each subscriber's pre-marshaled
+	// frame and return. A marshal failure for one encoding fails all of that
+	// encoding's sends with the same error (logged + counted, never Close —
+	// as before); a full lane keeps the queue-full policy inside
+	// sendFrameAsync (3512); a Detached session fails with
+	// ErrSessionNotAttached — its checkpoint is not advanced and resume
+	// replay re-covers the frame. Transient publications (offset 0) enqueue
+	// frames without backfill fields, so the writer never records them.
+	ctx := context.Background()
+	for i, client := range clients {
 		m := clientEncodings[i]
-		err, failed := marshalErrs[m]
-		if !failed {
-			err = client.sendFrame(ctx, frames[m], control, m, out)
+		err, marshalFailed := marshalErrs[m]
+		if !marshalFailed {
+			// A panic in one enqueue must not take down the broker handler —
+			// the same guard the former serial/parallel send branches had.
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						log.ErrorContext(ctx, "panic in send publication", fmt.Errorf("panic: %v, channel: %s", r, ch))
+						err = fmt.Errorf("panic: %v", r)
+					}
+				}()
+				err = client.sendFrameAsync(frames[m], control, m, out, ch, maxOffset)
+			}()
 		}
 		if err != nil {
 			log.ErrorContext(ctx, "send publication error", err)
 			if client.rt.Metrics() != nil {
 				client.rt.Metrics().DeliveryFailures.Inc()
 			}
-		} else {
-			delivered[i] = true
-			if client.rt.Metrics() != nil {
-				client.rt.Metrics().MessagesDelivered.Inc()
-			}
+			continue
 		}
-	}
-
-	if len(clients) <= broadcastParallelThreshold {
-		// Serial send for small fan-out — avoids goroutine overhead
-		for i, client := range clients {
-			// A panic in one send must not take down the broker handler;
-			// the parallel branch below recovers too.
-			func(i int) {
-				defer func() {
-					if r := recover(); r != nil {
-						log.ErrorContext(ctx, "panic in send publication", fmt.Errorf("panic: %v, channel: %s", r, ch))
-					}
-				}()
-				sendOne(i, client)
-			}(i)
+		// Counted at enqueue acceptance: the non-blocking fan-out no longer
+		// observes the write result, so the recipient count moved from the
+		// write confirmation to the accept point. Failures (marshal, queue
+		// full behind the 3512 close, not attached) still count as delivery
+		// failures; successes are counted exactly once per recipient frame.
+		if client.rt.Metrics() != nil {
+			client.rt.Metrics().MessagesDelivered.Inc()
 		}
-	} else {
-		// Parallel send for large fan-out, bounded to broadcastParallelLimit
-		// concurrent goroutines.
-		var wg sync.WaitGroup
-		sem := make(chan struct{}, broadcastParallelLimit)
-		for i, client := range clients {
-			sem <- struct{}{}
-			wg.Add(1)
-			go func(i int, client *Session) {
-				defer func() {
-					if r := recover(); r != nil {
-						log.ErrorContext(ctx, "panic in send publication", fmt.Errorf("panic: %v, channel: %s", r, ch))
-					}
-					<-sem
-					wg.Done()
-				}()
-				sendOne(i, client)
-			}(i, client)
-		}
-		wg.Wait()
-	}
-
-	// Record the last successfully delivered offset per exact subscription.
-	// Transient publications (offset 0) never update the bookkeeping. A
-	// batch shares one frame per subscriber — all its messages deliver or
-	// fail together — so the batch maximum is the correct per-subscription
-	// record.
-	if maxOffset > 0 {
-		h.recordDeliveredOffsets(ch, maxOffset, clients, delivered)
 	}
 
 	return nil
@@ -717,15 +677,19 @@ func spliceRawJSONPayloads(frame []byte, raws [][]byte) ([]byte, bool) {
 	return out, true
 }
 
-// recordDeliveredOffsets updates the last successfully delivered offset for
-// every exact subscription of ch that received the publication. The update
-// runs in a single pass under one subShard write lock per publication, so the
-// broadcast hot path pays one short lock acquisition regardless of fan-out
-// size, never one per subscriber. Wildcard patterns are not channels and
-// never receive offset tracking (their deliveries are not resumable
-// per-channel); the guard keeps their records untouched.
-func (h *Hub) recordDeliveredOffsets(ch string, offset uint64, clients []*Session, delivered []bool) {
-	if topics.IsWildcard(ch) || len(delivered) == 0 {
+// MergeMaxWrittenOffset advances the recorded Max Written checkpoint of one
+// exact (channel, session) subscription to offset when offset is higher than
+// the current value (B1 §7.2). It is the single hub-projection entry shared
+// by the session writer's backfill (S1M-17: after a confirmed transport
+// write), the recovery-replay checkpoint merge and the new-owner resume
+// seed. The guards keep it a pure projection update: only exact channels
+// (wildcard patterns are not channels and never carry per-channel
+// checkpoints), only positive offsets (transient publications carry 0),
+// max-guarded so concurrent deliveries can never regress the record, and it
+// never creates a subscription — an already-removed (channel, session) pair
+// is a no-op. It sends nothing and never touches wildcard subscriptions.
+func (h *Hub) MergeMaxWrittenOffset(ch string, c *Session, offset uint64) {
+	if c == nil || offset == 0 || topics.IsWildcard(ch) {
 		return
 	}
 	shard := h.subShards[index(ch, numHubShards)]
@@ -735,23 +699,16 @@ func (h *Hub) recordDeliveredOffsets(ch string, offset uint64, clients []*Sessio
 	if !ok {
 		return
 	}
-	for i, client := range clients {
-		if !delivered[i] {
-			continue
-		}
-		uid := client.SessionID()
-		sub, ok := subs[uid]
-		if !ok {
-			// The subscription was removed between the fan-out and this
-			// pass (e.g. concurrent unsubscribe/close): nothing to record.
-			continue
-		}
-		// Max-guard: concurrent publications may deliver out of order, but
-		// the recorded offset must never regress.
-		if sub.DeliveredOffset < offset {
-			sub.DeliveredOffset = offset
-			subs[uid] = sub
-		}
+	uid := c.SessionID()
+	sub, ok := subs[uid]
+	if !ok {
+		// The subscription was removed between the write and this merge
+		// (unsubscribe/close): nothing to record, nothing to create.
+		return
+	}
+	if sub.DeliveredOffset < offset {
+		sub.DeliveredOffset = offset
+		subs[uid] = sub
 	}
 }
 
@@ -832,6 +789,33 @@ func (h *Hub) mergeMatchingSubscribers(ch string) map[string]*Session {
 // below the threshold and forever unbatched (P1-6③).
 func (h *Hub) NumMatchingSubscribers(ch string) int {
 	return len(h.mergeMatchingSubscribers(ch))
+}
+
+// hasWildcardSubs reports whether any wildcard pattern subscription is
+// currently registered. The O(1) batching-threshold gate consults it on
+// every call: wildcard subscriptions come and go at runtime, so the choice
+// of counting path must be dynamic, never fixed at construction.
+func (h *Hub) hasWildcardSubs() bool {
+	h.wcSubsMu.Lock()
+	defer h.wcSubsMu.Unlock()
+	return len(h.wcSubs) > 0
+}
+
+// NumSubscribersForBatching returns the subscriber count the batching
+// threshold (BatchingSettings.MinSubscribers) is compared against on every
+// persistent publication (S1M-17, design §3.4). While the hub holds no
+// wildcard subscription, no pattern can cover ch, so the exact-map count
+// (NumSubscribers, O(1)) is identical to the real fan-out set and the
+// per-delivery check skips the exact-map sweep plus matcher lookup of
+// NumMatchingSubscribers. With any wildcard subscription present it falls
+// back to NumMatchingSubscribers so the count keeps reflecting every session
+// the publication would reach (P1-6③). Adding or removing a wildcard
+// subscription switches the path on the next call.
+func (h *Hub) NumSubscribersForBatching(ch string) int {
+	if h.hasWildcardSubs() {
+		return h.NumMatchingSubscribers(ch)
+	}
+	return h.NumSubscribers(ch)
 }
 
 // GetMatchingSubscribers returns exact and wildcard subscribers that match the given channel.

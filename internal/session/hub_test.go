@@ -113,6 +113,57 @@ func newTestClientWithTransport(t *testing.T, sessionID, userID string, transpor
 	return client
 }
 
+// waitForTransportMessages polls until every transport holds at least n
+// messages. Since S1M-17 the broadcast fan-out returns after the enqueue,
+// not after the write, so assertions on the wire sync on each transport's
+// mutex-guarded write record (polling is race-safe).
+func waitForTransportMessages(t *testing.T, n int, transports ...*mockTransport) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		all := true
+		for _, tr := range transports {
+			if tr.getMessageCount() < n {
+				all = false
+				break
+			}
+		}
+		if all {
+			return
+		}
+		if time.Now().After(deadline) {
+			counts := make([]int, len(transports))
+			for i, tr := range transports {
+				counts[i] = tr.getMessageCount()
+			}
+			t.Fatalf("timed out waiting for %d messages on all transports (counts: %v)", n, counts)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// newTestClientOnRuntime builds a test session bound to the given runtime.
+// The writer-backfill tests need the session's runtime hub to BE the hub
+// under assertion — in production a session merges its confirmed writes into
+// the hub of the node it is registered on (nodeRuntime.Hub()), never a
+// foreign one.
+func newTestClientOnRuntime(t *testing.T, rt *fakeRuntime, sessionID, userID string, transport Transport) *Session {
+	ctx := context.Background()
+	client, _, err := NewClient(ctx, rt, transport, JSONMarshaler{})
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+	client.mu.Lock()
+	client.session = sessionID
+	client.user = userID
+	client.client = "client-" + sessionID
+	client.mu.Unlock()
+	if err := client.Attach(client.attachment); err != nil {
+		t.Fatalf("Failed to attach test client: %v", err)
+	}
+	return client
+}
+
 func TestNewHub(t *testing.T) {
 	h := newHub(0, 0)
 	if h == nil {
@@ -487,6 +538,9 @@ func TestHub_BroadcastPublication(t *testing.T) {
 		t.Fatalf("broadcastPublication() error = %v", err)
 	}
 
+	// S1M-17: the fan-out returns after the enqueue; the frames land on the
+	// transports asynchronously.
+	waitForTransportMessages(t, 1, transport1, transport2)
 	if transport1.getMessageCount() != 1 {
 		t.Errorf("client1 received %d messages, want 1", transport1.getMessageCount())
 	}
@@ -512,23 +566,27 @@ func (b *blockingTransport) unblock() {
 	b.once.Do(func() { close(b.release) })
 }
 
-// TestHub_BroadcastPublication_SlowWriterHitsBudget pins C4-B: the broadcast
-// waits for a subscriber's write confirmation no longer than
-// broadcastWriteBudget, and a subscriber that misses the budget is treated as
-// not delivered — its last-delivered offset stays behind, so recovery re-sends
-// (over-delivery, never loss).
-func TestHub_BroadcastPublication_SlowWriterHitsBudget(t *testing.T) {
-	oldBudget := broadcastWriteBudget
-	broadcastWriteBudget = 100 * time.Millisecond
-	defer func() { broadcastWriteBudget = oldBudget }()
-
-	h := newHub(0, 0)
+// TestHub_BroadcastPublication_SlowWriterIsNonBlocking is the S1M-17
+// equivalent of the former TestHub_BroadcastPublication_SlowWriterHitsBudget
+// (the write budget and the write-confirmation wait are gone): the fan-out
+// enqueues and returns immediately, so a subscriber parked in a blocked
+// write cannot stall BroadcastPublication. The queued frame's offset
+// backfills only when the write actually completes — before the release the
+// subscriber's checkpoint stays behind (recovery re-sends: over-delivery,
+// never loss), after it the write lands and the checkpoint advances. The
+// former "Write timeout unknown" matrix row becomes this: the write still
+// happens after the enqueue, and the backfill happens only on a real
+// successful write.
+func TestHub_BroadcastPublication_SlowWriterIsNonBlocking(t *testing.T) {
+	rt := newFakeRuntime()
+	h := rt.hub
 
 	slow := &blockingTransport{release: make(chan struct{})}
-	slowClient := newTestClientWithTransport(t, "session-slow", "user-slow", slow)
+	slowClient := newTestClientOnRuntime(t, rt, "session-slow", "user-slow", slow)
 	_, _ = h.AddSub("test-channel", Subscriber{Session: slowClient, Ephemeral: false})
-	// Safety net: if the budget is ever removed, unblock the writer so this
-	// test fails on the elapsed assertion instead of deadlocking the run.
+	// Safety net: if the fan-out ever regresses to waiting on the write, the
+	// unblock keeps this test failing on the elapsed assertion instead of
+	// deadlocking the run.
 	go func() {
 		time.Sleep(3 * time.Second)
 		slow.unblock()
@@ -544,21 +602,25 @@ func TestHub_BroadcastPublication_SlowWriterHitsBudget(t *testing.T) {
 	start := time.Now()
 	err := h.BroadcastPublication("test-channel", pub)
 	elapsed := time.Since(start)
-	slow.unblock()
 	require.NoError(t, err)
+	assert.Less(t, elapsed, time.Second, "the non-blocking fan-out must return without the write confirmation")
 
-	assert.Less(t, elapsed, time.Second, "broadcast must return within the write budget")
-	assert.GreaterOrEqual(t, elapsed, 90*time.Millisecond, "broadcast must have waited out the budget before giving up")
-
-	// The timed-out send must not advance the slow subscriber's
-	// last-delivered offset: resume/recovery start points come from this
-	// bookkeeping, so the frame must count as undelivered.
+	// Enqueue-accepted but not yet written: the checkpoint must not move.
 	shard := h.subShards[index("test-channel", numHubShards)]
-	shard.mu.Lock()
-	sub, ok := shard.subs["test-channel"][slowClient.SessionID()]
-	shard.mu.Unlock()
-	require.True(t, ok, "subscription must still exist after the timed-out broadcast")
-	assert.Equal(t, uint64(0), sub.DeliveredOffset, "timed-out frame must not be recorded as delivered")
+	recordedOffset := func() uint64 {
+		shard.mu.Lock()
+		defer shard.mu.Unlock()
+		sub, ok := shard.subs["test-channel"][slowClient.SessionID()]
+		require.True(t, ok, "subscription must still exist while the frame is queued")
+		return sub.DeliveredOffset
+	}
+	assert.Equal(t, uint64(0), recordedOffset(), "an unconfirmed write must not be recorded as delivered")
+
+	// The write completes only once the transport is released; the backfill
+	// runs on the writer goroutine right after the successful write.
+	slow.unblock()
+	require.Eventually(t, func() bool { return recordedOffset() == 7 },
+		2*time.Second, time.Millisecond, "the confirmed write must backfill the checkpoint")
 }
 
 // countingMarshaler wraps a Marshaler and counts MarshalAppend calls, to
@@ -618,7 +680,8 @@ func TestHub_BroadcastPublication_MixedEncodings(t *testing.T) {
 	}
 	require.NoError(t, h.BroadcastPublication("test-channel", pub))
 
-	// Each subscriber received exactly one frame.
+	// Each subscriber received exactly one frame (asynchronously — S1M-17).
+	waitForTransportMessages(t, 1, jsonTransport1, jsonTransport2, countTransport1, countTransport2, protoTransport)
 	require.Equal(t, 1, jsonTransport1.getMessageCount())
 	require.Equal(t, 1, jsonTransport2.getMessageCount())
 	require.Equal(t, 1, protoTransport.getMessageCount())
@@ -634,6 +697,7 @@ func TestHub_BroadcastPublication_MixedEncodings(t *testing.T) {
 		Time:    time.Now().UnixMilli(),
 	}))
 	assert.EqualValues(t, 2, counting.appends.Load())
+	waitForTransportMessages(t, 2, countTransport1, countTransport2)
 	require.Equal(t, 2, countTransport1.getMessageCount())
 	require.Equal(t, 2, countTransport2.getMessageCount())
 
@@ -694,6 +758,7 @@ func TestHub_BroadcastPublication_JSONPassthrough(t *testing.T) {
 	}
 	require.NoError(t, h.BroadcastPublication("json-ch", pub))
 
+	waitForTransportMessages(t, 1, protoJSONTransport, jsonTransport, protoTransport)
 	require.Equal(t, 1, protoJSONTransport.getMessageCount())
 	require.Equal(t, 1, jsonTransport.getMessageCount())
 	require.Equal(t, 1, protoTransport.getMessageCount())
@@ -765,6 +830,7 @@ func TestHub_BroadcastPublication_JSONNonObjectDegradesToText(t *testing.T) {
 	}
 	require.NoError(t, h.BroadcastPublication("json-arr", pub))
 
+	waitForTransportMessages(t, 1, jsonTransport, protoTransport)
 	var jsonOut, protoOut clientpb.OutboundMessage
 	require.NoError(t, JSONMarshaler{}.Unmarshal(jsonTransport.getMessage(0), &jsonOut))
 	require.NoError(t, ProtobufMarshaler{}.Unmarshal(protoTransport.getMessage(0), &protoOut))
@@ -956,7 +1022,8 @@ func TestHub_BroadcastPublication_MultipleChannels(t *testing.T) {
 		t.Fatalf("broadcastPublication() error = %v", err)
 	}
 
-	// Only client1 should receive the message
+	// Only client1 should receive the message (asynchronously — S1M-17).
+	waitForTransportMessages(t, 1, transport1)
 	if transport1.getMessageCount() != 1 {
 		t.Errorf("client1 received %d messages, want 1", transport1.getMessageCount())
 	}
@@ -1049,10 +1116,12 @@ func newTestPublication(channel string, offset uint64) *Publication {
 	}
 }
 
-// assertSinglePublication asserts the transport captured exactly one message
-// and that it is a Publication envelope carrying exactly one message.
+// assertSinglePublication waits for the transport's write (S1M-17: the
+// fan-out enqueue is asynchronous), then asserts it captured exactly one
+// message and that it is a Publication envelope carrying exactly one message.
 func assertSinglePublication(t *testing.T, transport *mockTransport, channel string) {
 	t.Helper()
+	waitForTransportMessages(t, 1, transport)
 	require.Equal(t, 1, transport.getMessageCount())
 	var out clientpb.OutboundMessage
 	require.NoError(t, JSONMarshaler{}.Unmarshal(transport.getMessage(0), &out))
@@ -1139,7 +1208,11 @@ func TestHub_BroadcastPublication_WildcardOnly_SingleDelivery(t *testing.T) {
 	assertSinglePublication(t, transport, "chat.x")
 }
 
-// --- P2-16: large fan-out must deliver to all subscribers via bounded concurrency ---
+// --- P2-16: large fan-out must deliver to all subscribers ---
+//
+// The bounded-concurrency waves are gone with S1M-17 (the fan-out enqueues
+// without waiting), so the remaining contract is completeness: every one of
+// the 200 subscribers receives exactly one frame.
 
 func TestHub_BroadcastPublication_LargeFanOut(t *testing.T) {
 	h := newHub(0, 0)
@@ -1155,6 +1228,7 @@ func TestHub_BroadcastPublication_LargeFanOut(t *testing.T) {
 	err := h.BroadcastPublication("fan.ch", newTestPublication("fan.ch", 1))
 	require.NoError(t, err)
 
+	waitForTransportMessages(t, 1, transports...)
 	for i, transport := range transports {
 		assert.Equal(t, 1, transport.getMessageCount(), "client %d should receive exactly one message", i)
 	}
@@ -1173,6 +1247,7 @@ func TestHub_BroadcastPublication_StableMessageID(t *testing.T) {
 	err = h.BroadcastPublication("stable.ch", newTestPublication("stable.ch", 42))
 	require.NoError(t, err)
 
+	waitForTransportMessages(t, 1, transport)
 	var out clientpb.OutboundMessage
 	require.NoError(t, JSONMarshaler{}.Unmarshal(transport.getMessage(0), &out))
 	pub := out.GetPublication()
@@ -1245,9 +1320,10 @@ func TestHub_Resume_KeepsSessionPointerStable(t *testing.T) {
 	assert.Equal(t, subscribesBefore, matcher.subscribes, "resume must not re-subscribe matcher entries")
 	assert.Equal(t, unsubscribesBefore, matcher.unsubscribes, "resume must not unsubscribe matcher entries")
 
-	// 4. Deliveries reach the new attachment.
+	// 4. Deliveries reach the new attachment (asynchronously — S1M-17).
 	err = h.BroadcastPublication("chat.exact", newTestPublication("chat.exact", 1))
 	require.NoError(t, err)
+	waitForTransportMessages(t, 1, newTransport)
 	assert.Equal(t, 1, newTransport.getMessageCount(), "the new attachment must receive deliveries")
 	assert.Equal(t, 0, oldTransport.getMessageCount(), "the old attachment must not receive deliveries")
 }
@@ -1311,6 +1387,7 @@ func TestHub_PrepareSessionUser_FailureKeepsOldSessionIntact(t *testing.T) {
 	// ...and still receives deliveries.
 	err = h.BroadcastPublication("zombie-ch", newTestPublication("zombie-ch", 1))
 	require.NoError(t, err)
+	waitForTransportMessages(t, 1, transportA)
 	assert.Equal(t, 1, transportA.getMessageCount(), "old session must keep receiving deliveries")
 
 	// The unrelated B session is untouched.

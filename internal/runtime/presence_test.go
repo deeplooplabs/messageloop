@@ -71,6 +71,48 @@ func publicationsOf(t *testing.T, transport *capturingTransport) int {
 	return count
 }
 
+// waitForPresenceEventFor polls until a presence event about sessionID
+// arrived on the transport and returns every event captured so far. Since
+// S1M-17 the presence fan-out enqueues asynchronously, so the wire write is
+// observed by polling instead of relying on the former blocking Send.
+func waitForPresenceEventFor(t *testing.T, transport *capturingTransport, sessionID string) []*clientpb.PresenceEvent {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		events := presenceEventsOf(t, transport)
+		for _, e := range events {
+			if e.GetInfo().GetSessionId() == sessionID {
+				return events
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for a presence event about %s (have %d events)", sessionID, len(events))
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// countPresenceEventsFor counts the events about sessionID.
+func countPresenceEventsFor(events []*clientpb.PresenceEvent, sessionID string) int {
+	count := 0
+	for _, e := range events {
+		if e.GetInfo().GetSessionId() == sessionID {
+			count++
+		}
+	}
+	return count
+}
+
+// presenceEventFor returns the first event about sessionID, or nil.
+func presenceEventFor(events []*clientpb.PresenceEvent, sessionID string) *clientpb.PresenceEvent {
+	for _, e := range events {
+		if e.GetInfo().GetSessionId() == sessionID {
+			return e
+		}
+	}
+	return nil
+}
+
 // lastSubscribeAckPresence returns the presence snapshots of the last
 // SubscribeAck captured by the transport.
 func lastSubscribeAckPresence(t *testing.T, transport *capturingTransport) []*clientpb.PresenceSnapshot {
@@ -94,17 +136,19 @@ func TestPresence_JoinEventAndSnapshot(t *testing.T) {
 
 	const ch = "chat.room.1"
 	clientA, transportA := connectAndSubscribe(t, node, "client-a", &clientpb.Subscription{Channel: ch})
-	transportA.messages = nil
+	transportA.resetMessages()
 
 	clientB, transportB := connectAndSubscribe(t, node, "client-b", &clientpb.Subscription{Channel: ch})
 
-	// A receives exactly one first-class join event, not a publication.
-	events := presenceEventsOf(t, transportA)
+	// A receives exactly one first-class join event, not a publication (the
+	// fan-out is asynchronous since S1M-17, so wait for the wire write).
+	events := waitForPresenceEventFor(t, transportA, clientB.SessionID())
 	require.Len(t, events, 1, "A must receive exactly one join event")
-	require.Equal(t, "join", events[0].GetAction())
-	require.Equal(t, ch, events[0].GetChannel())
-	require.Equal(t, clientB.SessionID(), events[0].GetInfo().GetSessionId())
-	require.Equal(t, "client-b", events[0].GetInfo().GetClientId(), "info.client_id is Connect.client_id")
+	joinEvent := presenceEventFor(events, clientB.SessionID())
+	require.Equal(t, "join", joinEvent.GetAction())
+	require.Equal(t, ch, joinEvent.GetChannel())
+	require.Equal(t, clientB.SessionID(), joinEvent.GetInfo().GetSessionId())
+	require.Equal(t, "client-b", joinEvent.GetInfo().GetClientId(), "info.client_id is Connect.client_id")
 	require.Zero(t, publicationsOf(t, transportA), "presence must not arrive as a publication")
 
 	// B's SubscribeAck snapshot contains A and B.
@@ -132,15 +176,16 @@ func TestPresence_WildcardSubscriberReceivesExactJoin(t *testing.T) {
 	require.NoError(t, node.Run(ctx))
 
 	_, transportA := connectAndSubscribe(t, node, "client-a", &clientpb.Subscription{Channel: "chat.**"})
-	transportA.messages = nil
+	transportA.resetMessages()
 
 	clientB, _ := connectAndSubscribe(t, node, "client-b", &clientpb.Subscription{Channel: "chat.room.1"})
 
-	events := presenceEventsOf(t, transportA)
+	events := waitForPresenceEventFor(t, transportA, clientB.SessionID())
 	require.Len(t, events, 1)
-	require.Equal(t, "chat.room.1", events[0].GetChannel(), "events on a wildcard subscription always carry the exact channel")
-	require.Equal(t, "join", events[0].GetAction())
-	require.Equal(t, clientB.SessionID(), events[0].GetInfo().GetSessionId())
+	joinEvent := presenceEventFor(events, clientB.SessionID())
+	require.Equal(t, "chat.room.1", joinEvent.GetChannel(), "events on a wildcard subscription always carry the exact channel")
+	require.Equal(t, "join", joinEvent.GetAction())
+	require.Equal(t, clientB.SessionID(), joinEvent.GetInfo().GetSessionId())
 
 	// The wildcard pattern itself never entered the store.
 	present, err := node.Presence(ctx, "chat.**")
@@ -489,7 +534,7 @@ func TestPresence_BroadcastIgnoresMlTypeAnnotations(t *testing.T) {
 
 	const ch = "plain.ch"
 	_, transport := connectAndSubscribe(t, node, "client-a", &clientpb.Subscription{Channel: ch})
-	transport.messages = nil
+	transport.resetMessages()
 
 	legacyFrame := &Publication{
 		Payload:  []byte(`{"__type":"presence","action":"join"}`),
@@ -499,6 +544,8 @@ func TestPresence_BroadcastIgnoresMlTypeAnnotations(t *testing.T) {
 	}
 	require.NoError(t, node.hub.BroadcastPublication(ch, legacyFrame))
 
+	// S1M-17: the broadcast enqueue is asynchronous; sync on the write.
+	waitMessageCount(t, transport, 1)
 	require.Equal(t, 1, publicationsOf(t, transport),
 		"with the ml.type rewrite gone the frame must flow as a publication")
 	require.Empty(t, presenceEventsOf(t, transport),
@@ -510,6 +557,7 @@ func TestPresence_BroadcastIgnoresMlTypeAnnotations(t *testing.T) {
 		Kind:    PayloadKindText,
 		Offset:  8,
 	}))
+	waitMessageCount(t, transport, 2)
 	require.Equal(t, 2, publicationsOf(t, transport))
 }
 
@@ -541,12 +589,12 @@ func TestPresence_ResubscribeSnapshotNoSecondJoin(t *testing.T) {
 
 	const ch = "resub.ch"
 	clientA, transportA := connectAndSubscribe(t, node, "client-a", &clientpb.Subscription{Channel: ch})
-	transportA.messages = nil
+	transportA.resetMessages()
 
 	clientB, transportB := connectAndSubscribe(t, node, "client-b", &clientpb.Subscription{Channel: ch})
 
 	// B re-subscribes the same channel: no second join, snapshot still sent.
-	transportB.messages = nil
+	transportB.resetMessages()
 	resub := &clientpb.InboundMessage{
 		Id: "resub-b",
 		Envelope: &clientpb.InboundMessage_Subscribe{
@@ -557,7 +605,7 @@ func TestPresence_ResubscribeSnapshotNoSecondJoin(t *testing.T) {
 	}
 	require.NoError(t, clientB.HandleMessage(ctx, resub))
 
-	events := presenceEventsOf(t, transportA)
+	events := waitForPresenceEventFor(t, transportA, clientB.SessionID())
 	require.Len(t, events, 1, "a re-subscribe must not emit a second join")
 	require.Equal(t, clientB.SessionID(), events[0].GetInfo().GetSessionId())
 
@@ -581,14 +629,15 @@ func TestPresence_EphemeralExactDoesNotHideWildcardCoverage(t *testing.T) {
 		&clientpb.Subscription{Channel: "chat.**"},
 		&clientpb.Subscription{Channel: ch, Ephemeral: true},
 	)
-	transportA.messages = nil
+	transportA.resetMessages()
 
 	clientB, _ := connectAndSubscribe(t, node, "client-b", &clientpb.Subscription{Channel: ch})
 
-	events := presenceEventsOf(t, transportA)
+	events := waitForPresenceEventFor(t, transportA, clientB.SessionID())
 	require.Len(t, events, 1, "wildcard coverage must still deliver the exact-channel join")
-	require.Equal(t, ch, events[0].GetChannel())
-	require.Equal(t, clientB.SessionID(), events[0].GetInfo().GetSessionId())
+	joinEvent := presenceEventFor(events, clientB.SessionID())
+	require.Equal(t, ch, joinEvent.GetChannel())
+	require.Equal(t, clientB.SessionID(), joinEvent.GetInfo().GetSessionId())
 	require.NotNil(t, clientA)
 }
 
@@ -602,7 +651,7 @@ func TestPresence_ClusterUnsubscribeEphemeralEmitsNoLeave(t *testing.T) {
 	const ch = "admin.eph.ch"
 	_, transportA := connectAndSubscribe(t, node, "client-a", &clientpb.Subscription{Channel: ch})
 	clientB, _ := connectAndSubscribe(t, node, "client-b", &clientpb.Subscription{Channel: ch, Ephemeral: true})
-	transportA.messages = nil
+	transportA.resetMessages()
 
 	result := node.handleClusterUnsubscribeCommand(ctx, &ClusterCommand{
 		Type:      ClusterCommandUnsubscribe,
@@ -654,16 +703,23 @@ func TestPresence_OccupancySinglePathExactlyOne(t *testing.T) {
 	require.NoError(t, node.Run(ctx))
 	_, transportA := connectAndSubscribe(t, node, "client-a", &clientpb.Subscription{Channel: ch})
 	_, transportC := connectAndSubscribe(t, node, "client-c", &clientpb.Subscription{Channel: ch})
-	transportA.messages = nil
-	transportC.messages = nil
+	transportA.resetMessages()
+	transportC.resetMessages()
 	clientB, transportB := connectAndSubscribe(t, node, "client-b", &clientpb.Subscription{Channel: ch})
 
-	eventsA := presenceEventsOf(t, transportA)
-	require.Len(t, eventsA, 1)
-	require.Equal(t, "join", eventsA[0].GetAction())
-	require.Equal(t, ch, eventsA[0].GetChannel())
-	require.Equal(t, clientB.SessionID(), eventsA[0].GetInfo().GetSessionId())
-	require.Len(t, presenceEventsOf(t, transportC), 1, "C must receive exactly one join")
+	// Each covered subscriber receives exactly one join about B (the fan-out
+	// is asynchronous since S1M-17, so wait for the wire writes; the joins
+	// about earlier sessions may straggle past the resets above, so the
+	// single-delivery assertion is scoped to B's event).
+	eventsA := waitForPresenceEventFor(t, transportA, clientB.SessionID())
+	require.Equal(t, 1, countPresenceEventsFor(eventsA, clientB.SessionID()),
+		"A must receive exactly one join for B")
+	bJoin := presenceEventFor(eventsA, clientB.SessionID())
+	require.Equal(t, "join", bJoin.GetAction())
+	require.Equal(t, ch, bJoin.GetChannel())
+	eventsC := waitForPresenceEventFor(t, transportC, clientB.SessionID())
+	require.Equal(t, 1, countPresenceEventsFor(eventsC, clientB.SessionID()),
+		"C must receive exactly one join")
 	require.Empty(t, presenceEventsOf(t, transportB), "the joiner must not receive its own join")
 	require.Zero(t, publicationsOf(t, transportA), "presence frames must never become publications")
 	require.Zero(t, testutil.ToFloat64(metrics.MessagesPublished),
@@ -733,7 +789,7 @@ func TestPresence_OccupancyGenOrderingAndDedupe(t *testing.T) {
 	subject := newTestClient(t, "sess-z", "U")
 	require.NoError(t, recv.AddClient(subject))
 	_, transportA := connectAndSubscribe(t, recv, "client-a", &clientpb.Subscription{Channel: ch})
-	transportA.messages = nil
+	transportA.resetMessages()
 	evt := func(gen uint64, action string) OccupancyEvent {
 		return OccupancyEvent{
 			Event: &clientpb.PresenceEvent{Channel: ch, Action: action,
@@ -743,14 +799,20 @@ func TestPresence_OccupancyGenOrderingAndDedupe(t *testing.T) {
 	}
 
 	require.NoError(t, recv.onOccupancy(ch, evt(5, "join")))
-	require.Len(t, presenceEventsOf(t, transportA), 1)
+	events := waitForPresenceEventFor(t, transportA, "sess-z")
+	require.Equal(t, 1, countPresenceEventsFor(events, "sess-z"))
 	require.ErrorIs(t, recv.onOccupancy(ch, evt(3, "join")), ErrLateOccupancy,
 		"an older gen must be counted and dropped")
-	require.Len(t, presenceEventsOf(t, transportA), 1,
-		"the replayed join must not be delivered a second time")
 	require.NoError(t, recv.onOccupancy(ch, evt(6, "leave")))
-	events := presenceEventsOf(t, transportA)
-	require.Len(t, events, 2)
+	// The late join was rejected before the enqueue, so exactly join+leave
+	// land on the wire, in gen order (the fan-out is asynchronous since
+	// S1M-17, so wait for both).
+	require.Eventually(t, func() bool {
+		events = presenceEventsOf(t, transportA)
+		return len(events) == 2
+	}, 2*time.Second, time.Millisecond,
+		"the replayed join must not be delivered a second time")
+	require.Equal(t, "join", events[0].GetAction())
 	require.Equal(t, "leave", events[1].GetAction())
 }
 
@@ -763,15 +825,16 @@ func TestPresence_OccupancyWildcardCoverage(t *testing.T) {
 	require.NoError(t, node.Run(ctx))
 
 	_, transportA := connectAndSubscribe(t, node, "client-a", &clientpb.Subscription{Channel: "im.**"})
-	transportA.messages = nil
+	transportA.resetMessages()
 
 	clientB, _ := connectAndSubscribe(t, node, "client-b", &clientpb.Subscription{Channel: "im.room.1"})
 
-	events := presenceEventsOf(t, transportA)
+	events := waitForPresenceEventFor(t, transportA, clientB.SessionID())
 	require.Len(t, events, 1, "wildcard coverage must deliver the exact-channel join")
-	require.Equal(t, "im.room.1", events[0].GetChannel())
-	require.Equal(t, "join", events[0].GetAction())
-	require.Equal(t, clientB.SessionID(), events[0].GetInfo().GetSessionId())
+	joinEvent := presenceEventFor(events, clientB.SessionID())
+	require.Equal(t, "im.room.1", joinEvent.GetChannel())
+	require.Equal(t, "join", joinEvent.GetAction())
+	require.Equal(t, clientB.SessionID(), joinEvent.GetInfo().GetSessionId())
 	require.Zero(t, publicationsOf(t, transportA), "presence must not arrive as a publication")
 
 	present, err := node.Presence(ctx, "im.**")

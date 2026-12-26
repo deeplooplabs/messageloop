@@ -75,9 +75,9 @@ func newBenchClient(b *testing.B, rt *fakeRuntime, sessionID, userID string) *Se
 // BenchmarkHubBroadcastPublications measures Hub.BroadcastPublications (via
 // the single-publication BroadcastPublication wrapper) fanning one frame out
 // to S subscribers of one channel — the M0 hub fan-out baseline for S =
-// 100 / 1k / 1w / 3w (design 2026-12-26 §5.3). Below 8 subscribers the serial
-// send path runs; above it, the bounded parallel one (hub.go
-// broadcastParallelThreshold).
+// 100 / 1k / 1w / 3w (design 2026-12-26 §5.3). Since S1M-17 the fan-out is
+// the non-blocking enqueue loop: it measures the per-subscriber enqueue cost
+// only, and the writer-side backfill runs off the measured path.
 //
 // The fixture follows TestHub_BroadcastPublication: one Session per
 // subscriber attached to a discard transport, every subscriber registered on
