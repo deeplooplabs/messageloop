@@ -377,8 +377,8 @@ func TestSession_Fence_NoLeaveNoUnbind(t *testing.T) {
 	present, err := node.presence.Get(ctx, "fence.ch")
 	require.NoError(t, err)
 	assert.Contains(t, present, "sess-fence", "Fence must NOT leave presence: the new owner serves the session")
-	require.False(t, directory.deletedLease, "Fence must not unbind the directory lease")
-	require.False(t, directory.deletedSnapshot, "Fence must not delete the directory snapshot")
+	require.False(t, directory.deletedLease.Load(), "Fence must not unbind the directory lease")
+	require.False(t, directory.deletedSnapshot.Load(), "Fence must not delete the directory snapshot")
 }
 
 // --- §9.6: Close really leaves and unbinds ---
@@ -405,8 +405,8 @@ func TestSession_Close_LeavesAndUnbinds(t *testing.T) {
 	present, err := node.presence.Get(ctx, "close.ch")
 	require.NoError(t, err)
 	assert.Empty(t, present, "Close must leave presence")
-	require.True(t, directory.deletedLease, "Close must unbind the directory lease")
-	require.True(t, directory.deletedSnapshot, "Close must delete the directory snapshot")
+	require.True(t, directory.deletedLease.Load(), "Close must unbind the directory lease")
+	require.True(t, directory.deletedSnapshot.Load(), "Close must delete the directory snapshot")
 
 	// Idempotency: a second Close is a no-op.
 	require.NoError(t, sess.Close(Disconnect{}))

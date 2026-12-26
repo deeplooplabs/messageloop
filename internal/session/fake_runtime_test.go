@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -36,8 +37,11 @@ type fakeRuntime struct {
 	heartbeat       *HeartbeatManager
 	maxSize         int
 
-	deletedLease    bool
-	deletedSnapshot bool
+	// deletedLease/deletedSnapshot are atomic (S1M-10): the detach-expiry
+	// timer runs the release path on its own goroutine while tests assert
+	// these records from the test goroutine.
+	deletedLease    atomic.Bool
+	deletedSnapshot atomic.Bool
 
 	// subscribeProxy, when set, is returned by FindProxy for
 	// ("", "subscribe")-style lookups so handler tests can drive the proxy
@@ -58,8 +62,9 @@ type fakeRuntime struct {
 	resumeWindow time.Duration
 
 	// releasedSession records the ReleaseClusterSessionState calls (S1M-10):
-	// the owner-bearing release the close path now drives.
-	releasedSession *releasedClusterState
+	// the owner-bearing release the close path now drives. Atomic for the
+	// same detach-expiry-timer reason as the flags above.
+	releasedSession atomic.Pointer[releasedClusterState]
 }
 
 type releasedClusterState struct {
@@ -196,15 +201,15 @@ func (f *fakeRuntime) GetRPCTimeout() time.Duration { return 0 }
 func (f *fakeRuntime) SyncClusterSessionState(context.Context, *Session) error { return nil }
 
 func (f *fakeRuntime) DeleteClusterSessionState(_ context.Context, _ string) error {
-	f.deletedLease = true
-	f.deletedSnapshot = true
+	f.deletedLease.Store(true)
+	f.deletedSnapshot.Store(true)
 	return nil
 }
 
 func (f *fakeRuntime) ReleaseClusterSessionState(_ context.Context, sessionID, namespace, userID string) error {
-	f.deletedLease = true
-	f.deletedSnapshot = true
-	f.releasedSession = &releasedClusterState{sessionID: sessionID, namespace: namespace, userID: userID}
+	f.deletedLease.Store(true)
+	f.deletedSnapshot.Store(true)
+	f.releasedSession.Store(&releasedClusterState{sessionID: sessionID, namespace: namespace, userID: userID})
 	return nil
 }
 

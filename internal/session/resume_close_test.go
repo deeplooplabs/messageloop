@@ -194,13 +194,26 @@ func TestSession_ResumeWindowExpiryDeregistersDetachedSession(t *testing.T) {
 	sess.Detach(Disconnect{})
 	require.Equal(t, SessionDetached, sess.State())
 
-	require.Eventually(t, func() bool { return sess.State() == SessionClosed },
-		2*time.Second, 5*time.Millisecond, "the resume_window expiry must close the detached session")
+	// closeTerminal flips the state under mu, then tears down on the same
+	// timer goroutine (presence leave, subscription removal, hub entry,
+	// cluster release) — so wait for the full deregistration postcondition,
+	// not just the state flip. Asserting as soon as SessionClosed was
+	// observed caught the hub entry mid-teardown, and testify's failure
+	// formatting then deep-reflects the Session while UntrackChannel deletes
+	// from its subscribedChannels map (race-detector failure).
+	require.Eventually(t, func() bool {
+		return sess.State() == SessionClosed &&
+			node.hub.LookupSession("sess-rw-expire") == nil &&
+			node.hub.NumSubscribers(resumeTestChannel) == 0 &&
+			node.releasedSession.Load() != nil
+	}, 2*time.Second, 5*time.Millisecond,
+		"the resume_window expiry must deregister the detached session: close, hub removal, teardown, release")
 	assert.Nil(t, node.hub.LookupSession("sess-rw-expire"), "the hub entry must be removed")
 	assert.Zero(t, node.hub.NumSubscribers(resumeTestChannel), "the subscriptions must be torn down")
-	require.NotNil(t, node.releasedSession, "the cluster state must be released")
-	assert.Equal(t, "sess-rw-expire", node.releasedSession.sessionID)
-	assert.Equal(t, "user-1", node.releasedSession.userID, "the release must carry the user-set identity")
+	rel := node.releasedSession.Load()
+	require.NotNil(t, rel, "the cluster state must be released")
+	assert.Equal(t, "sess-rw-expire", rel.sessionID)
+	assert.Equal(t, "user-1", rel.userID, "the release must carry the user-set identity")
 }
 
 // TestSession_ResumeWindowReattachInsideWindowSurvives verifies the in-window
@@ -220,13 +233,13 @@ func TestSession_ResumeWindowReattachInsideWindowSurvives(t *testing.T) {
 	// must still be serving — no expiry close, no release.
 	time.Sleep(200 * time.Millisecond)
 	assertSessionServing(t, node, sess, transportZ)
-	assert.Nil(t, node.releasedSession, "the expiry must not release a reattached session")
+	assert.Nil(t, node.releasedSession.Load(), "the expiry must not release a reattached session")
 
 	// The current connection's death closes the session normally.
 	require.NoError(t, closeConnY())
 	assert.Equal(t, SessionClosed, sess.State())
-	require.NotNil(t, node.releasedSession)
-	assert.Equal(t, "sess-rw-reattach", node.releasedSession.sessionID)
+	require.NotNil(t, node.releasedSession.Load())
+	assert.Equal(t, "sess-rw-reattach", node.releasedSession.Load().sessionID)
 }
 
 // TestSession_ResumeWindowZeroDisablesExpiry pins the 0-value semantics: no
@@ -244,10 +257,10 @@ func TestSession_ResumeWindowZeroDisablesExpiry(t *testing.T) {
 	time.Sleep(60 * time.Millisecond)
 	assert.Equal(t, SessionDetached, sess.State())
 	assert.Same(t, sess, node.hub.LookupSession("sess-rw-zero"))
-	assert.Nil(t, node.releasedSession, "no release may run without a window")
+	assert.Nil(t, node.releasedSession.Load(), "no release may run without a window")
 
 	// The synchronous handover still resolves it (explicit Close).
 	require.NoError(t, sess.Close(Disconnect{}))
 	assert.Equal(t, SessionClosed, sess.State())
-	require.NotNil(t, node.releasedSession)
+	require.NotNil(t, node.releasedSession.Load())
 }
