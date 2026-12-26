@@ -58,7 +58,7 @@
 - **回放与采纳（internal/runtime，Redis REQUIRED）**：B1 §8.3 行——Replay updates hub（快照 5、回放 6..10 无 gap → Hub 10、再次快照含 10）；Next takeover after replay；Replay partial send failure（checkpoint 6）；Replay gap partial（Hub checkpoint 不越洞）；Snapshot adoption（resume 后无 live/replay 写入 → 新 Hub 已含采纳值）。
 - **适配面（agent 报告逐条列等价转移）**：`TestHub_BroadcastPublication_SlowWriterHitsBudget`（`hub_test.go:520`——预算删除后转「非阻塞返回 + offset 不动直到写完成」）；hub 广播族（:467/:584/:662/:936/:1065-1144）断言同步点转移到「transport 写记录完成后」；`hub_batch_test.go` 批最大记录时机转移（写完成后断言）；`cluster_offsets_test.go`（:20 live 推进用例）同步点转移；`broadcast_batcher_test.go` 全量复跑（排序/背压/Close 不变量零变化）；presence/gap 单测随 `presenceGapWriteBudget`/波次删除的适配。
 - **门禁**：`MESSAGELOOP_TEST_REDIS_REQUIRED=1 go test ./internal/session/... ./internal/runtime/... ./pkg/redisbroker/... ./internal/config/... ./cmd/server/... -count=1`；`go build ./...`；gofmt；lint 0；**`-race` 三包复跑**（session+runtime+redisbroker——验收电池门禁）；基线复跑（`BenchmarkRedisBrokerPublish -benchtime=100x`、`BenchmarkResumeRemote -benchtime=5x`——非阻塞化后投递路径基准不回退）。
-- **DB**：新 Redis 面 DB 取号避开 3-15 已占与 **14 已报的号**（从 0-2 剩余号取），报告取号；纯内存测试不取号。
+- **DB**：Redis 测试 DB 0-15 已全占（14 号取走 0-2：redisbroker takeover-timeout=0、runtime 快速失败=1、槽+预算联合=2）。新增 Redis 集成测试**不取新号——同包顺序复用**：Go 同包测试顺序执行、每测 FlushDB、无 t.Parallel——同包内无干扰；跨包同号才是既有事故源（DB 13 directory-batch vs takeover 家族）。本 PR 的 B1 §8.3 场景在 internal/runtime——复用该包独占号（如 8 death-cleanup 或 14 cluster-atomic——报告取号与复用理由）；绝不使用 pkg/redisbroker / cmd 侧占用的号。纯内存测试不取号。
 
 ## 6. 非目标
 

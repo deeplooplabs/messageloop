@@ -41,7 +41,7 @@ docs/design/tasks/s1m-17-nonblocking-fanout.md
 - O(1) 判定必须动态（通配订阅随时增删）；有任一通配时保持 `NumMatchingSubscribers`。
 - 不要 `git commit` / `git push`；改动留在工作树。工作树里如有别人的在途改动照「不还原、不修改、不提交」处理。
 - gofmt 你改动的文件。
-- 测试命令（Redis 已在 127.0.0.1:6379；新测试 DB 从 **0-2 剩余号**取——避开 14 已报的号，报告取号）：
+- 测试命令（Redis 已在 127.0.0.1:6379；**DB 号 0-15 已全占（14 取走 0-2）——新 Redis 集成测试不取新号，同包顺序复用**：internal/runtime 的测试复用该包独占号（如 8 death-cleanup / 14 cluster-atomic——同包顺序执行 + 每测 FlushDB + 无 t.Parallel，无干扰），报告取号与复用理由；绝不取 pkg/redisbroker / cmd 侧的号（跨包并行））：
 
   MESSAGELOOP_TEST_REDIS_REQUIRED=1 go test ./internal/session/... ./internal/runtime/... ./pkg/redisbroker/... ./internal/config/... ./cmd/server/... -count=1
 
