@@ -246,6 +246,19 @@ func (f *fakeSessionDirectory) GetSessionResumeState(_ context.Context, sessionI
 	return lease, f.snapshot, offsets, nil
 }
 
+// offsetWritesSnapshot returns a copy of the recorded WriteSessionOffsets
+// calls under the fake's mutex: the periodic offset flush loop appends from
+// its own goroutine (S1M-13), so test assertions must never read the slice
+// directly — the writer's lock does not protect a lock-free reader.
+func (f *fakeSessionDirectory) offsetWritesSnapshot() []fakeOffsetWrite {
+	if f == nil {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakeOffsetWrite(nil), f.offsetWrites...)
+}
+
 type fakeClusterCommandBus struct {
 	result           *ClusterCommandResult
 	broadcastResults []*ClusterCommandResult

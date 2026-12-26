@@ -72,8 +72,8 @@ func TestNode_DetachWritesOffsetsHash(t *testing.T) {
 
 	client.Detach(Disconnect{})
 
-	require.Eventually(t, func() bool { return len(directory.offsetWrites) == 1 }, 2*time.Second, time.Millisecond)
-	write := directory.offsetWrites[0]
+	require.Eventually(t, func() bool { return len(directory.offsetWritesSnapshot()) == 1 }, 2*time.Second, time.Millisecond)
+	write := directory.offsetWritesSnapshot()[0]
 	assert.Equal(t, "sess-detach-off", write.sessionID)
 	assert.Equal(t, map[string]uint64{"detach.off.ch": 1}, write.offsets,
 		"the detach write carries exactly the non-zero Max Written offsets")
@@ -96,7 +96,7 @@ func TestNode_DetachWriteSkipsZeroOffsets(t *testing.T) {
 
 	node.hub.LookupSession("sess-detach-zero").Detach(Disconnect{})
 	time.Sleep(50 * time.Millisecond)
-	assert.Empty(t, directory.offsetWrites,
+	assert.Empty(t, directory.offsetWritesSnapshot(),
 		"a session with only zero offsets must not write the offsets HASH at all")
 }
 
@@ -116,26 +116,28 @@ func TestNode_OffsetFlushLoop_FlushesChangedSessionsThenIdles(t *testing.T) {
 
 	// Nothing delivered yet: zero-offset sessions cost no commands.
 	time.Sleep(80 * time.Millisecond)
-	assert.Empty(t, directory.offsetWrites, "a session with no deliveries must never be flushed")
+	assert.Empty(t, directory.offsetWritesSnapshot(), "a session with no deliveries must never be flushed")
 
 	_, err = node.Publish("flush.loop.ch", publishPub([]byte("m1"), false))
 	require.NoError(t, err)
 	waitForDeliveredOffset(t, node, client, "flush.loop.ch", 1)
 	require.Eventually(t, func() bool {
-		return len(directory.offsetWrites) >= 1 &&
-			directory.offsetWrites[len(directory.offsetWrites)-1].offsets["flush.loop.ch"] == 1
+		writes := directory.offsetWritesSnapshot()
+		return len(writes) >= 1 &&
+			writes[len(writes)-1].offsets["flush.loop.ch"] == 1
 	}, 2*time.Second, 5*time.Millisecond, "the first delivery must be flushed within one interval")
 
 	// Steady state: several ticks without new deliveries → no more writes.
 	time.Sleep(120 * time.Millisecond)
-	assert.Len(t, directory.offsetWrites, 1, "an unchanged session must cost zero commands per tick")
+	assert.Len(t, directory.offsetWritesSnapshot(), 1, "an unchanged session must cost zero commands per tick")
 
 	// A new delivery is flushed again (变化才写).
 	_, err = node.Publish("flush.loop.ch", publishPub([]byte("m2"), false))
 	require.NoError(t, err)
 	waitForDeliveredOffset(t, node, client, "flush.loop.ch", 2)
 	require.Eventually(t, func() bool {
-		last := directory.offsetWrites[len(directory.offsetWrites)-1]
+		writes := directory.offsetWritesSnapshot()
+		last := writes[len(writes)-1]
 		return last.offsets["flush.loop.ch"] == 2
 	}, 2*time.Second, 5*time.Millisecond, "the changed session must be flushed again")
 }
@@ -161,16 +163,16 @@ func TestNode_OffsetFlushLoop_DetachWriteSuppressesRewrite(t *testing.T) {
 	// the tick may legitimately have flushed before the detach. To pin the
 	// suppression deterministically, disable the periodic face after the
 	// first flush and rely on the detach write alone.
-	require.Eventually(t, func() bool { return len(directory.offsetWrites) >= 1 }, 2*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return len(directory.offsetWritesSnapshot()) >= 1 }, 2*time.Second, 5*time.Millisecond)
 	node.SetOffsetFlushInterval(0) // only affects future starts; the loop keeps its own interval copy
 	node.stopOffsetFlushLoop()
-	writesAfterLoopStop := len(directory.offsetWrites)
+	writesAfterLoopStop := len(directory.offsetWritesSnapshot())
 
 	client.Detach(Disconnect{})
-	require.Eventually(t, func() bool { return len(directory.offsetWrites) == writesAfterLoopStop+1 }, 2*time.Second, time.Millisecond,
+	require.Eventually(t, func() bool { return len(directory.offsetWritesSnapshot()) == writesAfterLoopStop+1 }, 2*time.Second, time.Millisecond,
 		"the detach must write the offsets once")
 	time.Sleep(80 * time.Millisecond)
-	assert.Len(t, directory.offsetWrites, writesAfterLoopStop+1,
+	assert.Len(t, directory.offsetWritesSnapshot(), writesAfterLoopStop+1,
 		"nothing may write again after the detach: the loop is stopped and the table already matches")
 }
 
@@ -188,7 +190,7 @@ func TestNode_OffsetFlushLoop_TableDropsOnRelease(t *testing.T) {
 	_, err = node.Publish("flush.drop.ch", publishPub([]byte("m1"), false))
 	require.NoError(t, err)
 	waitForDeliveredOffset(t, node, client, "flush.drop.ch", 1)
-	require.Eventually(t, func() bool { return len(node.SessionDirectory().(*fakeSessionDirectory).offsetWrites) > 0 }, 2*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return len(node.SessionDirectory().(*fakeSessionDirectory).offsetWritesSnapshot()) > 0 }, 2*time.Second, 5*time.Millisecond)
 
 	require.NoError(t, client.Close(Disconnect{}))
 	require.Eventually(t, func() bool {
