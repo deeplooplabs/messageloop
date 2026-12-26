@@ -205,6 +205,7 @@ Session 写入链路：
 1. **恢复回放不落 Hub 检查点**：`recoverSubscription` 的 `lastOffset` 只存在于本次函数结果中，`Subscriber.DeliveredOffset` 不变。若跨节点 resume 后再次本地 no-cursor recover，服务端看不到已回放的 Offset；若再次 takeover，snapshot 可能缺失该 channel offset，恢复被 skip。
 2. **gap 下的回显位置不保守**：`res.Offset` 直接取 `lastOffset`。当 `HistoryPage.Gap=true` 且仍有部分消息写出时，`RecoverComplete.position` 可能越过未证明存在的洞。Go SDK 在 `sdks/go/client.go:840` 到 `sdks/go/client.go:848` 会无条件写入该 position；`sdks/go/gap.go:41` 到 `sdks/go/gap.go:54` 虽向应用暴露 gap，但不阻止 cursor 前进。
 3. **快照与写入没有全局屏障**：快照读取期间并发写入可能晚于读取。这是可接受的 stale snapshot，只会导致重复恢复；不能为了消除该窗口引入全局锁。
+4. **跨毫秒假性 HeadTrimmed**：`History` 的保留门以打包 offset（`ms<<20 | autoSeq`）比较 `firstRetained > since`；entry ID 的 seq 部分是每毫秒重置的 AUTO 计数器（稠密 seq 在 `Publication.Seq`），跨毫秒发布时低 20 位错位比较产生假性 `HeadTrimmed` gap。裁决见 §7.3（接受为已知假阳性；测试级由同毫秒钉住，`65c8319`）。
 
 ### 5.5 协议 ACK
 
@@ -403,6 +404,8 @@ RecoverComplete.position = safeCheckpoint
 ```
 
 `lastWritten` 仍可用于日志和测试断言，但不能作为 gap 场景的 checkpoint。
+
+**已知假阳性：跨毫秒 HeadTrimmed（2026-12-26 裁决，S1M-13 收口）**。Redis stream entry ID 的 seq 部分是**每毫秒 AUTO 计数器**（每毫秒重置），不是稠密 seq——稠密 seq 存在于 stream entry 的 `s` 字段（即 `Publication.Seq`）。恢复路径打包 offset = `ms<<20 | autoSeq`，`since = cursor+1` 与首批 entry 的 `firstRetained` 比较发生在**跨毫秒**发布时（cursor 与首批不在同一毫秒）会以低 20 位错位比较，产生假性 `HeadTrimmed` gap（`TestSubscribe_RecoverRedisHistory` 曾以约 40% 概率假失败——`65c8319` 在测试级用同毫秒钉住修复）。**裁决**：三值模型下 gap 回显 `preReplayCheckpoint`，保守不跳洞，假性 gap 不破坏安全语义——接受为已知假阳性；修复比较基需改打包格式（协议字段不变），不做。
 
 ### 7.4 不新增的状态
 
