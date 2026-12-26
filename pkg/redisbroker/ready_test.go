@@ -201,22 +201,14 @@ func TestRedisBroker_Reconnect_CatchesUpMissedMessages(t *testing.T) {
 	}
 	waitForOffsets(3)
 
-	// Simulate a disconnect: close the live pub/sub subscription. The retry
+	// Simulate a disconnect: close the live pub/sub connections. The retry
 	// loop reconnects with 1s backoff.
-	brokerA.pubsubMu.Lock()
-	if brokerA.activePubSub != nil {
-		_ = brokerA.activePubSub.Close()
-	}
-	brokerA.pubsubMu.Unlock()
+	closeLiveConnPubSubs(brokerA)
 
 	// Wait until the consumer has actually torn down the subscription before
 	// publishing the missed messages, so they cannot be delivered live by the
 	// old connection (which would make the catch-up path nondeterministic).
-	require.Eventually(t, func() bool {
-		brokerA.pubsubMu.Lock()
-		defer brokerA.pubsubMu.Unlock()
-		return brokerA.activePubSub == nil
-	}, 5*time.Second, 25*time.Millisecond)
+	waitLiveConnsCleared(t, brokerA)
 
 	// Publish two more messages while the consumer is disconnected.
 	for i := 0; i < 2; i++ {

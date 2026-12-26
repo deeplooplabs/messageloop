@@ -288,6 +288,51 @@ broker:
 	require.NoError(t, cfg.Validate())
 }
 
+// S1M-16: broker.redis.live_connections is env-bindable
+// (MESSAGELOOP_BROKER_REDIS_LIVE_CONNECTIONS) and its YAML key parses into
+// the RedisConfig field — the live-bus connection count rides the same
+// env-injection contract as pool_size.
+func TestBindConfigWithEnvLiveConnections(t *testing.T) {
+	t.Setenv("MESSAGELOOP_BROKER_REDIS_POOL_SIZE", "48")
+	t.Setenv("MESSAGELOOP_BROKER_REDIS_LIVE_CONNECTIONS", "8")
+
+	source := newTestConfigSource(t, `
+server:
+  namespace: from-file
+transport:
+  websocket:
+    addr: ":9080"
+    path: "/ws"
+broker:
+  type: memory
+  redis:
+    pool_size: 20
+    live_connections: 2
+`)
+	var cfg config.Config
+	require.NoError(t, source.Unmarshal(&cfg))
+	assert.Equal(t, 48, cfg.Broker.Redis.PoolSize, "the env override wins over the file value")
+	assert.Equal(t, 8, cfg.Broker.Redis.LiveConnections, "the env override wins over the file value")
+}
+
+func TestLiveConnectionsYAMLKeyParses(t *testing.T) {
+	source := newTestConfigSource(t, `
+server:
+  namespace: from-file
+transport:
+  websocket:
+    addr: ":9080"
+    path: "/ws"
+broker:
+  type: memory
+  redis:
+    live_connections: 6
+`)
+	var cfg config.Config
+	require.NoError(t, source.Unmarshal(&cfg))
+	assert.Equal(t, 6, cfg.Broker.Redis.LiveConnections, "the YAML key must parse into the field")
+}
+
 // S1M-10: cluster.resume_window is env-bindable (MESSAGELOOP_CLUSTER_RESUME_WINDOW)
 // and its YAML key parses into the ClusterConfig field.
 func TestBindConfigWithEnvClusterResumeWindow(t *testing.T) {

@@ -14,10 +14,16 @@ import (
 	"github.com/deeplooplabs/messageloop/internal/stream"
 )
 
-// pubsubBufferSize is the go-redis Go channel buffer for live publications.
-// The go-redis default (100) can silently drop messages when a burst arrives
-// while the consumer is busy (e.g. replaying catch-up after a reconnect).
-const pubsubBufferSize = 1024
+// liveHealthCheckInterval is the idle period after which a live connection's
+// health pinger sends a PING (S1M-16). The blocking Receive() loop replaced
+// the go-redis Channel wrapper, which carried this health check internally;
+// without it a half-open (black-holed) TCP connection would stall the
+// consumer until the OS-level TCP timeouts instead of being detected and
+// rebuilt.
+const liveHealthCheckInterval = 3 * time.Second
+
+// liveHealthPingTimeout bounds one health-check PING on a live connection.
+const liveHealthPingTimeout = 5 * time.Second
 
 // deliveryWorkers is the number of publication handler goroutines. Channels
 // are hashed onto workers so a slow handler (e.g. a blocked client network
@@ -39,11 +45,12 @@ const deliveryQueueSize = 256
 // never special-cased in topic validation (A3 §5.2).
 const liveControlChannel = "__live__"
 
-// liveOpsBufferSize bounds the serial live-subscription change queue. The
-// consumer (runPubSub) applies changes on the active connection; while the
-// connection is down, the queue fills and further changes are dropped and
-// counted — the reconnect rebuild in runPubSub re-derives the full desired
-// set, so drops never lose interest (A3 §5.3).
+// liveOpsBufferSize bounds each live connection's serial live-subscription
+// change queue (S1M-16: one queue per connection, changes routed to the
+// connection owning the channel/pattern). While that connection is down, its
+// queue fills and further changes for it are dropped and counted — the
+// reconnect rebuild in runPubSub re-derives the full desired set, so drops
+// never lose interest (A3 §5.3).
 const liveOpsBufferSize = 256
 
 // liveOpAckTimeout bounds how long a Subscribe caller waits for the live
@@ -65,28 +72,90 @@ type liveOp struct {
 	done    chan struct{}
 }
 
-// enqueueLiveOps queues live-subscription changes for the pub/sub consumer.
-// Adds are acknowledged before returning when a live connection exists: the
-// caller can then rely on real-time delivery for the new interest (e.g. a
-// presence join published right after Subscribe returns). The queue is
-// bounded; when it is full (the consumer is stuck on a dead connection),
-// changes are dropped and counted instead of blocking the Subscribe /
-// Unsubscribe caller — the reconnect rebuild recovers the desired set, so a
-// dropped op never loses interest permanently.
+// liveConn is one live-bus connection runner (S1M-16). The live bus keeps K
+// parallel pub/sub connections (opts.LiveConnections, fixed at construction
+// so reconnects never re-route interest); every Redis channel/pattern is
+// assigned to exactly one connection by a stable hash (liveConnIndex), so a
+// channel always flows through one connection and one delivery worker and
+// the per-channel ordering contract is preserved. Each connection owns its
+// subscription subset, its liveOp queue, its pending-ack table, and its own
+// runPubSub consumer loop.
+type liveConn struct {
+	// idx is this connection's index in the broker's connection table.
+	idx int
+	// pubsub is the current *redis.PubSub, nil while disconnected (tests
+	// close it to simulate a disconnect). Guarded by b.pubsubMu.
+	pubsub *redis.PubSub
+	// liveActive mirrors the names (full Redis channel/pattern names, pubsub
+	// prefix included) currently subscribed on THIS connection; it is rebuilt
+	// from scratch on every connection. Guarded by b.pubsubMu.
+	liveActive map[string]struct{}
+	// liveOps is this connection's serial queue of live-subscription changes
+	// routed to it (a change only ever reaches the connection owning its
+	// name). Consumed by this connection's runPubSub goroutine.
+	liveOps chan liveOp
+	// pendingLiveOps maps full Redis channel/pattern names to the
+	// confirmation channels of add ops whose subscribe/psubscribe ack has
+	// not arrived yet (a name can accumulate several waiters).
+	// Consumer-goroutine-only (runPubSub), no lock needed.
+	pendingLiveOps map[string][]chan struct{}
+	// readyCounted marks that this connection's first control-channel ack has
+	// been counted toward the broker-wide Ready (a connection that keeps
+	// reconnecting never counts twice). Consumer-goroutine-only.
+	readyCounted bool
+}
+
+// fnv1a32 is the 32-bit FNV-1a hash used for all live-bus routing (channel →
+// connection, channel → delivery worker).
+func fnv1a32(s string) uint32 {
+	var h uint32 = 2166136261
+	for i := 0; i < len(s); i++ {
+		h ^= uint32(s[i])
+		h *= 16777619
+	}
+	return h
+}
+
+// liveConnIndex hashes a Redis channel/pattern name (pubsub prefix included)
+// onto the connection that owns it: fnv1a(name) % K. The mapping depends
+// only on the name and the construction-time K, so subscriptions never drift
+// across reconnects.
+func (b *redisBroker) liveConnIndex(name string) int {
+	return int(fnv1a32(name) % uint32(len(b.liveConns)))
+}
+
+// owningConn returns the connection that carries the given full Redis
+// channel/pattern name.
+func (b *redisBroker) owningConn(name string) *liveConn {
+	return b.liveConns[b.liveConnIndex(name)]
+}
+
+// enqueueLiveOps queues live-subscription changes for the pub/sub consumers.
+// Each change is routed to the connection owning its channel/pattern (the
+// same fnv1a hash as the interest sharding), so a change never touches the
+// other connections. Adds are acknowledged before returning when the owning
+// connection is live: the caller can then rely on real-time delivery for the
+// new interest (e.g. a presence join published right after Subscribe
+// returns). Each queue is bounded; when it is full (its consumer is stuck on
+// a dead connection), changes for that connection are dropped and counted
+// instead of blocking the Subscribe / Unsubscribe caller — the reconnect
+// rebuild recovers the desired set, so a dropped op never loses interest
+// permanently.
 func (b *redisBroker) enqueueLiveOps(ops []liveOp) {
 	for _, op := range ops {
+		c := b.owningConn(op.channel)
 		b.pubsubMu.Lock()
-		live := b.activePubSub != nil
+		live := c.pubsub != nil
 		b.pubsubMu.Unlock()
 		if op.add && live {
 			op.done = make(chan struct{})
 		}
 		select {
-		case b.liveOps <- op:
+		case c.liveOps <- op:
 		default:
 			b.liveOpsDropped.Add(1)
 			log.WarnContext(context.Background(), "live subscription change dropped: queue full",
-				"channel", op.channel, "add", op.add)
+				"channel", op.channel, "add", op.add, "conn", c.idx)
 			continue
 		}
 		if op.done != nil {
@@ -94,7 +163,7 @@ func (b *redisBroker) enqueueLiveOps(ops []liveOp) {
 			case <-op.done:
 			case <-time.After(liveOpAckTimeout):
 				log.WarnContext(context.Background(), "live subscription add not confirmed in time",
-					"channel", op.channel)
+					"channel", op.channel, "conn", c.idx)
 			}
 		}
 	}
@@ -108,18 +177,18 @@ func completeLiveOp(op liveOp) {
 	}
 }
 
-// applyLiveOp applies one queued change on the given pub/sub connection and
-// confirms it. Called only from the runPubSub goroutine. While disconnected
-// (nil pubsub) the change is skipped: the reconnect rebuild subscribes the
-// full desired set anyway. Adds already covered by the current connection
-// (e.g. subscribed during the rebuild) are confirmed without a redundant
-// write.
-func (b *redisBroker) applyLiveOp(ctx context.Context, pubsub *redis.PubSub, op liveOp) {
-	if pubsub == nil {
+// applyLiveOp applies one queued change on the connection's pub/sub and
+// confirms it. Called only from that connection's runPubSub goroutine. While
+// disconnected (nil pubsub) the change is skipped: the reconnect rebuild
+// subscribes the full desired set anyway. Adds already covered by the
+// current connection (e.g. subscribed during the rebuild) are confirmed
+// without a redundant write.
+func (b *redisBroker) applyLiveOp(ctx context.Context, c *liveConn, op liveOp) {
+	if c.pubsub == nil {
 		completeLiveOp(op)
 		return
 	}
-	if op.add && b.isLiveActive(op.channel) {
+	if op.add && b.connLiveActive(c, op.channel) {
 		completeLiveOp(op)
 		return
 	}
@@ -128,18 +197,18 @@ func (b *redisBroker) applyLiveOp(ctx context.Context, pubsub *redis.PubSub, op 
 	var err error
 	switch {
 	case op.pattern && op.add:
-		err = pubsub.PSubscribe(opCtx, op.channel)
+		err = c.pubsub.PSubscribe(opCtx, op.channel)
 	case op.pattern && !op.add:
-		err = pubsub.PUnsubscribe(opCtx, op.channel)
+		err = c.pubsub.PUnsubscribe(opCtx, op.channel)
 	case !op.pattern && op.add:
-		err = pubsub.Subscribe(opCtx, op.channel)
+		err = c.pubsub.Subscribe(opCtx, op.channel)
 	default:
-		err = pubsub.Unsubscribe(opCtx, op.channel)
+		err = c.pubsub.Unsubscribe(opCtx, op.channel)
 	}
 	cancel()
 	if err != nil {
 		log.WarnContext(ctx, "live subscription change failed",
-			"channel", op.channel, "add", op.add, "error", err)
+			"channel", op.channel, "add", op.add, "conn", c.idx, "error", err)
 		completeLiveOp(op)
 		return
 	}
@@ -147,49 +216,50 @@ func (b *redisBroker) applyLiveOp(ctx context.Context, pubsub *redis.PubSub, op 
 		// The Redis ack (subscribe/psubscribe) is the confirmation point: it
 		// is emitted right after Redis processed the command, so every
 		// publication after that is guaranteed to reach this connection.
-		b.setLiveActive(op.channel)
-		b.pendingLiveOps[op.channel] = append(b.pendingLiveOps[op.channel], op.done)
+		b.setConnLiveActive(c, op.channel)
+		c.pendingLiveOps[op.channel] = append(c.pendingLiveOps[op.channel], op.done)
 		return
 	}
-	b.clearLiveActive(op.channel)
+	b.clearConnLiveActive(c, op.channel)
 	completeLiveOp(op)
 }
 
-// completePendingLiveOps confirms every add op still awaiting its Redis ack,
-// then forgets them. Called from the runPubSub goroutine when the connection
-// goes away: the reconnect rebuild re-subscribes the desired set.
-func (b *redisBroker) completePendingLiveOps() {
-	for name, dones := range b.pendingLiveOps {
+// completePendingLiveOps confirms every add op still awaiting its Redis ack
+// on this connection, then forgets them. Called from the connection's
+// runPubSub goroutine when the connection goes away: the reconnect rebuild
+// re-subscribes the desired set.
+func (b *redisBroker) completePendingLiveOps(c *liveConn) {
+	for name, dones := range c.pendingLiveOps {
 		for _, done := range dones {
 			if done != nil {
 				close(done)
 			}
 		}
-		delete(b.pendingLiveOps, name)
+		delete(c.pendingLiveOps, name)
 	}
 }
 
-// isLiveActive reports whether name is currently subscribed on the active
-// connection. Guarded by pubsubMu.
-func (b *redisBroker) isLiveActive(name string) bool {
+// connLiveActive reports whether name is currently subscribed on connection
+// c. Guarded by pubsubMu.
+func (b *redisBroker) connLiveActive(c *liveConn, name string) bool {
 	b.pubsubMu.Lock()
 	defer b.pubsubMu.Unlock()
-	_, ok := b.liveActive[name]
+	_, ok := c.liveActive[name]
 	return ok
 }
 
-// setLiveActive records name as subscribed on the active connection. Guarded
-// by pubsubMu.
-func (b *redisBroker) setLiveActive(name string) {
+// setConnLiveActive records name as subscribed on connection c. Guarded by
+// pubsubMu.
+func (b *redisBroker) setConnLiveActive(c *liveConn, name string) {
 	b.pubsubMu.Lock()
-	b.liveActive[name] = struct{}{}
+	c.liveActive[name] = struct{}{}
 	b.pubsubMu.Unlock()
 }
 
-// clearLiveActive forgets name on the active connection. Guarded by pubsubMu.
-func (b *redisBroker) clearLiveActive(name string) {
+// clearConnLiveActive forgets name on connection c. Guarded by pubsubMu.
+func (b *redisBroker) clearConnLiveActive(c *liveConn, name string) {
 	b.pubsubMu.Lock()
-	delete(b.liveActive, name)
+	delete(c.liveActive, name)
 	b.pubsubMu.Unlock()
 }
 
@@ -253,30 +323,48 @@ func (b *redisBroker) liveDiffLocked() []liveOp {
 	return ops
 }
 
-// rebuildLiveSubs subscribes the current compiled interest on a fresh pub/sub
-// connection: exact channels via Subscribe, patterns via PSubscribe, the
-// trailing-** zero-segment channel via Subscribe (A3 §5.2). Only
-// CompileInterest results are used; there is no default PSubscribe(prefix+"*")
-// anymore. Each subscribed name is recorded as active so queued add ops for
-// it are confirmed without a redundant write.
-func (b *redisBroker) rebuildLiveSubs(ctx context.Context, pubsub *redis.PubSub) error {
+// liveDesiredForConnLocked returns this connection's shard of the full
+// desired live-sub set: exact channel names and glob patterns are each routed
+// to a connection by their own fnv1a hash, so the per-connection views are
+// disjoint and their union is exactly liveDesiredLocked's result. Caller must
+// hold subMu (read or write).
+func (b *redisBroker) liveDesiredForConnLocked(connIdx int) map[string]struct{} {
+	desired := make(map[string]struct{})
+	for name := range b.liveDesiredLocked() {
+		if b.liveConnIndex(name) == connIdx {
+			desired[name] = struct{}{}
+		}
+	}
+	return desired
+}
+
+// rebuildLiveSubs subscribes the connection's shard of the current compiled
+// interest on a fresh pub/sub connection: exact channels via Subscribe,
+// patterns via PSubscribe, the trailing-** zero-segment channel via Subscribe
+// (A3 §5.2). Exact names and patterns are each routed to a connection by
+// their own fnv1a hash, so a reconnect rebuilds only the subset this
+// connection carries — the other connections never notice. Only
+// CompileInterest results are used; there is no default
+// PSubscribe(prefix+"*") anymore. Each subscribed name is recorded as active
+// so queued add ops for it are confirmed without a redundant write.
+func (b *redisBroker) rebuildLiveSubs(ctx context.Context, c *liveConn) error {
 	b.subMu.RLock()
-	desired := b.liveDesiredLocked()
+	desired := b.liveDesiredForConnLocked(c.idx)
 	b.subMu.RUnlock()
 
 	for name := range desired {
 		opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		var err error
 		if strings.Contains(name, "*") {
-			err = pubsub.PSubscribe(opCtx, name)
+			err = c.pubsub.PSubscribe(opCtx, name)
 		} else {
-			err = pubsub.Subscribe(opCtx, name)
+			err = c.pubsub.Subscribe(opCtx, name)
 		}
 		cancel()
 		if err != nil {
 			return fmt.Errorf("redis broker: rebuild live subscription %q: %w", name, err)
 		}
-		b.setLiveActive(name)
+		b.setConnLiveActive(c, name)
 	}
 	return nil
 }
@@ -318,19 +406,15 @@ func (b *redisBroker) startDeliveryWorkers(ctx context.Context) {
 // deliveryWorkerIndex hashes a channel name onto the worker pool, preserving
 // per-channel ordering (the same channel always maps to the same worker).
 func deliveryWorkerIndex(channel string) int {
-	var h uint32 = 2166136261
-	for i := 0; i < len(channel); i++ {
-		h ^= uint32(channel[i])
-		h *= 16777619
-	}
-	return int(h % deliveryWorkers)
+	return int(fnv1a32(channel) % deliveryWorkers)
 }
 
 // dispatch hands the publication to the worker owning its channel. The send
 // blocks when the worker queue is full, applying backpressure to the consumer
-// loop (D4: publications are never dropped here — a full go-redis buffer is
-// the bounded loss point, counted via the dense-seq jump detection in
-// noteLiveSeqGap). Degraded-state maintenance lives with the callers (P0-2):
+// loop (D4: publications are never dropped here — with the blocking Receive
+// consumer the loss point is the Redis client-output-buffer-limit, counted
+// via the dense-seq jump detection in noteLiveSeqGap). Degraded-state
+// maintenance lives with the callers (P0-2):
 // the live path clears the mark only on a healthy delivery — the publication
 // that itself evidenced a seq jump must not clear what it just set — and the
 // catch-up path clears after a successful replay.
@@ -414,37 +498,51 @@ func (b *redisBroker) clearDegraded(channel string) {
 		"channel", channel)
 }
 
-// clearAllDegraded resets the degraded set on reconnect (D4): a fresh
-// connection re-derives all delivery state, so pressure evidence from the
-// previous connection must not linger.
-func (b *redisBroker) clearAllDegraded() {
+// clearAllDegradedForConn resets the degraded marks of the channels owned by
+// the given connection on its reconnect (D4, S1M-16): a fresh connection
+// re-derives its delivery state, so pressure evidence from the previous
+// connection must not linger — and the other connections' marks are not
+// theirs to reset.
+func (b *redisBroker) clearAllDegradedForConn(connIdx int) {
 	b.degradedMu.Lock()
-	n := len(b.degraded)
+	n := 0
+	for ch := range b.degraded {
+		if b.liveConnIndex(b.opts.PubSubPrefix+ch) == connIdx {
+			n++
+		}
+	}
 	if n == 0 {
 		b.degradedMu.Unlock()
 		return
 	}
-	b.degraded = make(map[string]struct{})
-	b.degradedCount.Store(0)
+	for ch := range b.degraded {
+		if b.liveConnIndex(b.opts.PubSubPrefix+ch) == connIdx {
+			delete(b.degraded, ch)
+		}
+	}
+	b.degradedCount.Store(int64(len(b.degraded)))
 	if metrics := b.getMetrics(); metrics != nil {
-		metrics.LiveDegradedChannels.Set(0)
+		metrics.LiveDegradedChannels.Set(float64(len(b.degraded)))
 	}
 	b.degradedMu.Unlock()
 	log.InfoContext(context.Background(), "live bus: degraded channels reset on reconnect",
-		"count", n)
+		"count", n, "conn", connIdx)
 }
 
 // runPubSubWithRetry wraps runPubSub with exponential backoff reconnection.
-func (b *redisBroker) runPubSubWithRetry(ctx context.Context) error {
+// Each live connection runs its own retry loop: one connection failing only
+// rebuilds its own subscription subset and catch-up, while the other
+// connections keep delivering (S1M-16).
+func (b *redisBroker) runPubSubWithRetry(ctx context.Context, c *liveConn) error {
 	backoff := 1 * time.Second
 	const maxBackoff = 30 * time.Second
 
 	for {
-		err := b.runPubSub(ctx)
+		err := b.runPubSub(ctx, c)
 		if ctx.Err() != nil {
 			return nil
 		}
-		log.WarnContext(ctx, "redis pubsub disconnected, retrying", "error", err, "backoff", backoff)
+		log.WarnContext(ctx, "redis pubsub disconnected, retrying", "error", err, "backoff", backoff, "conn", c.idx)
 		select {
 		case <-ctx.Done():
 			return nil
@@ -457,77 +555,138 @@ func (b *redisBroker) runPubSubWithRetry(ctx context.Context) error {
 	}
 }
 
+// liveRecvResult is one item handed from a connection's receive goroutine to
+// its consumer loop. A non-nil err ends the run (connection lost); a nil item
+// with a nil err means the receive goroutine stopped for shutdown.
+type liveRecvResult struct {
+	item interface{}
+	err  error
+}
+
 // runPubSub runs the live consumer for one pub/sub connection: it subscribes
-// the control channel, rebuilds the compiled interest, and dispatches inbound
+// the control channel, rebuilds the connection's shard of the compiled
+// interest, catches up the channels it carries, and dispatches inbound
 // publications to the handler. Blocks until ctx is done or the connection
-// fails. There is no default PSubscribe(PubSubPrefix+"*"): Redis subscriptions
-// are exactly the CompileInterest results of the current interest (A3 §5.2).
-func (b *redisBroker) runPubSub(ctx context.Context) error {
+// fails. There is no default PSubscribe(PubSubPrefix+"*"): Redis
+// subscriptions are exactly this connection's shard of the CompileInterest
+// results of the current interest (A3 §5.2).
+//
+// Instead of a buffered Go channel, inbound messages are consumed with
+// blocking pubsub.Receive calls (S1M-16): a dedicated goroutine reads one
+// item at a time and hands it to the consumer loop over an unbuffered
+// channel, so a stalled consumer (busy handler, full worker queue, catch-up
+// replay) stops reading from the socket and backpressure falls to the Redis
+// connection itself — client-output-buffer-limit pubsub disconnects the
+// lagging subscriber instead of messages being silently dropped. The
+// receive goroutine also surfaces *redis.Subscription acks, which is how
+// dynamic live-subscription adds are confirmed (see applyLiveOp) — the same
+// chain ChannelWithSubscriptions used to carry.
+func (b *redisBroker) runPubSub(ctx context.Context, c *liveConn) error {
 	pubsub := b.client.Subscribe(ctx, b.opts.PubSubPrefix+liveControlChannel)
-	b.setActivePubSub(pubsub)
+	b.setConnPubSub(c, pubsub)
+
+	// recvStop is closed when this run tears down: it releases the receive
+	// goroutine if it is blocked handing an item to the (already gone)
+	// consumer loop, and stops the health pinger.
+	recvStop := make(chan struct{})
+	defer close(recvStop)
 	defer func() {
-		b.completePendingLiveOps()
-		b.clearActivePubSub(pubsub)
+		b.completePendingLiveOps(c)
+		b.clearConnPubSub(c, pubsub)
 		_ = pubsub.Close()
 	}()
 
 	// Wait for the subscription confirmation: the control channel's subscribe
 	// ack proves the connection is live (it is always the first subscription,
-	// so its ack arrives first), and Ready() must only close once the
+	// so its ack arrives first), and Ready() must only close once every
 	// connection is actually live (which also guarantees the epoch is
 	// initialized, see Start).
 	if _, err := pubsub.Receive(ctx); err != nil {
 		return err
 	}
-	b.readyOnce.Do(func() { close(b.readyCh) })
+	b.readyAck(c)
 
-	// Subscribe the current compiled interest before consuming messages so a
-	// publication arriving right after connect is not missed in real time
-	// (exact channels are additionally covered by the stream catch-up below).
-	if err := b.rebuildLiveSubs(ctx, pubsub); err != nil {
+	// Subscribe this connection's shard of the current compiled interest
+	// before consuming messages so a publication arriving right after connect
+	// is not missed in real time (exact channels are additionally covered by
+	// the stream catch-up below).
+	if err := b.rebuildLiveSubs(ctx, c); err != nil {
 		return err
 	}
 
-	// Create the delivery channel before the catch-up: publications arriving
-	// while history is replayed are buffered and delivered live afterwards
-	// instead of overflowing go-redis's default 100-message buffer and being
-	// silently dropped. ChannelWithSubscriptions also surfaces the
-	// subscribe/psubscribe acks used to confirm dynamic live-subscription
-	// adds (see applyLiveOp).
-	ch := pubsub.ChannelWithSubscriptions(redis.WithChannelSize(pubsubBufferSize))
+	// Start the blocking receiver before the catch-up: publications arriving
+	// while history is replayed are held at the Redis connection (socket
+	// backpressure) instead of being silently dropped by a full Go buffer.
+	recvCh := make(chan liveRecvResult)
+	// activity carries a liveness signal per received item (buffered 1,
+	// non-blocking: the health pinger only needs "something arrived").
+	activity := make(chan struct{}, 1)
+	go func() {
+		defer close(recvCh)
+		for {
+			item, err := pubsub.Receive(ctx)
+			if err != nil {
+				// Connection lost, closed (health check / teardown), or ctx
+				// canceled: the retry loop rebuilds.
+				select {
+				case recvCh <- liveRecvResult{err: err}:
+				case <-recvStop:
+				}
+				return
+			}
+			// Any received item is as good as a ping for the health check.
+			select {
+			case activity <- struct{}{}:
+			default:
+			}
+			select {
+			case recvCh <- liveRecvResult{item: item}:
+			case <-recvStop:
+				return
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	b.runLiveHealthCheck(pubsub, activity, recvStop, ctx)
 
-	// Messages published while we were disconnected were not delivered in
-	// real time: replay them from the stream before resuming live delivery.
-	// Catch-up only covers exact channels (wildcard patterns have no stream
-	// mapping); the gap is a documented limitation.
-	b.catchUpMissed(ctx)
+	// Messages published while this connection was down were not delivered in
+	// real time: replay the channels it carries from the stream before
+	// resuming live delivery. Catch-up only covers exact channels (wildcard
+	// patterns have no stream mapping); the gap is a documented limitation.
+	b.catchUpMissed(ctx, c.idx)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case op := <-b.liveOps:
+		case op := <-c.liveOps:
 			// Serialized live-subscription changes: applied on this
 			// connection while it is alive; queued changes are recovered by
 			// the rebuild on the next connection.
-			b.applyLiveOp(ctx, pubsub, op)
-		case item, ok := <-ch:
-			if !ok {
+			b.applyLiveOp(ctx, c, op)
+		case res := <-recvCh:
+			if res.err != nil {
+				return res.err
+			}
+			if res.item == nil {
+				// The receive goroutine stopped for shutdown (recvStop or
+				// ctx cancel): end this run without a phantom error.
 				return nil
 			}
-			switch m := item.(type) {
+			switch m := res.item.(type) {
 			case *redis.Subscription:
 				// Confirms every dynamic add awaiting this channel's ack
 				// (kind subscribe/psubscribe); other kinds (unsubscribe
 				// acks, reconnect resubscribes) match no pending op and are
 				// ignored.
-				if dones, ok := b.pendingLiveOps[m.Channel]; ok {
+				if dones, ok := c.pendingLiveOps[m.Channel]; ok {
 					for _, done := range dones {
 						if done != nil {
 							close(done)
 						}
 					}
-					delete(b.pendingLiveOps, m.Channel)
+					delete(c.pendingLiveOps, m.Channel)
 				}
 			case *redis.Message:
 				if len(m.Channel) <= len(b.opts.PubSubPrefix) {
@@ -568,10 +727,51 @@ func (b *redisBroker) runPubSub(ctx context.Context) error {
 					// occupancy — drop.
 				}
 			default:
-				// *redis.Pong (go-redis health pings) and anything else.
+				// *redis.Pong (health pings) and anything else.
 			}
 		}
 	}
+}
+
+// runLiveHealthCheck keeps the go-redis Channel wrapper's dead-connection
+// detection (S1M-16): it pings the connection whenever no item has been
+// received for liveHealthCheckInterval, and closes the pub/sub on ping
+// failure so the blocked Receive unblocks and the retry loop rebuilds the
+// connection. It returns when recvStop closes (teardown), ctx is done, or
+// the connection failed.
+func (b *redisBroker) runLiveHealthCheck(pubsub *redis.PubSub, activity <-chan struct{}, recvStop <-chan struct{}, ctx context.Context) {
+	go func() {
+		timer := time.NewTimer(liveHealthCheckInterval)
+		defer timer.Stop()
+		for {
+			select {
+			case <-recvStop:
+				return
+			case <-ctx.Done():
+				return
+			case <-activity:
+				// Any received item resets the idle timer.
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(liveHealthCheckInterval)
+			case <-timer.C:
+				pingCtx, cancel := context.WithTimeout(context.Background(), liveHealthPingTimeout)
+				err := pubsub.Ping(pingCtx)
+				cancel()
+				if err != nil {
+					log.WarnContext(context.Background(), "live bus: pubsub health ping failed; closing connection for rebuild",
+						"error", err)
+					_ = pubsub.Close()
+					return
+				}
+				timer.Reset(liveHealthCheckInterval)
+			}
+		}
+	}()
 }
 
 // catchUpCallTimeout bounds one channel's XRangeN during catch-up (P1-10).
@@ -584,28 +784,34 @@ func (b *redisBroker) runPubSub(ctx context.Context) error {
 // genuinely stuck pass hits this budget.
 const catchUpCallTimeout = 10 * time.Second
 
-// catchUpMissed replays publications that were missed while the pub/sub
-// connection was down: for every channel with a recorded delivery baseline
-// it re-reads the stream from lastOffset+1 and feeds the handler. The
-// baselines cover wildcard-hit channels too (deliverOnce records
-// lastOffsets for every delivered channel), so wildcard subscribers now get
-// catch-up as well — the old exact-channels-only iteration silently skipped
-// them with no replay and no notice (P1-10). When the replayed range is
-// truncated, the stream no longer holds the baseline, or the replay call
-// fails, the missing entries cannot be replayed: the gap is surfaced
-// (warning + counter, plus one GapHandler notification per channel per
-// catch-up pass when a handler is registered, C6) instead of failing
-// silently — the failure path previously just logged and skipped, resuming
-// live delivery as if nothing had been missed.
-func (b *redisBroker) catchUpMissed(ctx context.Context) {
+// catchUpMissed replays publications that were missed while the given pub/sub
+// connection was down: for every channel owned by that connection (same fnv1a
+// shard as the live subscriptions) with a recorded delivery baseline it
+// re-reads the stream from lastOffset+1 and feeds the handler — a single
+// connection failing only replays its own subset, the other connections'
+// channels are untouched (S1M-16). The baselines cover wildcard-hit channels
+// too (deliverOnce records lastOffsets for every delivered channel), so
+// wildcard subscribers now get catch-up as well — the old exact-channels-only
+// iteration silently skipped them with no replay and no notice (P1-10). When
+// the replayed range is truncated, the stream no longer holds the baseline,
+// or the replay call fails, the missing entries cannot be replayed: the gap
+// is surfaced (warning + counter, plus one GapHandler notification per
+// channel per catch-up pass when a handler is registered, C6) instead of
+// failing silently — the failure path previously just logged and skipped,
+// resuming live delivery as if nothing had been missed.
+func (b *redisBroker) catchUpMissed(ctx context.Context, connIdx int) {
 	b.subMu.RLock()
 	offsets := make(map[string]uint64, len(b.lastOffsets))
 	seqs := make(map[string]uint64, len(b.lastSeqs))
 	for ch, off := range b.lastOffsets {
-		offsets[ch] = off
+		if b.liveConnIndex(b.opts.PubSubPrefix+ch) == connIdx {
+			offsets[ch] = off
+		}
 	}
 	for ch, s := range b.lastSeqs {
-		seqs[ch] = s
+		if b.liveConnIndex(b.opts.PubSubPrefix+ch) == connIdx {
+			seqs[ch] = s
+		}
 	}
 	b.subMu.RUnlock()
 
@@ -768,9 +974,10 @@ func (b *redisBroker) newestStreamOffset(ctx context.Context, stream string) (ui
 }
 
 // noteLiveSeqGap counts live publications lost between the delivery baseline
-// and the incoming dense seq (D3): when the go-redis live buffer
-// (pubsubBufferSize) is full, publications are dropped silently, so the
-// resulting seq jump is counted here instead of vanishing. A detected jump is
+// and the incoming dense seq (D3): publications dropped before the blocking
+// Receive() consumer could read them (e.g. a client-output-buffer-limit
+// disconnect) surface as a seq jump, so it is counted here instead of
+// vanishing. A detected jump is
 // buffer-overflow evidence, so it also marks the channel degraded (D4). It
 // runs on the live publication path only, right before deliverOnce advances
 // the same lastSeqs baseline (C4), serialized by deliverMu — no new lock.
@@ -934,26 +1141,43 @@ func messageToPublication(channelName string, redisMsg *redisMessage, offset uin
 	return pub
 }
 
-// setActivePubSub records the live pub/sub subscription (used by tests to
-// simulate a disconnect) and resets the active-name mirror: every connection
-// starts from an empty subscription set, rebuilt in runPubSub. The degraded
-// set is reset wholesale as well (D4): pressure evidence belongs to the
-// previous connection.
-func (b *redisBroker) setActivePubSub(pubsub *redis.PubSub) {
+// setConnPubSub records connection c's live pub/sub subscription and resets
+// its active-name mirror: every connection starts from an empty subscription
+// set, rebuilt in runPubSub. The degraded marks of the channels this
+// connection carries are reset as well (D4): pressure evidence belongs to
+// the previous connection.
+func (b *redisBroker) setConnPubSub(c *liveConn, pubsub *redis.PubSub) {
 	b.pubsubMu.Lock()
-	b.activePubSub = pubsub
-	b.liveActive = make(map[string]struct{})
+	c.pubsub = pubsub
+	c.liveActive = make(map[string]struct{})
 	b.pubsubMu.Unlock()
-	b.clearAllDegraded()
+	b.clearAllDegradedForConn(c.idx)
 }
 
-// clearActivePubSub clears the recorded subscription when it is no longer
-// active.
-func (b *redisBroker) clearActivePubSub(pubsub *redis.PubSub) {
+// clearConnPubSub clears connection c's recorded subscription when it is no
+// longer active.
+func (b *redisBroker) clearConnPubSub(c *liveConn, pubsub *redis.PubSub) {
 	b.pubsubMu.Lock()
-	if b.activePubSub == pubsub {
-		b.activePubSub = nil
-		b.liveActive = make(map[string]struct{})
+	if c.pubsub == pubsub {
+		c.pubsub = nil
+		c.liveActive = make(map[string]struct{})
 	}
 	b.pubsubMu.Unlock()
+}
+
+// readyAck counts connection c's first control-channel ack toward the
+// broker-wide Ready: readyCh closes once every connection has confirmed its
+// control subscription exactly once (reconnects of a single connection never
+// recount). A connection stuck in its retry backoff holds Ready open — the
+// sharded equivalent of the single-connection bus never going Ready while it
+// cannot connect (S1M-16). Called only from c's runPubSub goroutine
+// (readyCounted is consumer-goroutine-only).
+func (b *redisBroker) readyAck(c *liveConn) {
+	if c.readyCounted {
+		return
+	}
+	c.readyCounted = true
+	if b.readyAcks.Add(1) == int64(len(b.liveConns)) {
+		b.readyOnce.Do(func() { close(b.readyCh) })
+	}
 }

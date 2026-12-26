@@ -48,7 +48,9 @@ const (
 	defaultStreamMaxLength                = 10000
 	defaultHistoryTTL                     = 24 * time.Hour
 	defaultPresenceTTL                    = 60 * time.Second
-	defaultPoolSize                       = 10
+	defaultPoolSize                       = 32
+	defaultLiveConnections                = 4
+	maxLiveConnections                    = 64
 	defaultMinIdleConns                   = 5
 	defaultMaxRetries                     = 3
 	defaultDialTimeout                    = 5 * time.Second
@@ -63,12 +65,22 @@ type Options struct {
 	// Lua scripts and TxPipelines retain the same atomicity as standalone.
 	// This is a single-slot compatibility mode, not shard scaling: preserving
 	// atomic lease+stream fencing requires those keys to stay in one slot.
-	Cluster                      bool
-	Addrs                        []string
-	Addr                         string
-	Password                     string
-	DB                           int
-	PoolSize                     int
+	Cluster bool
+	Addrs   []string
+	Addr    string
+	// Password is the Redis auth password.
+	Password string
+	DB       int
+	// PoolSize is the general-purpose connection pool size (default 32,
+	// design §3.4: the live bus, history reads, publishes, and cluster
+	// commands share this pool).
+	PoolSize int
+	// LiveConnections is the number of parallel live-bus pub/sub
+	// connections (S1M-16, design §3.4: default 4, valid range 1-64).
+	// Channels are assigned to connections by a stable fnv1a hash, fixed at
+	// construction so reconnects never re-route interest. One connection
+	// degrades to the pre-S1M-16 single-connection behavior.
+	LiveConnections              int
 	MinIdleConns                 int
 	MaxRetries                   int
 	DialTimeout                  time.Duration
@@ -103,6 +115,7 @@ func NewOptions(cfg config.RedisConfig) *Options {
 		Password:                     cfg.Password,
 		DB:                           cfg.DB,
 		PoolSize:                     defaultPoolSize,
+		LiveConnections:              defaultLiveConnections,
 		MinIdleConns:                 defaultMinIdleConns,
 		MaxRetries:                   defaultMaxRetries,
 		DialTimeout:                  defaultDialTimeout,
@@ -142,6 +155,15 @@ func NewOptions(cfg config.RedisConfig) *Options {
 
 	if cfg.PoolSize > 0 {
 		opts.PoolSize = cfg.PoolSize
+	}
+	if cfg.LiveConnections > 0 {
+		opts.LiveConnections = cfg.LiveConnections
+	}
+	if opts.LiveConnections < 1 || opts.LiveConnections > maxLiveConnections {
+		// The config layer rejects out-of-range values; defensively clamp
+		// here so a programmatically-built Options can never produce a
+		// zero-length connection table.
+		opts.LiveConnections = defaultLiveConnections
 	}
 	if cfg.MinIdleConns > 0 {
 		opts.MinIdleConns = cfg.MinIdleConns

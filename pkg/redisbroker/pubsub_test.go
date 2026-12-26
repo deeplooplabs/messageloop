@@ -26,22 +26,56 @@ import (
 
 // newTestRedisBroker builds a redisBroker without any Redis connection; only
 // the subscription bookkeeping (subscribed/wcCounts/wcHandles/matcher) is
-// exercised by unit tests.
+// exercised by unit tests. It uses the single-connection live bus (the
+// pre-S1M-16 construction path): with K=1 the sharded behavior degrades to
+// exactly the old single activePubSub model, so existing assertions are
+// transferred unchanged.
 func newTestRedisBroker() *redisBroker {
-	return &redisBroker{
-		opts:           NewOptions(config.RedisConfig{}),
-		subscribed:     make(map[string]int),
-		wcCounts:       make(map[string]int),
-		wcHandles:      make(map[string]*topics.Subscription),
-		matcher:        topics.NewCSTrieMatcher(),
-		lastOffsets:    make(map[string]uint64),
-		lastSeqs:       make(map[string]uint64),
-		degraded:       make(map[string]struct{}),
-		liveOps:        make(chan liveOp, liveOpsBufferSize),
-		liveDesired:    make(map[string]struct{}),
-		liveActive:     make(map[string]struct{}),
-		pendingLiveOps: make(map[string][]chan struct{}),
+	opts := NewOptions(config.RedisConfig{})
+	opts.LiveConnections = 1
+	b := &redisBroker{
+		opts:        opts,
+		subscribed:  make(map[string]int),
+		wcCounts:    make(map[string]int),
+		wcHandles:   make(map[string]*topics.Subscription),
+		matcher:     topics.NewCSTrieMatcher(),
+		readyCh:     make(chan struct{}),
+		lastOffsets: make(map[string]uint64),
+		lastSeqs:    make(map[string]uint64),
+		degraded:    make(map[string]struct{}),
+		liveDesired: make(map[string]struct{}),
 	}
+	b.initLiveConns()
+	return b
+}
+
+// closeLiveConnPubSubs simulates a live-bus disconnect by closing every live
+// connection's current pub/sub — the K-era equivalent of the old single
+// activePubSub.Close() (a full-bus disconnect).
+func closeLiveConnPubSubs(b *redisBroker) {
+	b.pubsubMu.Lock()
+	defer b.pubsubMu.Unlock()
+	for _, c := range b.liveConns {
+		if c.pubsub != nil {
+			_ = c.pubsub.Close()
+		}
+	}
+}
+
+// waitLiveConnsCleared waits until every live connection's pub/sub is nil,
+// i.e. the consumer goroutines finished the teardown.
+func waitLiveConnsCleared(t *testing.T, b *redisBroker) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		b.pubsubMu.Lock()
+		defer b.pubsubMu.Unlock()
+		for _, c := range b.liveConns {
+			if c.pubsub != nil {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 25*time.Millisecond)
 }
 
 func TestRedisBroker_Interested_Wildcard(t *testing.T) {
@@ -292,16 +326,8 @@ func TestRedisBroker_CatchUpGapDetected(t *testing.T) {
 	t.Cleanup(func() { brokerA.opts.StreamMaxLength = originalMaxLen })
 
 	// Publish more messages than the capped window while disconnected.
-	brokerA.pubsubMu.Lock()
-	if brokerA.activePubSub != nil {
-		_ = brokerA.activePubSub.Close()
-	}
-	brokerA.pubsubMu.Unlock()
-	require.Eventually(t, func() bool {
-		brokerA.pubsubMu.Lock()
-		defer brokerA.pubsubMu.Unlock()
-		return brokerA.activePubSub == nil
-	}, 5*time.Second, 25*time.Millisecond)
+	closeLiveConnPubSubs(brokerA)
+	waitLiveConnsCleared(t, brokerA)
 
 	for i := 0; i < 5; i++ {
 		_, err := brokerB.Publish("gap-ch", &stream.Publication{Payload: []byte("missed"), Kind: stream.PayloadKindBinary})
@@ -387,14 +413,18 @@ func TestRedisBroker_WildcardReceivesPublication_Redis(t *testing.T) {
 	}
 }
 
-// liveActiveNames returns a sorted snapshot of the names currently subscribed
-// on the broker's active pub/sub connection.
+// liveActiveNames returns a sorted snapshot of the union of the names
+// currently subscribed across the broker's live connections (S1M-16: every
+// name lives on exactly one connection, so the union equals the old
+// single-connection set).
 func liveActiveNames(b *redisBroker) []string {
 	b.pubsubMu.Lock()
 	defer b.pubsubMu.Unlock()
-	names := make([]string, 0, len(b.liveActive))
-	for name := range b.liveActive {
-		names = append(names, name)
+	var names []string
+	for _, c := range b.liveConns {
+		for name := range c.liveActive {
+			names = append(names, name)
+		}
 	}
 	sort.Strings(names)
 	return names
@@ -473,6 +503,13 @@ func expectNoDelivery(t *testing.T, received <-chan string, wait time.Duration) 
 		t.Fatalf("unexpected delivery on %q", ch)
 	case <-time.After(wait):
 	}
+}
+
+// catchUpOwningConn runs catchUpMissed on the connection that carries ch —
+// the direct-invocation equivalent of that connection's reconnect catch-up
+// (S1M-16: a connection only replays the channels it owns).
+func catchUpOwningConn(b *redisBroker, ch string) {
+	b.catchUpMissed(context.Background(), b.liveConnIndex(b.opts.PubSubPrefix+ch))
 }
 
 // TestRedisBroker_LiveSubscription_CompiledOnly pins A3 §8-3: the live
@@ -568,16 +605,8 @@ func TestRedisBroker_LiveSubscription_ReconnectRebuildsInterest(t *testing.T) {
 	})
 
 	// Drop the connection and wait for the teardown to complete.
-	brokerA.pubsubMu.Lock()
-	if brokerA.activePubSub != nil {
-		_ = brokerA.activePubSub.Close()
-	}
-	brokerA.pubsubMu.Unlock()
-	require.Eventually(t, func() bool {
-		brokerA.pubsubMu.Lock()
-		defer brokerA.pubsubMu.Unlock()
-		return brokerA.activePubSub == nil
-	}, 5*time.Second, 25*time.Millisecond)
+	closeLiveConnPubSubs(brokerA)
+	waitLiveConnsCleared(t, brokerA)
 
 	// After the reconnect the same compiled interest must be rebuilt: the
 	// pattern plus the zero-segment exact channel, and no bare prefix+"*".
@@ -801,7 +830,7 @@ func TestRedisBroker_CatchUpMissed_MiddleGapCounted(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(1), deleted)
 
-	broker.catchUpMissed(context.Background())
+	catchUpOwningConn(broker, ch)
 	require.Equal(t, []uint64{1, 2, 4}, delivered, "the surviving missed entries are replayed")
 	require.EqualValues(t, 1, broker.catchUpGaps.Load(), "the XDEL'd middle entry must be detected via the dense seq")
 }
@@ -839,7 +868,7 @@ func TestRedisBroker_CatchUpMissed_LegacyBaselineNoFalsePositive(t *testing.T) {
 	_, err = broker.client.XDel(ctx, broker.opts.StreamPrefix+ch, msgs[1].ID).Result()
 	require.NoError(t, err)
 
-	broker.catchUpMissed(context.Background())
+	catchUpOwningConn(broker, ch)
 	require.EqualValues(t, 0, broker.catchUpGaps.Load(), "a legacy (seq-less) baseline must never produce a middle-gap report")
 }
 
@@ -889,7 +918,7 @@ func TestRedisBroker_CatchUpMissed_MiddleGapNotified(t *testing.T) {
 	_, err := broker.client.XDel(ctx, broker.opts.StreamPrefix+ch, streamIDOf(t, broker, ch, 2)).Result()
 	require.NoError(t, err)
 
-	broker.catchUpMissed(context.Background())
+	catchUpOwningConn(broker, ch)
 	require.EqualValues(t, 1, broker.catchUpGaps.Load(), "detection semantics are unchanged")
 	require.Len(t, gaps, 1, "exactly one gap notification per channel per catch-up")
 	require.Equal(t, ch, gaps[0].Channel)
@@ -938,7 +967,7 @@ func TestRedisBroker_CatchUpMissed_ReplayTruncatedNotified(t *testing.T) {
 	broker.opts.StreamMaxLength = 2
 	t.Cleanup(func() { broker.opts.StreamMaxLength = originalMaxLen })
 
-	broker.catchUpMissed(context.Background())
+	catchUpOwningConn(broker, ch)
 	require.EqualValues(t, 1, broker.catchUpGaps.Load(), "the truncated tail is still detected and counted")
 	require.Len(t, gaps, 1)
 	require.Equal(t, ch, gaps[0].Channel)
@@ -978,7 +1007,7 @@ func TestRedisBroker_CatchUpMissed_OneNoticePerChannelPerCatchUp(t *testing.T) {
 	broker.opts.StreamMaxLength = 2
 	t.Cleanup(func() { broker.opts.StreamMaxLength = originalMaxLen })
 
-	broker.catchUpMissed(context.Background())
+	catchUpOwningConn(broker, ch)
 	require.EqualValues(t, 2, broker.catchUpGaps.Load(), "both holes are detected and counted")
 	require.Len(t, gaps, 1, "at most one notification per channel per catch-up pass")
 	require.Equal(t, stream.HistoryGapMiddle, gaps[0].Reason, "the first detected hole wins")
@@ -1012,7 +1041,7 @@ func TestRedisBroker_CatchUpMissed_GapHandlerPanicContained(t *testing.T) {
 	_, err := broker.client.XDel(ctx, broker.opts.StreamPrefix+ch, streamIDOf(t, broker, ch, 2)).Result()
 	require.NoError(t, err)
 
-	require.NotPanics(t, func() { broker.catchUpMissed(context.Background()) })
+	require.NotPanics(t, func() { catchUpOwningConn(broker, ch) })
 	require.Equal(t, []uint64{1, 2, 4}, delivered, "the surviving missed entries are still replayed")
 	require.EqualValues(t, 1, broker.catchUpGaps.Load())
 }
@@ -1044,7 +1073,7 @@ func TestRedisBroker_CatchUpMissed_LegacyBaselineNoNotification(t *testing.T) {
 	_, err := broker.client.XDel(ctx, broker.opts.StreamPrefix+ch, streamIDOf(t, broker, ch, 1)).Result()
 	require.NoError(t, err)
 
-	broker.catchUpMissed(context.Background())
+	catchUpOwningConn(broker, ch)
 	require.EqualValues(t, 0, broker.catchUpGaps.Load())
 	require.Empty(t, gaps, "a legacy (seq-less) baseline must never produce a gap notification")
 }
@@ -1374,12 +1403,15 @@ func TestRedisBroker_SetActivePubSub_ClearsDegraded(t *testing.T) {
 	b.markDegraded("ch-b", "test")
 	require.Equal(t, float64(2), testutil.ToFloat64(metrics.LiveDegradedChannels))
 
-	b.setActivePubSub(nil)
+	// The broker is single-connection (newTestRedisBroker), so resetting
+	// conn 0's pubsub resets the whole degraded set — the K=1 assertion
+	// equivalent of the old setActivePubSub(nil).
+	b.setConnPubSub(b.liveConns[0], nil)
 	require.False(t, isDegraded(b, "ch-a"))
 	require.False(t, isDegraded(b, "ch-b"))
 	require.Equal(t, float64(0), testutil.ToFloat64(metrics.LiveDegradedChannels))
 
-	b.setActivePubSub(nil)
+	b.setConnPubSub(b.liveConns[0], nil)
 	require.Equal(t, float64(0), testutil.ToFloat64(metrics.LiveDegradedChannels))
 }
 

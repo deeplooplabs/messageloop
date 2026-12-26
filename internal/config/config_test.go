@@ -123,6 +123,33 @@ func TestValidate_RedisStreamApproximateFalseRejected(t *testing.T) {
 	assert.ErrorContains(t, cfg.Validate(), "broker.redis.stream_approximate must be set to true explicitly")
 }
 
+// TestValidate_RedisLiveConnectionsRange pins the S1M-16 live-bus key
+// validation: 0 (unset → default 4) and the whole 1-64 range are accepted;
+// anything outside is rejected with a message naming the key.
+func TestValidate_RedisLiveConnectionsRange(t *testing.T) {
+	base := func(live int) *Config {
+		return &Config{
+			Transport: validTransport(),
+			Server:    validServer(),
+			Broker: BrokerConfig{
+				Type: "redis",
+				Redis: RedisConfig{
+					Addr:              "localhost:6379",
+					StreamApproximate: true,
+					LiveConnections:   live,
+				},
+			},
+		}
+	}
+	for _, live := range []int{0, 1, 4, 32, 64} {
+		assert.NoError(t, base(live).Validate(), "live_connections=%d must be accepted", live)
+	}
+	for _, live := range []int{-1, 65, 100} {
+		err := base(live).Validate()
+		assert.ErrorContains(t, err, "broker.redis.live_connections must be between 1 and 64", "live_connections=%d", live)
+	}
+}
+
 func TestValidate_ClusterRequiresRedis(t *testing.T) {
 	cfg := &Config{
 		Transport: validTransport(),

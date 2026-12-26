@@ -582,21 +582,28 @@ type RedisConfig struct {
 	// Cluster enables Redis Cluster mode. Addrs also implies cluster mode;
 	// Addr remains the standalone address and may contain a comma-separated
 	// seed list only when Cluster is explicitly enabled.
-	Cluster           bool     `yaml:"cluster" json:"cluster" mapstructure:"cluster"`
-	Addrs             []string `yaml:"addrs" json:"addrs" mapstructure:"addrs"`
-	Addr              string   `yaml:"addr" json:"addr" mapstructure:"addr"`
-	Password          string   `yaml:"password" json:"password" mapstructure:"password"`
-	DB                int      `yaml:"db" json:"db" mapstructure:"db"`
-	PoolSize          int      `yaml:"pool_size" json:"pool_size" mapstructure:"pool_size"`
-	MinIdleConns      int      `yaml:"min_idle_conns" json:"min_idle_conns" mapstructure:"min_idle_conns"`
-	MaxRetries        int      `yaml:"max_retries" json:"max_retries" mapstructure:"max_retries"`
-	DialTimeout       string   `yaml:"dial_timeout" json:"dial_timeout" mapstructure:"dial_timeout"`
-	ReadTimeout       string   `yaml:"read_timeout" json:"read_timeout" mapstructure:"read_timeout"`
-	WriteTimeout      string   `yaml:"write_timeout" json:"write_timeout" mapstructure:"write_timeout"`
-	StreamMaxLength   int64    `yaml:"stream_max_length" json:"stream_max_length" mapstructure:"stream_max_length"`
-	StreamApproximate bool     `yaml:"stream_approximate" json:"stream_approximate" mapstructure:"stream_approximate"`
-	HistoryTTL        string   `yaml:"history_ttl" json:"history_ttl" mapstructure:"history_ttl"`
-	ConsumerGroup     string   `yaml:"consumer_group" json:"consumer_group" mapstructure:"consumer_group"`
+	Cluster  bool     `yaml:"cluster" json:"cluster" mapstructure:"cluster"`
+	Addrs    []string `yaml:"addrs" json:"addrs" mapstructure:"addrs"`
+	Addr     string   `yaml:"addr" json:"addr" mapstructure:"addr"`
+	Password string   `yaml:"password" json:"password" mapstructure:"password"`
+	DB       int      `yaml:"db" json:"db" mapstructure:"db"`
+	// PoolSize is the general-purpose Redis connection pool size (0 selects
+	// the broker default).
+	PoolSize int `yaml:"pool_size" json:"pool_size" mapstructure:"pool_size"`
+	// LiveConnections is the number of parallel live-bus pub/sub
+	// connections (S1M-16): channels are assigned to connections by a
+	// stable hash, so subscriptions never drift across reconnects. 0
+	// selects the broker default (4); explicit values must be 1-64.
+	LiveConnections   int    `yaml:"live_connections" json:"live_connections" mapstructure:"live_connections"`
+	MinIdleConns      int    `yaml:"min_idle_conns" json:"min_idle_conns" mapstructure:"min_idle_conns"`
+	MaxRetries        int    `yaml:"max_retries" json:"max_retries" mapstructure:"max_retries"`
+	DialTimeout       string `yaml:"dial_timeout" json:"dial_timeout" mapstructure:"dial_timeout"`
+	ReadTimeout       string `yaml:"read_timeout" json:"read_timeout" mapstructure:"read_timeout"`
+	WriteTimeout      string `yaml:"write_timeout" json:"write_timeout" mapstructure:"write_timeout"`
+	StreamMaxLength   int64  `yaml:"stream_max_length" json:"stream_max_length" mapstructure:"stream_max_length"`
+	StreamApproximate bool   `yaml:"stream_approximate" json:"stream_approximate" mapstructure:"stream_approximate"`
+	HistoryTTL        string `yaml:"history_ttl" json:"history_ttl" mapstructure:"history_ttl"`
+	ConsumerGroup     string `yaml:"consumer_group" json:"consumer_group" mapstructure:"consumer_group"`
 }
 
 // ClusterMode reports whether this Redis configuration targets Redis Cluster.
@@ -861,6 +868,12 @@ func (c *Config) Validate() error {
 			}
 		} else if redisCfg.Addr == "" {
 			return fmt.Errorf("broker.redis.addr is required when broker.type is redis")
+		}
+		// live_connections is the live-bus pub/sub connection count
+		// (S1M-16): 0 selects the default (4); an explicit value must be
+		// within 1-64 so the fnv1a channel sharding stays bounded.
+		if redisCfg.LiveConnections < 0 || redisCfg.LiveConnections > 64 {
+			return fmt.Errorf("broker.redis.live_connections must be between 1 and 64 (0 selects the default of 4)")
 		}
 		// consumer_group is declared but never consumed by the Redis broker;
 		// reject it instead of silently accepting a configuration that

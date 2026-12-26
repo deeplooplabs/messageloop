@@ -83,6 +83,7 @@ var envConfigKeys = []string{
 	"broker.redis.password",
 	"broker.redis.db",
 	"broker.redis.pool_size",
+	"broker.redis.live_connections",
 	"broker.redis.min_idle_conns",
 	"broker.redis.max_retries",
 	"broker.redis.dial_timeout",

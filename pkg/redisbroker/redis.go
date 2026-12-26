@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lynxland/x/log"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/deeplooplabs/messageloop/internal/cluster"
@@ -120,54 +122,68 @@ type redisBroker struct {
 	metricsMu sync.RWMutex
 	metrics   *metrics.Metrics
 
-	// activePubSub is the live pub/sub subscription; tests close it to
-	// simulate a disconnect. Guarded by pubsubMu.
-	pubsubMu     sync.Mutex
-	activePubSub *redis.PubSub
-	// liveActive mirrors the names (full Redis channel/pattern names, pubsub
-	// prefix included) currently subscribed on the active connection; it is
-	// rebuilt from scratch on every connection. Guarded by pubsubMu.
-	liveActive map[string]struct{}
+	// liveConns is the fixed table of live-bus pub/sub connections
+	// (S1M-16): len(opts.LiveConnections) runner structs, each owning its
+	// subscription shard, liveOp queue, and runPubSub consumer loop. The
+	// length is fixed at construction — reconnects never re-route interest.
+	// Each entry's pubsub/liveActive are guarded by pubsubMu (one mutex for
+	// the whole table: guards only brief mirror updates, never the consumer
+	// loops).
+	pubsubMu  sync.Mutex
+	liveConns []*liveConn
+	// readyAcks counts the connections whose control-channel subscription
+	// has been confirmed; readyCh closes when it reaches len(liveConns)
+	// (see readyAck). Atomic increments from the K consumer goroutines.
+	readyAcks atomic.Int64
 
-	// liveOps is the serial queue of Redis live-subscription changes
-	// (add/remove exact channels and patterns) derived from CompileInterest.
-	// runPubSub applies them on the active pub/sub connection so Subscribe /
-	// Unsubscribe never touch Redis while holding subMu (A3 §5.3).
-	liveOps chan liveOp
 	// liveDesired tracks the desired live-sub set at the last enqueue: the
 	// diff between it and the recomputed set yields the ops to apply. Guarded
 	// by subMu.
 	liveDesired map[string]struct{}
-	// liveOpsDropped counts live-subscription changes dropped while the
-	// serial queue was full (the consumer was stuck on a dead connection);
-	// the reconnect rebuild recovers the desired set.
+	// liveOpsDropped counts live-subscription changes dropped because their
+	// connection's queue was full (that consumer was stuck on a dead
+	// connection); the reconnect rebuild recovers the desired set. One
+	// global counter across the per-connection queues.
 	liveOpsDropped atomic.Uint64
-	// pendingLiveOps maps full Redis channel/pattern names to the
-	// confirmation channels of add ops whose subscribe/psubscribe ack has
-	// not arrived yet (a name can accumulate several waiters). Consumer-
-	// goroutine-only (runPubSub), no lock needed.
-	pendingLiveOps map[string][]chan struct{}
 }
 
 // New creates a new Redis-backed Broker.
 // Call go broker.Start(ctx, handler) to start processing events.
 func New(cfg config.RedisConfig) stream.Broker {
 	opts := NewOptions(cfg)
-	return &redisBroker{
-		client:         newRedisClient(opts),
-		opts:           opts,
-		subscribed:     make(map[string]int),
-		wcCounts:       make(map[string]int),
-		wcHandles:      make(map[string]*topics.Subscription),
-		matcher:        topics.NewCSTrieMatcher(),
-		readyCh:        make(chan struct{}),
-		lastOffsets:    make(map[string]uint64),
-		lastSeqs:       make(map[string]uint64),
-		degraded:       make(map[string]struct{}),
-		liveOps:        make(chan liveOp, liveOpsBufferSize),
-		liveDesired:    make(map[string]struct{}),
-		liveActive:     make(map[string]struct{}),
-		pendingLiveOps: make(map[string][]chan struct{}),
+	b := &redisBroker{
+		client:      newRedisClient(opts),
+		opts:        opts,
+		subscribed:  make(map[string]int),
+		wcCounts:    make(map[string]int),
+		wcHandles:   make(map[string]*topics.Subscription),
+		matcher:     topics.NewCSTrieMatcher(),
+		readyCh:     make(chan struct{}),
+		lastOffsets: make(map[string]uint64),
+		lastSeqs:    make(map[string]uint64),
+		degraded:    make(map[string]struct{}),
+		liveDesired: make(map[string]struct{}),
+	}
+	b.initLiveConns()
+	return b
+}
+
+// initLiveConns allocates the live-bus connection table from the
+// construction-time opts.LiveConnections (S1M-16). Called once from the
+// constructors; the length never changes afterwards.
+func (b *redisBroker) initLiveConns() {
+	k := b.opts.LiveConnections
+	if k < 1 {
+		k = 1
+	}
+	b.liveConns = make([]*liveConn, k)
+	for i := range b.liveConns {
+		b.liveConns[i] = &liveConn{
+			idx:            i,
+			liveActive:     make(map[string]struct{}),
+			liveOps:        make(chan liveOp, liveOpsBufferSize),
+			pendingLiveOps: make(map[string][]chan struct{}),
+		}
 	}
 }
 
@@ -179,8 +195,9 @@ func (b *redisBroker) Ready() <-chan struct{} {
 }
 
 // Start verifies the Redis connection, initializes the cluster-wide epoch,
-// starts the bounded delivery worker pool, and then runs the Pub/Sub
-// consumer loop until ctx is cancelled. Intended to be called as:
+// runs the client-output-buffer-limit startup precheck, starts the bounded
+// delivery worker pool, and then runs one Pub/Sub consumer loop per live-bus
+// connection (S1M-16) until ctx is cancelled. Intended to be called as:
 // go broker.Start(ctx, handler).
 func (b *redisBroker) Start(ctx context.Context, handler stream.PublicationHandler) error {
 	b.handler = handler
@@ -193,10 +210,91 @@ func (b *redisBroker) Start(ctx context.Context, handler stream.PublicationHandl
 	if err := b.initEpoch(ctx); err != nil {
 		return fmt.Errorf("redis broker: init epoch: %w", err)
 	}
+	b.checkClientOutputBufferLimit(ctx)
 
 	b.startDeliveryWorkers(ctx)
 	defer func() { _ = b.client.Close() }()
-	return b.runPubSubWithRetry(ctx)
+
+	// One retry loop per live connection: a failing connection only rebuilds
+	// its own subscription subset, the others keep delivering.
+	var wg sync.WaitGroup
+	for _, c := range b.liveConns {
+		wg.Add(1)
+		go func(c *liveConn) {
+			defer wg.Done()
+			_ = b.runPubSubWithRetry(ctx, c)
+		}(c)
+	}
+	wg.Wait()
+	return nil
+}
+
+// clientOutputBufferCheckTimeout bounds the startup CONFIG GET precheck. The
+// precheck is advisory: a slow or wrong-replying Redis must not delay
+// startup, so any failure skips the check.
+const clientOutputBufferCheckTimeout = 5 * time.Second
+
+// checkClientOutputBufferLimit verifies the deployment prerequisite of the
+// blocking Receive() live consumer (S1M-16, design §3.4): Redis must be
+// configured with a non-zero client-output-buffer-limit pubsub, because a
+// stalled consumer now backpressures into the Redis connection instead of
+// dropping messages in a Go buffer. A zero limit is warned about with the
+// recommended value ("256mb 64mb 60"); a disabled/forbidden CONFIG command
+// (managed Redis, restricted user) skips the check without failing startup.
+// It runs once at startup; the warning is the event log form of the metric
+// (no dedicated gauge — the value is deployment-static per instance).
+func (b *redisBroker) checkClientOutputBufferLimit(ctx context.Context) {
+	cctx, cancel := context.WithTimeout(ctx, clientOutputBufferCheckTimeout)
+	defer cancel()
+	res, err := b.client.ConfigGet(cctx, "client-output-buffer-limit").Result()
+	if err != nil {
+		log.InfoContext(ctx, "live bus: client-output-buffer-limit precheck skipped: CONFIG GET unavailable",
+			"error", err)
+		return
+	}
+	raw, ok := res["client-output-buffer-limit"]
+	if !ok {
+		log.InfoContext(ctx, "live bus: client-output-buffer-limit precheck skipped: unexpected CONFIG GET reply shape")
+		return
+	}
+	hard, soft, seconds, ok := parsePubsubOutputBufferLimit(raw)
+	if !ok {
+		log.InfoContext(ctx, "live bus: client-output-buffer-limit precheck skipped: no pubsub class in reply",
+			"reply", raw)
+		return
+	}
+	if hard == 0 {
+		log.WarnContext(ctx, "live bus: client-output-buffer-limit pubsub is 0 (unbounded): the live consumer relies on it for backpressure — set it, recommended \"256mb 64mb 60\"",
+			"hard", hard, "soft", soft, "seconds", seconds)
+		return
+	}
+	log.InfoContext(ctx, "live bus: client-output-buffer-limit pubsub precheck ok",
+		"hard", hard, "soft", soft, "seconds", seconds)
+}
+
+// parsePubsubOutputBufferLimit parses a client-output-buffer-limit CONFIG
+// value ("normal 0 0 0 replica 268435456 67108864 60 pubsub 33554432 8388608 60")
+// into the pubsub class's hard limit (bytes), soft limit (bytes), and soft
+// window (seconds). ok is false when the pubsub class is absent or its three
+// integers cannot be read — the caller skips the precheck rather than guess.
+func parsePubsubOutputBufferLimit(raw string) (hard, soft int64, seconds int, ok bool) {
+	fields := strings.Fields(raw)
+	for i := 0; i < len(fields); i++ {
+		if fields[i] != "pubsub" {
+			continue
+		}
+		if i+3 >= len(fields) {
+			return 0, 0, 0, false
+		}
+		h, errH := strconv.ParseInt(fields[i+1], 10, 64)
+		s, errS := strconv.ParseInt(fields[i+2], 10, 64)
+		t, errT := strconv.Atoi(fields[i+3])
+		if errH != nil || errS != nil || errT != nil {
+			return 0, 0, 0, false
+		}
+		return h, s, t, true
+	}
+	return 0, 0, 0, false
 }
 
 // initEpoch derives the cluster-wide epoch from a fixed Redis key: the first
