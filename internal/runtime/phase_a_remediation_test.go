@@ -78,7 +78,7 @@ type multiRPCOutcome struct {
 
 func runMultiRPCRace(t *testing.T, nodes *takeoverRaceNodes) multiRPCOutcome {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), takeoverRaceCtxBudget)
 	defer cancel()
 
 	const rpcCount = 4
@@ -170,7 +170,7 @@ func redisPubSubContains(t *testing.T, payload []byte, marker string) bool {
 
 func TestSessionPublishFencing_NewOwnerAndServerPublishContinue(t *testing.T) {
 	nodes := newTakeoverRaceNodes(t, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), takeoverRaceCtxBudget)
 	defer cancel()
 
 	channel := takeoverRaceNamespace + ":owner-continue-" + uuid.NewString()

@@ -355,7 +355,7 @@ type publishRaceOutcome struct {
 
 func runPublishRace(t *testing.T, nodes *takeoverRaceNodes, transient bool) publishRaceOutcome {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), takeoverRaceCtxBudget)
 	defer cancel()
 
 	channel := takeoverRaceNamespace + ":publish-" + uuid.NewString()
@@ -492,7 +492,7 @@ func rpcRaceMessage(id, channel string) *clientpb.InboundMessage {
 
 func runRPCRace(t *testing.T, nodes *takeoverRaceNodes, cancellable bool) rpcRaceOutcome {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), takeoverRaceCtxBudget)
 	defer cancel()
 
 	channel := takeoverRaceNamespace + ":rpc-" + uuid.NewString()
@@ -578,7 +578,7 @@ func TestTakeoverRace_OldSessionRPC_NonCancelable(t *testing.T) {
 func TestTakeoverRace_OldSessionRPC_TimeoutConcurrent(t *testing.T) {
 	nodes := newTakeoverRaceNodes(t, &config.Server{RPCTimeout: "100ms"})
 	for iteration := 0; iteration < takeoverRaceIterations; iteration++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), takeoverRaceCtxBudget)
 		defer cancel()
 		channel := takeoverRaceNamespace + ":rpc-timeout-" + uuid.NewString()
 		rpcProxy := &blockingRPCProxy{
@@ -666,7 +666,7 @@ func broadcastPublication(marker string) *stream.Publication {
 
 func runBroadcastBeforeEnqueueRace(t *testing.T, nodes *takeoverRaceNodes) broadcastRaceOutcome {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), takeoverRaceCtxBudget)
 	defer cancel()
 
 	channel := takeoverRaceNamespace + ":broadcast-before-" + uuid.NewString()
@@ -743,7 +743,7 @@ func TestTakeoverRace_OldSessionBroadcast_BeforeEnqueue(t *testing.T) {
 
 func runBroadcastInFlightWriteRace(t *testing.T, nodes *takeoverRaceNodes) broadcastRaceOutcome {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), takeoverRaceCtxBudget)
 	defer cancel()
 
 	channel := takeoverRaceNamespace + ":broadcast-write-" + uuid.NewString()
@@ -831,7 +831,7 @@ func TestTakeoverRace_OldSessionBroadcast_InFlightWrite(t *testing.T) {
 
 func runBroadcastAlreadyEnqueuedRace(t *testing.T, nodes *takeoverRaceNodes) broadcastRaceOutcome {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), takeoverRaceCtxBudget)
 	defer cancel()
 
 	channel := takeoverRaceNamespace + ":broadcast-queued-" + uuid.NewString()
