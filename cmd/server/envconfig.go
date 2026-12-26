@@ -38,6 +38,7 @@ var envConfigKeys = []string{
 	"server.require_auth",
 	"server.namespace",
 	"server.broadcast.enabled",
+	"server.shutdown.drain_window",
 	"server.limits.max_connections",
 	"server.limits.max_connections_per_user",
 	"server.limits.max_subscriptions_per_client",
@@ -78,6 +79,7 @@ var envConfigKeys = []string{
 	"transport.kcp.tls.key_file",
 	// proxy
 	"proxy.auth_timeout",
+	"proxy.auth_cache_ttl",
 	// broker
 	"broker.type",
 	"broker.redis.cluster",

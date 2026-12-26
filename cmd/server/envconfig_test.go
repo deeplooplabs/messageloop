@@ -95,6 +95,46 @@ broker:
 	assert.Equal(t, 12345, cfg.Cluster.ResumeReplayRate)
 }
 
+// TestBindConfigWithEnvS1M15DrainAndAuthCacheKeys pins the two S1M-15
+// bindings: server.shutdown.drain_window (a scalar key resolved by the env
+// layer directly) and proxy.auth_cache_ttl (a list-element key consumed in
+// ToProxyConfig like proxy.auth_timeout).
+func TestBindConfigWithEnvS1M15DrainAndAuthCacheKeys(t *testing.T) {
+	t.Setenv("MESSAGELOOP_SERVER_SHUTDOWN_DRAIN_WINDOW", "15s")
+	t.Setenv("MESSAGELOOP_PROXY_AUTH_CACHE_TTL", "20s")
+
+	source := newTestConfigSource(t, `
+server:
+  namespace: from-file
+  shutdown:
+    drain_window: 10s
+transport:
+  websocket:
+    addr: ":9080"
+    path: "/ws"
+proxy:
+  - name: explicit
+    endpoint: "http://127.0.0.1:8001/rpc"
+    auth_cache_ttl: 30s
+  - name: unconfigured
+    endpoint: "http://127.0.0.1:8002/rpc"
+`)
+	var cfg config.Config
+	require.NoError(t, source.Unmarshal(&cfg))
+	require.Len(t, cfg.Proxy, 2)
+	assert.Equal(t, "15s", cfg.Server.Shutdown.DrainWindow, "the env value wins over the file")
+	assert.Equal(t, "30s", cfg.Proxy[0].AuthCacheTTL, "the file value parses untouched")
+	assert.Empty(t, cfg.Proxy[1].AuthCacheTTL)
+
+	explicit, err := cfg.Proxy[0].ToProxyConfig()
+	require.NoError(t, err)
+	assert.Equal(t, 20*time.Second, explicit.AuthCacheTTL, "the env override wins over the file value")
+
+	unconfigured, err := cfg.Proxy[1].ToProxyConfig()
+	require.NoError(t, err)
+	assert.Equal(t, 20*time.Second, unconfigured.AuthCacheTTL, "the override reaches entries without auth_cache_ttl")
+}
+
 func TestBindConfigWithEnvFileFallback(t *testing.T) {
 	source := newTestConfigSource(t, `
 server:

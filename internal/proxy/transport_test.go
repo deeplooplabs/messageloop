@@ -428,6 +428,24 @@ func TestProxyConfig_ValidateRejectsNegativeAuthTimeout(t *testing.T) {
 	assert.NoError(t, (&ProxyConfig{Name: "p-pos", Endpoint: "127.0.0.1:1", AuthTimeout: time.Second}).Validate())
 }
 
+// TestProxyConfig_ValidateAuthCacheTTLBounds pins the S1M-15 validation
+// (design §3.3:326): auth_cache_ttl must sit in [0, MaxAuthCacheTTL] — 0 is
+// the disabled default, 60s is the documented cap, anything above or below
+// is a startup error.
+func TestProxyConfig_ValidateAuthCacheTTLBounds(t *testing.T) {
+	assert.NoError(t, (&ProxyConfig{Name: "p-off", Endpoint: "127.0.0.1:1"}).Validate(),
+		"unconfigured (0) keeps the cache disabled and validates")
+	assert.NoError(t, (&ProxyConfig{Name: "p-max", Endpoint: "127.0.0.1:1", AuthCacheTTL: MaxAuthCacheTTL}).Validate(),
+		"the 60s cap itself is allowed")
+
+	over := &ProxyConfig{Name: "p-over", Endpoint: "127.0.0.1:1", AuthCacheTTL: MaxAuthCacheTTL + time.Second}
+	err := over.Validate()
+	require.ErrorContains(t, err, "auth_cache_ttl must be between 0 (disabled) and")
+
+	negative := &ProxyConfig{Name: "p-neg", Endpoint: "127.0.0.1:1", AuthCacheTTL: -time.Second}
+	require.ErrorContains(t, negative.Validate(), "auth_cache_ttl must be between 0 (disabled) and")
+}
+
 // TestGRPCProxy_AuthTimeoutSelection pins the same S1M-03 split on the gRPC
 // transport: Authenticate rides the auth_timeout deadline, RPC keeps the
 // longer timeout.

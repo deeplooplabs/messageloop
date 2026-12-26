@@ -136,6 +136,16 @@ type ProxyConfig struct {
 	// ACL/notification methods keep Timeout.
 	AuthTimeout time.Duration `yaml:"auth_timeout" json:"auth_timeout" mapstructure:"auth_timeout"`
 
+	// AuthCacheTTL enables the optional auth result cache (S1M-15, design
+	// §3.3:326): successful $authenticate responses are cached for this long
+	// keyed by sha256(token) (the token itself is never stored), with
+	// single-flight merging of concurrent same-key calls and an LRU bound of
+	// DefaultAuthCacheMaxEntries entries. Failures (transport errors and
+	// backend rejections) are never cached and the fail-closed path is
+	// unchanged. Zero (the default) disables the cache entirely; negative or
+	// > MaxAuthCacheTTL are Validate errors.
+	AuthCacheTTL time.Duration `yaml:"auth_cache_ttl" json:"auth_cache_ttl" mapstructure:"auth_cache_ttl"`
+
 	// HTTP configures HTTP-specific settings.
 	HTTP *HTTPProxyConfig `yaml:"http" json:"http" mapstructure:"http"`
 
@@ -199,10 +209,11 @@ type RoutingConfig struct {
 
 // Validate checks the proxy configuration for errors that would otherwise
 // surface only at request time (v1.1 design §4.4): exactly one of
-// endpoint/service must be set, the routing block must be coherent, and a
+// endpoint/service must be set, the routing block must be coherent, a
 // configured auth_timeout must be positive (0 = unconfigured → the
-// DefaultAuthTimeout default, S1M-03). It runs when the proxies are wired
-// (Node.SetupProxy), before any backend is constructed.
+// DefaultAuthTimeout default, S1M-03), and auth_cache_ttl must sit in
+// [0, MaxAuthCacheTTL] (0 = disabled default, S1M-15). It runs when the
+// proxies are wired (Node.SetupProxy), before any backend is constructed.
 func (c *ProxyConfig) Validate() error {
 	switch {
 	case c.Endpoint != "" && c.Service != "":
@@ -212,6 +223,9 @@ func (c *ProxyConfig) Validate() error {
 	}
 	if c.AuthTimeout < 0 {
 		return fmt.Errorf("proxy %s: auth_timeout must be positive, got %s (omit the field for the %s default)", c.Name, c.AuthTimeout, DefaultAuthTimeout)
+	}
+	if c.AuthCacheTTL < 0 || c.AuthCacheTTL > MaxAuthCacheTTL {
+		return fmt.Errorf("proxy %s: auth_cache_ttl must be between 0 (disabled) and %s, got %s", c.Name, MaxAuthCacheTTL, c.AuthCacheTTL)
 	}
 	return c.Routing.validate(c.Name)
 }
@@ -302,6 +316,12 @@ const DefaultRPCTimeout = 30 * time.Second
 // connection for the full RPC timeout — auth answers within a short window
 // or the connect fails and the client retries.
 const DefaultAuthTimeout = 5 * time.Second
+
+// MaxAuthCacheTTL caps proxy[].auth_cache_ttl (S1M-15, design §3.3:326): the
+// cache is a storm absorber, not a revocation mechanism, so the configured
+// window is bounded and defaults to off (0). Longer TTLs and negative
+// caching are explicitly out of scope.
+const MaxAuthCacheTTL = 60 * time.Second
 
 // AuthenticateProxyRequest represents an authentication request to be proxied.
 type AuthenticateProxyRequest struct {

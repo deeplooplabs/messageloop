@@ -41,10 +41,18 @@ type healthReadyBroker interface {
 // mode (P1-19): it is wired whenever the broker can ping (main.go), so the
 // default non-cluster + Redis-broker topology also reports Redis down
 // instead of serving 200 through an outage.
+// S1M-15: once BeginDrain flips the readiness bit, the handler answers 503
+// "draining" until the process exits — the only change to this endpoint's
+// semantics (design §3.3 排空 step 1).
 func (n *Node) HealthHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		status := HealthStatus{Status: "ok", Broker: "not applicable", Redis: "not applicable"}
 		code := http.StatusOK
+
+		if n.draining.Load() {
+			status.Status = "draining"
+			code = http.StatusServiceUnavailable
+		}
 
 		if ready, ok := n.broker.(healthReadyBroker); ok {
 			select {

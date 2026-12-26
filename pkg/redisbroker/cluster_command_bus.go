@@ -133,9 +133,60 @@ type redisClusterCommandBus struct {
 	// mu.
 	commandTimeouts map[cluster.ClusterCommandType]time.Duration
 
+	// --- S1M-15 stable reply link (design §3.3:290-292) ---
+	// One long-lived Pub/Sub subscription per SENDING node, on
+	// clusterCommandReplyPrefix + its own incarnation ID. A single receiver
+	// goroutine owns the subscription and dispatches every reply payload by
+	// command_id through the pending table, so a takeover storm pays one
+	// SUBSCRIBE for the process lifetime instead of one per command. The
+	// pending table and lifecycle fields are guarded by replyLinkMu /
+	// pendingMu respectively.
+	replyLinkMu   sync.Mutex
+	replyLaunched bool
+	replyCancel   context.CancelFunc
+	replyWG       sync.WaitGroup
+	// replyReady is closed by the receiver goroutine once the stable
+	// subscription is confirmed; SendCommand waits on it (bounded by the
+	// command budget) so a command is only enqueued while this sender can
+	// actually hear the reply. It is replaced with a fresh channel at the
+	// top of every reconnect attempt.
+	replyReady chan struct{}
+
+	pendingMu sync.Mutex
+	// pending maps command_id → waiter for commands enqueued but not yet
+	// resolved. The receiver goroutine routes each verified reply into the
+	// matching waiter; SendCommand removes its waiter when the wait ends.
+	pending map[string]*commandReplyWaiter
+
 	// disconnects counts unexpected stream-reader failures (reconnect
 	// attempts); exposed for tests and operators.
 	disconnects atomic.Uint64
+}
+
+// commandReplyWaiter receives the terminal result of one in-flight command
+// from the reply-link receiver goroutine. Buffer capacity one is exact: the
+// dispatcher delivers at most one resolvable event per command (a terminal
+// result or the link-lost signal) — in-progress replies are dropped at the
+// dispatcher because a waiting sender keeps waiting without them (P1-9).
+type commandReplyWaiter struct {
+	deliveries chan replyDelivery
+}
+
+// replyDelivery is one event routed to a waiter: a verified terminal result,
+// or (lost) the transport-failure signal of a broken reply link.
+type replyDelivery struct {
+	result *cluster.ClusterCommandResult
+	lost   bool
+}
+
+func (w *commandReplyWaiter) deliver(d replyDelivery) {
+	select {
+	case w.deliveries <- d:
+	default:
+		// A waiter receives at most one resolvable event; a second one means
+		// the wait already ended. Never let a stuck waiter block the single
+		// receiver goroutine.
+	}
 }
 
 // minClusterCommandHMACKeyBytes is the minimum HMAC key length accepted by
@@ -161,6 +212,7 @@ func NewClusterCommandBus(cfg config.RedisConfig, nodeID, incarnationID string, 
 		incarnationID: incarnationID,
 		hmacKey:       append([]byte(nil), hmacKey...),
 		now:           time.Now,
+		pending:       make(map[string]*commandReplyWaiter),
 		commandTimeouts: map[cluster.ClusterCommandType]time.Duration{
 			cluster.ClusterCommandTakeover:        DefaultTakeoverCommandTimeout,
 			cluster.ClusterCommandReactivateLease: DefaultTakeoverCommandTimeout,
@@ -240,6 +292,7 @@ func (b *redisClusterCommandBus) Start(ctx context.Context) error {
 	// commands run at once and none is dropped under load.
 	sem := make(chan struct{}, clusterCommandHandlerConcurrency)
 	confirmed := make(chan error, 1)
+	replyConfirmed := make(chan error, 1)
 
 	b.readerWG.Add(1)
 	go func() {
@@ -252,26 +305,63 @@ func (b *redisClusterCommandBus) Start(ctx context.Context) error {
 		_ = b.runCommandReaderWithRetry(busCtx, sem, confirmed)
 	}()
 
-	// The reader reports the outcome of the first consumer-group creation so
-	// Start can surface setup failures synchronously (cluster startup rolls
-	// back on component start errors); later failures are absorbed by the
-	// retry loop.
-	select {
-	case err := <-confirmed:
-		if err != nil {
-			busCancel()
-			b.mu.Lock()
-			b.start = false
-			b.cancel = nil
-			b.mu.Unlock()
-			b.readerWG.Wait()
-			return err
-		}
-	case <-ctx.Done():
+	// S1M-15: the stable reply link is part of Start's setup gates — a bus
+	// that cannot hear its replies is broken, so the first subscription
+	// attempt must succeed before Start returns (cluster startup rolls back
+	// on component start errors). The link itself is started lazily-shared
+	// with SendCommand: whichever comes first launches the single receiver
+	// goroutine, and only the launcher reports the first-attempt outcome.
+	linkLaunchedHere, err := b.ensureReplyLink(replyConfirmed)
+	if err != nil {
 		busCancel()
-		return ctx.Err()
+		b.mu.Lock()
+		b.start = false
+		b.cancel = nil
+		b.mu.Unlock()
+		b.readerWG.Wait()
+		return err
+	}
+
+	// Both setup gates report their first outcome so Start can surface setup
+	// failures synchronously; later failures are absorbed by the retry loops.
+	confirmedGates := 1 // the inbox reader's consumer-group gate
+	if linkLaunchedHere {
+		confirmedGates++
+	}
+	for confirmedGates > 0 {
+		select {
+		case err := <-confirmed:
+			if err != nil {
+				b.rollbackStart(busCancel)
+				return err
+			}
+			confirmedGates--
+		case err := <-replyConfirmed:
+			if err != nil {
+				b.rollbackStart(busCancel)
+				return err
+			}
+			confirmedGates--
+		case <-ctx.Done():
+			b.rollbackStart(busCancel)
+			return ctx.Err()
+		}
 	}
 	return nil
+}
+
+// rollbackStart undoes a failed Start: the bus context and the reply link
+// are cancelled and both goroutine families are joined before Start returns,
+// leaving the bus retryable (start=false).
+func (b *redisClusterCommandBus) rollbackStart(busCancel context.CancelFunc) {
+	busCancel()
+	b.mu.Lock()
+	b.start = false
+	b.cancel = nil
+	b.mu.Unlock()
+	b.stopReplyLink()
+	b.readerWG.Wait()
+	b.replyWG.Wait()
 }
 
 // runCommandReaderWithRetry keeps the inbox stream reader alive, re-creating
@@ -446,6 +536,238 @@ func (b *redisClusterCommandBus) waitReconnectBackoff(ctx context.Context, backo
 	return true
 }
 
+// --- S1M-15 stable reply link ---
+
+// ensureReplyLink lazily launches the single reply-link receiver goroutine.
+// The returned launched flag reports whether THIS call created the goroutine:
+// only that caller (Start) consumes the first-attempt outcome on confirmed —
+// a lazy SendCommand launch passes confirmed=nil and never reports. A shut
+// down bus refuses to relaunch.
+func (b *redisClusterCommandBus) ensureReplyLink(confirmed chan<- error) (bool, error) {
+	b.replyLinkMu.Lock()
+	defer b.replyLinkMu.Unlock()
+	if b.replyLaunched {
+		return false, nil
+	}
+	if b.stopped() {
+		return false, errors.New("cluster command bus is shut down")
+	}
+	// The link outlives Start's caller context: it must keep serving
+	// SendCommand callers that run outside a started bus (tests, pre-Start
+	// sends) and is torn down by Shutdown via stopReplyLink.
+	linkCtx, cancel := context.WithCancel(context.Background())
+	b.replyCancel = cancel
+	b.replyReady = make(chan struct{})
+	b.replyLaunched = true
+	b.replyWG.Add(1)
+	go func() {
+		defer b.replyWG.Done()
+		b.runReplyLink(linkCtx, confirmed)
+	}()
+	return true, nil
+}
+
+// stopReplyLink cancels the reply-link receiver goroutine (no-op when it was
+// never launched). Called by Shutdown and by a failed Start's rollback.
+func (b *redisClusterCommandBus) stopReplyLink() {
+	b.replyLinkMu.Lock()
+	defer b.replyLinkMu.Unlock()
+	if !b.replyLaunched {
+		return
+	}
+	if b.replyCancel != nil {
+		b.replyCancel()
+	}
+	b.replyLaunched = false
+}
+
+// markReplyReady closes the current readiness signal under the link lock;
+// called once the stable subscription is confirmed.
+func (b *redisClusterCommandBus) markReplyReady() {
+	b.replyLinkMu.Lock()
+	defer b.replyLinkMu.Unlock()
+	if b.replyReady != nil {
+		select {
+		case <-b.replyReady:
+		default:
+			close(b.replyReady)
+		}
+	}
+}
+
+// resetReplyReady replaces the readiness signal with a fresh un-closed
+// channel at the top of a reconnect attempt, so SendCommand callers wait
+// for the next successful subscription instead of a stale closed channel.
+func (b *redisClusterCommandBus) resetReplyReady() {
+	b.replyLinkMu.Lock()
+	defer b.replyLinkMu.Unlock()
+	b.replyReady = make(chan struct{})
+}
+
+// currentReplyReady returns the current readiness signal.
+func (b *redisClusterCommandBus) currentReplyReady() <-chan struct{} {
+	b.replyLinkMu.Lock()
+	defer b.replyLinkMu.Unlock()
+	return b.replyReady
+}
+
+// runReplyLink keeps the stable reply subscription alive with the same
+// reconnect discipline as the inbox stream reader: exponential backoff and a
+// disconnect count for operators. The first-attempt outcome is reported on
+// confirmed by runReplyLinkOnce (nil once subscribed, or the error when that
+// attempt fails); a Start-gated first failure exits immediately so the Start
+// rollback can join this goroutine. Every exit — broken subscription,
+// backoff interruption, or clean shutdown — resolves the in-flight pending
+// commands through the UNKNOWN path, the transport-failure semantics of the
+// per-command reply channels this link replaced (design §3.3:290-292).
+func (b *redisClusterCommandBus) runReplyLink(ctx context.Context, confirmed chan<- error) {
+	backoff := clusterCommandReconnectBaseBackoff
+	const maxBackoff = 30 * time.Second
+	first := true
+	for {
+		err := b.runReplyLinkOnce(ctx, confirmed)
+		firstGated := first && confirmed != nil
+		first = false
+		confirmed = nil // consumed by runReplyLinkOnce either way
+		if ctx.Err() != nil || b.stopped() {
+			b.resolvePendingLinkLost()
+			return
+		}
+		// The subscription broke: replies published while it was down are
+		// lost, so in-flight commands must not hang until their deadlines.
+		b.resolvePendingLinkLost()
+		if firstGated {
+			// The Start-gated first attempt failed: Start has received the
+			// error and rolls back; join it instead of retrying.
+			return
+		}
+		b.recordCommandBusDisconnect()
+		log.WarnContext(ctx, "cluster command reply link failed, retrying",
+			"error", err, "backoff", backoff, "node_id", b.nodeID)
+		if !b.waitReconnectBackoff(ctx, &backoff, maxBackoff) {
+			b.resolvePendingLinkLost()
+			return
+		}
+		b.resetReplyReady()
+	}
+}
+
+// runReplyLinkOnce subscribes to this sender's stable reply channel and
+// dispatches received payloads until an error (or shutdown) ends the
+// subscription. It reports the subscription outcome on confirmed — nil once
+// the subscription is confirmed (Start's setup gate), or the failure — and
+// returns nil only on ctx cancellation.
+func (b *redisClusterCommandBus) runReplyLinkOnce(ctx context.Context, confirmed chan<- error) error {
+	pubsub := b.client.Subscribe(ctx, b.replyChannel())
+	defer func() { _ = pubsub.Close() }()
+	// go-redis's blocking read (ReceiveTimeout with no per-call deadline)
+	// does not observe context cancellation on an idle connection: watch the
+	// context here and close the Pub/Sub so the read unblocks at once — the
+	// receiver must react to shutdown within the Shutdown budget, not on the
+	// next inbound message.
+	watchCtx, watchCancel := context.WithCancel(ctx)
+	defer watchCancel()
+	go func() {
+		<-watchCtx.Done()
+		_ = pubsub.Close()
+	}()
+	if _, err := pubsub.Receive(ctx); err != nil {
+		if confirmed != nil {
+			confirmed <- err
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
+	b.markReplyReady()
+	if confirmed != nil {
+		confirmed <- nil
+	}
+	for {
+		msg, err := pubsub.ReceiveMessage(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		b.dispatchReply(ctx, msg.Payload)
+	}
+}
+
+// dispatchReply routes one reply payload to its pending waiter: unsigned or
+// badly signed replies are recorded and dropped (never returned to a
+// waiting sender), non-terminal replies are dropped because a waiting sender
+// keeps waiting without them (P1-9), and a command id without a waiter is a
+// late reply whose sender already resolved (deadline, shutdown, or a lost
+// link). Only terminal, correctly signed results are delivered.
+func (b *redisClusterCommandBus) dispatchReply(ctx context.Context, payload string) {
+	result := &cluster.ClusterCommandResult{}
+	if err := json.Unmarshal([]byte(payload), result); err != nil {
+		log.WarnContext(ctx, "cluster command reply payload is not a result",
+			"error", err, "node_id", b.nodeID)
+		return
+	}
+	// A forged or unsigned reply is not a reply: record the rejection and
+	// drop it — the command keeps waiting until its deadline (which resolves
+	// to unknown_final_state), never to a forged succeeded. Same gate the
+	// per-command wait loop enforced before S1M-15.
+	if err := clusterhmac.VerifyResult(b.hmacKey, result, b.nowTime()); err != nil {
+		b.recordHMACReject(ctx, "reply", result.CommandID, err)
+		return
+	}
+	// A pending/in_progress reply is not an answer (P1-9): the dedupe branch
+	// publishes it when a duplicate delivery finds the command still
+	// executing. Returning it made the sender read "still running" as a
+	// failure while the side effect was happening — dropping it keeps the
+	// wait until the terminal result or the deadline.
+	if !result.Status.IsTerminal() {
+		return
+	}
+	if waiter := b.lookupPending(result.CommandID); waiter != nil {
+		waiter.deliver(replyDelivery{result: result})
+	}
+}
+
+// registerPending installs a waiter for the command id.
+func (b *redisClusterCommandBus) registerPending(commandID string) *commandReplyWaiter {
+	waiter := &commandReplyWaiter{deliveries: make(chan replyDelivery, 1)}
+	b.pendingMu.Lock()
+	b.pending[commandID] = waiter
+	b.pendingMu.Unlock()
+	return waiter
+}
+
+// unregisterPending removes the waiter once its SendCommand wait ended.
+func (b *redisClusterCommandBus) unregisterPending(commandID string) {
+	b.pendingMu.Lock()
+	delete(b.pending, commandID)
+	b.pendingMu.Unlock()
+}
+
+// lookupPending returns the waiter registered for the command id, or nil.
+func (b *redisClusterCommandBus) lookupPending(commandID string) *commandReplyWaiter {
+	b.pendingMu.Lock()
+	defer b.pendingMu.Unlock()
+	return b.pending[commandID]
+}
+
+// resolvePendingLinkLost delivers the transport-failure signal to every
+// in-flight waiter; each SendCommand resolves through the stored terminal
+// state if one was persisted, else unknown_final_state.
+func (b *redisClusterCommandBus) resolvePendingLinkLost() {
+	b.pendingMu.Lock()
+	waiters := make([]*commandReplyWaiter, 0, len(b.pending))
+	for _, waiter := range b.pending {
+		waiters = append(waiters, waiter)
+	}
+	b.pendingMu.Unlock()
+	for _, waiter := range waiters {
+		waiter.deliver(replyDelivery{lost: true})
+	}
+}
+
 func (b *redisClusterCommandBus) Shutdown(ctx context.Context) error {
 	b.mu.Lock()
 	if b.stop {
@@ -457,6 +779,10 @@ func (b *redisClusterCommandBus) Shutdown(ctx context.Context) error {
 		b.cancel()
 	}
 	b.mu.Unlock()
+	// S1M-15: cancel the reply link too — its exit resolves in-flight
+	// commands through the UNKNOWN path so waiting senders never hang on a
+	// bus that is going away.
+	b.stopReplyLink()
 
 	readerDone := make(chan struct{})
 	go func() {
@@ -477,6 +803,16 @@ func (b *redisClusterCommandBus) Shutdown(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-handlersDone:
+	}
+	replyDone := make(chan struct{})
+	go func() {
+		defer close(replyDone)
+		b.replyWG.Wait()
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-replyDone:
 	}
 	// Delete this incarnation's inbox stream and its consumer group
 	// (P1-18): the stream key is incarnation-scoped and never read again
@@ -542,24 +878,38 @@ func (b *redisClusterCommandBus) SendCommand(ctx context.Context, cmd *cluster.C
 		}, nil
 	}
 
-	replyChannel := b.replyChannel(uuid.NewString())
-	cmd.Metadata[clusterCommandReplyKey] = replyChannel
+	// S1M-15: the reply channel is this sender's stable channel (one
+	// long-lived subscription per node) instead of a per-command UUID
+	// channel — the replying side still reads the channel out of the
+	// command's metadata and PUBLISHes there, unchanged.
+	cmd.Metadata[clusterCommandReplyKey] = b.replyChannel()
 
-	pubsub := b.client.Subscribe(commandCtx, replyChannel)
-	defer func() { _ = pubsub.Close() }()
-	if _, err := pubsub.Receive(commandCtx); err != nil {
+	// The stable reply link must be live before the command is enqueued: a
+	// reply published before this sender subscribed would be lost. The wait
+	// is bounded by the command budget, exactly like the per-command
+	// Subscribe+Receive this replaced; a link that cannot come up fails the
+	// send without enqueuing anything.
+	if _, err := b.ensureReplyLink(nil); err != nil {
 		return nil, err
 	}
+	select {
+	case <-b.currentReplyReady():
+	case <-commandCtx.Done():
+		return nil, commandCtx.Err()
+	}
+	waiter := b.registerPending(cmd.CommandID)
 
 	// Sign before enqueueing: an envelope that cannot be signed must never
 	// reach the wire, and the signature must cover the final CommandID and
 	// IssuedAt stamped above.
 	if err := clusterhmac.SignCommand(b.hmacKey, cmd); err != nil {
+		b.unregisterPending(cmd.CommandID)
 		return nil, fmt.Errorf("sign cluster command: %w", err)
 	}
 
 	payload, err := json.Marshal(cmd)
 	if err != nil {
+		b.unregisterPending(cmd.CommandID)
 		return nil, err
 	}
 	// Requests are appended to the target incarnation's inbox stream (never
@@ -571,10 +921,11 @@ func (b *redisClusterCommandBus) SendCommand(ctx context.Context, cmd *cluster.C
 		Approx: true,
 		Values: map[string]any{clusterCommandStreamPayloadField: string(payload)},
 	}).Err(); err != nil {
+		b.unregisterPending(cmd.CommandID)
 		return nil, err
 	}
 
-	return b.waitForReply(commandCtx, cmd, pubsub.Channel())
+	return b.waitForReply(commandCtx, cmd, waiter)
 }
 
 // targetAlive reports whether the target node incarnation currently holds a
@@ -598,53 +949,38 @@ func (b *redisClusterCommandBus) targetAlive(ctx context.Context, nodeID, incarn
 	return lease.ExpiresAt.IsZero() || lease.ExpiresAt.After(time.Now()), nil
 }
 
-// waitForReply drains the reply channel until a result whose CommandID matches
-// the command arrives. Mismatched replies are logged and skipped as defense in
-// depth; the wait still ends at the command deadline.
-func (b *redisClusterCommandBus) waitForReply(ctx context.Context, cmd *cluster.ClusterCommand, replies <-chan *redis.Message) (*cluster.ClusterCommandResult, error) {
+// waitForReply waits until the reply-link dispatcher delivers the command's
+// terminal result, the command deadline fires, or the link breaks. HMAC
+// verification, command-id routing, and the non-terminal skip all happen in
+// the dispatcher (S1M-15); this loop only resolves.
+func (b *redisClusterCommandBus) waitForReply(ctx context.Context, cmd *cluster.ClusterCommand, waiter *commandReplyWaiter) (*cluster.ClusterCommandResult, error) {
+	defer b.unregisterPending(cmd.CommandID)
 	for {
 		select {
 		case <-ctx.Done():
 			return b.resolveTimeout(ctx, cmd)
-		case reply, ok := <-replies:
-			if !ok {
-				// The reply channel can close at the exact moment the command
-				// deadline fires (go-redis closes the connection when the
-				// deadline passes). Prefer the timeout resolution in that case
-				// so the caller observes UnknownFinalState instead of a hard
-				// channel-closed error.
+		case delivery, ok := <-waiter.deliveries:
+			if !ok || delivery.lost {
+				// The reply link broke (or the bus is shutting down) with the
+				// command in flight: the reply may have been lost, so the
+				// honest resolution is the stored terminal state when one was
+				// persisted, else unknown_final_state — the transport-failure
+				// semantics of the per-command reply channel close this link
+				// replaced. A link loss racing the deadline prefers the
+				// timeout resolution so the caller still observes
+				// UnknownFinalState instead of a hard error (P1-C5).
 				if ctx.Err() != nil {
 					return b.resolveTimeout(ctx, cmd)
 				}
-				return nil, fmt.Errorf("cluster command reply channel closed")
+				return b.resolveTimedOutCommand(ctx, cmd)
 			}
-			result := &cluster.ClusterCommandResult{}
-			if err := json.Unmarshal([]byte(reply.Payload), result); err != nil {
-				return nil, err
+			// The dispatcher only delivers terminal results for this exact
+			// command id (verified HMAC, routed by command_id).
+			if delivery.result != nil &&
+				delivery.result.CommandID == cmd.CommandID &&
+				delivery.result.Status.IsTerminal() {
+				return delivery.result, nil
 			}
-			// A forged or unsigned reply is not a reply: record the rejection
-			// and keep waiting until the command deadline (which resolves to
-			// unknown_final_state), never to a forged succeeded.
-			if err := clusterhmac.VerifyResult(b.hmacKey, result, b.nowTime()); err != nil {
-				b.recordHMACReject(ctx, "reply", result.CommandID, err)
-				continue
-			}
-			if result.CommandID == cmd.CommandID {
-				// A pending/in_progress reply is not an answer (P1-9): the
-				// dedupe branch publishes it when a duplicate delivery finds
-				// the command still executing. Returning it made the sender
-				// read "still running" as a failure while the side effect was
-				// happening — keep waiting until the deadline (which then
-				// resolves to unknown_final_state, the honest answer).
-				if result.Status.IsTerminal() {
-					return result, nil
-				}
-				continue
-			}
-			log.WarnContext(ctx, "cluster command reply command id mismatch, continuing to wait",
-				"expected_command_id", cmd.CommandID,
-				"received_command_id", result.CommandID,
-			)
 		}
 	}
 }
@@ -757,8 +1093,13 @@ func (b *redisClusterCommandBus) consumerName() string {
 	return clusterCommandGroupName
 }
 
-func (b *redisClusterCommandBus) replyChannel(commandID string) string {
-	return b.opts.ClusterCommandReplyPrefix + commandID
+// replyChannel returns this sender's stable reply channel (S1M-15, design
+// §3.3:290-292): clusterCommandReplyPrefix + its own incarnation ID — the
+// same channel family the per-command UUID channels used, so replying nodes
+// keep reading the channel out of cmd.Metadata[clusterCommandReplyKey]
+// unchanged.
+func (b *redisClusterCommandBus) replyChannel() string {
+	return b.opts.ClusterCommandReplyPrefix + b.incarnationID
 }
 
 func (b *redisClusterCommandBus) commandStateKey(commandID string) string {

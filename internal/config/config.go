@@ -202,12 +202,52 @@ type Server struct {
 	// constructed and every publication fans out immediately, one frame per
 	// subscriber.
 	Broadcast *BatchingConfig `yaml:"broadcast" json:"broadcast" mapstructure:"broadcast"`
+	// Shutdown configures the SIGTERM drain protocol (S1M-15, design §3.3
+	// 排空): readiness 0 → listeners closed → Redirect{DRAIN}+3516 per
+	// session → drain_window wait → DrainAll(3516) fallback → the existing
+	// cluster shutdown. Validate enforces drain_window + 10s ≤ the process
+	// shutdown budget so the drain can never be cut off by the supervisor's
+	// termination grace period.
+	Shutdown ShutdownConfig `yaml:"shutdown" json:"shutdown" mapstructure:"shutdown"`
 	// ACL and Channels are removed in PR-KA-A4 (KD-K31: no compatibility
 	// period). The fields stay declared so YAML still parses and Validate can
 	// reject them explicitly — nothing else may read them.
 	ACL      ACLConfig     `yaml:"acl" json:"acl" mapstructure:"acl"`
 	Channels ChannelConfig `yaml:"channels" json:"channels" mapstructure:"channels"`
 }
+
+// ShutdownConfig configures the SIGTERM drain protocol (S1M-15, design §3.3
+// 排空).
+type ShutdownConfig struct {
+	// DrainWindow is server.shutdown.drain_window: the per-session
+	// Redirect{DRAIN} retry_after ceiling AND how long the node waits for
+	// connections to close before the DrainAll(3516) fallback (design §3.3
+	// step 3). Empty means the DefaultShutdownDrainWindow default; Validate
+	// requires drain_window + ShutdownDrainValidationHeadroom to stay within
+	// ProcessShutdownBudget so the drain always fits the termination grace.
+	DrainWindow string `yaml:"drain_window" json:"drain_window" mapstructure:"drain_window"`
+}
+
+// S1M-15 drain constants (design §3.3:304-313, :440, :716). They live in the
+// config package so the Validate rule and cmd/server's lynx shutdown budget
+// read one source and cannot drift.
+const (
+	// DefaultShutdownDrainWindow is the server.shutdown.drain_window default:
+	// the retry_after ceiling and the connection-close wait of the drain.
+	DefaultShutdownDrainWindow = 10 * time.Second
+	// ShutdownDrainCloseGrace is the extra wait after drain_window before the
+	// DrainAll fallback fires (step 3: "等待 drain_window + 5 s 让连接关闭").
+	ShutdownDrainCloseGrace = 5 * time.Second
+	// ShutdownDrainValidationHeadroom is the slack the Validate rule adds on
+	// top of drain_window (design :716: "drain_window + 10 s 必须不超过进程
+	// 的关闭预算"): the 5s close grace plus ~5s for the existing cluster
+	// shutdown that runs after the drain.
+	ShutdownDrainValidationHeadroom = 10 * time.Second
+	// ProcessShutdownBudget is the process termination budget passed to
+	// lynx.WithShutdownTimeout by cmd/server. Validate rejects a
+	// server.shutdown.drain_window whose drain would not fit inside it.
+	ProcessShutdownBudget = 30 * time.Second
+)
 
 // Presence is the process-wide presence control-plane switch.
 // It is not a channel policy (those stay under server.channels).
@@ -595,10 +635,14 @@ type ProxyConfig struct {
 	// AuthTimeout bounds only the $authenticate call (S1M-03): a duration
 	// string like timeout. Empty means unconfigured (the proxy layer applies
 	// its 5s default).
-	AuthTimeout string                 `yaml:"auth_timeout" json:"auth_timeout" mapstructure:"auth_timeout"`
-	HTTP        *proxy.HTTPProxyConfig `yaml:"http" json:"http" mapstructure:"http"`
-	GRPC        *proxy.GRPCProxyConfig `yaml:"grpc" json:"grpc" mapstructure:"grpc"`
-	Routes      []proxy.RouteConfig    `yaml:"routes" json:"routes" mapstructure:"routes"`
+	AuthTimeout string `yaml:"auth_timeout" json:"auth_timeout" mapstructure:"auth_timeout"`
+	// AuthCacheTTL enables the optional auth result cache (S1M-15, design
+	// §3.3:326): a duration string; empty/0 means disabled (the default),
+	// the proxy layer rejects values above its 60s cap.
+	AuthCacheTTL string                 `yaml:"auth_cache_ttl" json:"auth_cache_ttl" mapstructure:"auth_cache_ttl"`
+	HTTP         *proxy.HTTPProxyConfig `yaml:"http" json:"http" mapstructure:"http"`
+	GRPC         *proxy.GRPCProxyConfig `yaml:"grpc" json:"grpc" mapstructure:"grpc"`
+	Routes       []proxy.RouteConfig    `yaml:"routes" json:"routes" mapstructure:"routes"`
 }
 
 // envProxyAuthTimeout is the MESSAGELOOP_-prefixed environment override for
@@ -610,6 +654,13 @@ type ProxyConfig struct {
 // consumes the value here directly: one knob that overrides every entry's
 // auth_timeout, environment values winning over the file as usual.
 const envProxyAuthTimeout = "MESSAGELOOP_PROXY_AUTH_TIMEOUT"
+
+// envProxyAuthCacheTTL is the MESSAGELOOP_-prefixed environment override for
+// proxy[].auth_cache_ttl (S1M-15), named exactly as cmd/server/envconfig.go's
+// BindEnv entry renders it. Same list-element constraint as auth_timeout: the
+// env layer cannot merge into list elements, so config resolution consumes
+// the value directly and it overrides every entry's auth_cache_ttl.
+const envProxyAuthCacheTTL = "MESSAGELOOP_PROXY_AUTH_CACHE_TTL"
 
 // ToProxyConfig converts the config YAML struct to proxy.ProxyConfig.
 // The timeout duration string is parsed here so callers do not need to
@@ -645,6 +696,22 @@ func (c *ProxyConfig) ToProxyConfig() (*proxy.ProxyConfig, error) {
 			return nil, fmt.Errorf("invalid auth_timeout: %w", err)
 		}
 		pc.AuthTimeout = authTimeout
+	}
+	// auth_cache_ttl (S1M-15): the MESSAGELOOP_PROXY_AUTH_CACHE_TTL
+	// environment override wins over the file value; otherwise the per-entry
+	// string parses like timeout. Zero stays zero — the cache stays disabled
+	// (the documented default), and a negative or >60s value is rejected by
+	// the proxy layer's Validate.
+	authCacheTTLSrc := c.AuthCacheTTL
+	if env := os.Getenv(envProxyAuthCacheTTL); env != "" {
+		authCacheTTLSrc = env
+	}
+	if authCacheTTLSrc != "" {
+		authCacheTTL, err := time.ParseDuration(authCacheTTLSrc)
+		if err != nil {
+			return nil, fmt.Errorf("invalid auth_cache_ttl: %w", err)
+		}
+		pc.AuthCacheTTL = authCacheTTL
 	}
 	return pc, nil
 }
@@ -911,6 +978,30 @@ func (c *Config) Validate() error {
 	}
 	if v := c.Server.Limits.MaxConnectsPerSecond; v != nil && *v < 0 {
 		return fmt.Errorf("server.limits.max_connects_per_second must be >= 0 (0 = unlimited), got %d", *v)
+	}
+
+	// server.shutdown.drain_window (S1M-15, design §3.3:304-313): the drain
+	// window must fit the process shutdown budget — a drain that the
+	// supervisor's termination grace would cut off mid-flight is worse than
+	// no drain protocol at all (design :716), so Validate refuses the
+	// configuration up front instead of truncating the sequence at runtime.
+	// The budget is ProcessShutdownBudget, the same value cmd/server passes
+	// to lynx.WithShutdownTimeout.
+	drainWindow := DefaultShutdownDrainWindow
+	if raw := c.Server.Shutdown.DrainWindow; raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return fmt.Errorf("invalid duration for server.shutdown.drain_window: %w", err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("server.shutdown.drain_window must be > 0 (omit the field for the %s default), got %q", DefaultShutdownDrainWindow, raw)
+		}
+		drainWindow = d
+	}
+	if drainWindow+ShutdownDrainValidationHeadroom > ProcessShutdownBudget {
+		return fmt.Errorf(
+			"server.shutdown.drain_window (%s) + %s must not exceed the process shutdown budget (%s); lower drain_window or raise the termination grace period",
+			drainWindow, ShutdownDrainValidationHeadroom, ProcessShutdownBudget)
 	}
 
 	// Validate TLS pair completeness.

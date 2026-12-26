@@ -613,6 +613,74 @@ func TestProxyConfig_ToProxyConfig_AuthTimeoutValidateNegative(t *testing.T) {
 func boolPtr(v bool) *bool { return &v }
 func intPtr(v int) *int    { return &v }
 
+// TestValidate_ShutdownDrainWindow pins the S1M-15 drain budget rule
+// (design §3.3:304-313, :440, :716): an unset drain_window keeps the 10s
+// default; an explicit value must parse, be positive, and satisfy
+// drain_window + 10s ≤ the process shutdown budget (30s) — a drain the
+// termination grace would cut off is rejected at startup.
+func TestValidate_ShutdownDrainWindow(t *testing.T) {
+	valid := func(drainWindow string) *Config {
+		cfg := &Config{Transport: validTransport(), Server: validServer()}
+		cfg.Server.Shutdown.DrainWindow = drainWindow
+		return cfg
+	}
+
+	// Unset keeps the default; the default satisfies the budget.
+	require.NoError(t, (&Config{Transport: validTransport(), Server: validServer()}).Validate())
+
+	assert.NoError(t, valid("10s").Validate())
+	assert.NoError(t, valid("20s").Validate(), "20s + 10s == the 30s budget is allowed")
+	assert.NoError(t, valid("500ms").Validate())
+
+	assert.ErrorContains(t, valid("25s").Validate(), "must not exceed the process shutdown budget",
+		"a drain window that cannot fit the shutdown budget is rejected")
+	assert.ErrorContains(t, valid("0s").Validate(), "must be > 0")
+	assert.ErrorContains(t, valid("-5s").Validate(), "must be > 0")
+	assert.ErrorContains(t, valid("not-a-duration").Validate(), "invalid duration for server.shutdown.drain_window")
+}
+
+// TestProxyConfig_ToProxyConfig_AuthCacheTTL pins the S1M-15 auth_cache_ttl
+// parsing (design §3.3:326): a configured duration parses, empty/0 stays zero
+// (the cache stays disabled — the documented default), and a garbage string
+// fails conversion.
+func TestProxyConfig_ToProxyConfig_AuthCacheTTL(t *testing.T) {
+	pc := &ProxyConfig{Name: "p", Endpoint: "127.0.0.1:1", AuthCacheTTL: "30s"}
+	got, err := pc.ToProxyConfig()
+	require.NoError(t, err)
+	assert.Equal(t, 30*time.Second, got.AuthCacheTTL)
+
+	empty := &ProxyConfig{Name: "p", Endpoint: "127.0.0.1:1"}
+	got, err = empty.ToProxyConfig()
+	require.NoError(t, err)
+	assert.Equal(t, time.Duration(0), got.AuthCacheTTL, "unconfigured auth_cache_ttl stays zero (cache disabled)")
+
+	bad := &ProxyConfig{Name: "p", Endpoint: "127.0.0.1:1", AuthCacheTTL: "not-a-duration"}
+	_, err = bad.ToProxyConfig()
+	assert.ErrorContains(t, err, "invalid auth_cache_ttl")
+}
+
+// TestProxyConfig_ToProxyConfig_AuthCacheTTLEnvOverride pins the
+// MESSAGELOOP_PROXY_AUTH_CACHE_TTL environment override (S1M-15): the env
+// value wins over the file's per-entry auth_cache_ttl and also fills entries
+// that configure none — the same list-element constraint as auth_timeout.
+func TestProxyConfig_ToProxyConfig_AuthCacheTTLEnvOverride(t *testing.T) {
+	t.Setenv("MESSAGELOOP_PROXY_AUTH_CACHE_TTL", "15s")
+
+	file := &ProxyConfig{Name: "p", Endpoint: "127.0.0.1:1", AuthCacheTTL: "30s"}
+	got, err := file.ToProxyConfig()
+	require.NoError(t, err)
+	assert.Equal(t, 15*time.Second, got.AuthCacheTTL, "environment values win over the file")
+
+	unconfigured := &ProxyConfig{Name: "p", Endpoint: "127.0.0.1:1"}
+	got, err = unconfigured.ToProxyConfig()
+	require.NoError(t, err)
+	assert.Equal(t, 15*time.Second, got.AuthCacheTTL, "the override reaches entries without auth_cache_ttl")
+
+	t.Setenv("MESSAGELOOP_PROXY_AUTH_CACHE_TTL", "not-a-duration")
+	_, err = unconfigured.ToProxyConfig()
+	assert.ErrorContains(t, err, "invalid auth_cache_ttl", "a bad override fails like a bad file value")
+}
+
 // brokerRedisFixture is a fully-populated broker.redis used as the
 // inheritance source in the registry validation tests. StreamApproximate is
 // true because the broker validation (which runs before the registry block)

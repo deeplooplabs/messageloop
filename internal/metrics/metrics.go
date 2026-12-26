@@ -119,6 +119,19 @@ type Metrics struct {
 	// dialed to an instance, leave = pooled connection pruned because the
 	// instance left the snapshot.
 	ProxyServiceMembershipEventsTotal *prometheus.CounterVec
+	// RedirectsSent counts Redirect envelopes by reason ("drain" = S1M-15
+	// drain sequence, "server_busy" = S1M-14 rejects, "wrong_cell" = S1M-19
+	// cell routing). The drain signal's counter is the M3 gate's basis
+	// (design §3.8:455): a rolling drain must move only this label, never
+	// disconnect code 3503.
+	RedirectsSent *prometheus.CounterVec
+	// AuthCacheHits / AuthCacheMisses count the optional auth result cache's
+	// outcomes (S1M-15, design §3.8:461). The ratio plus the backend call
+	// rate is the M3 arithmetic check: with the cache on, the auth backend
+	// peak stays flat during a reconnect storm instead of scaling with
+	// max_connects_per_second × alive nodes.
+	AuthCacheHits   prometheus.Counter
+	AuthCacheMisses prometheus.Counter
 }
 
 // NewMetrics creates and registers all Prometheus metrics.
@@ -367,6 +380,21 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name:      "proxy_service_membership_events_total",
 			Help:      "Total instance membership events observed at a service-discovery proxy's connection pool: join = first connection dialed to the instance, leave = pooled connection pruned because the instance left the snapshot.",
 		}, []string{"service", "event"}),
+		RedirectsSent: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "messageloop",
+			Name:      "redirects_sent_total",
+			Help:      "Total number of Redirect envelopes sent by reason (drain/server_busy/wrong_cell). A rolling drain increments only drain, never disconnect code 3503.",
+		}, []string{"reason"}),
+		AuthCacheHits: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: "messageloop",
+			Name:      "auth_cache_hits_total",
+			Help:      "Total number of $authenticate calls answered from the optional auth result cache.",
+		}),
+		AuthCacheMisses: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: "messageloop",
+			Name:      "auth_cache_misses_total",
+			Help:      "Total number of $authenticate calls that missed the optional auth result cache (backend rejections and errors included — only successes are cached).",
+		}),
 	}
 	reg.MustRegister(
 		m.ConnectionsTotal,
@@ -411,6 +439,9 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		m.ProxyServiceNoInstanceTotal,
 		m.ProxyServiceKeyFallbackTotal,
 		m.ProxyServiceMembershipEventsTotal,
+		m.RedirectsSent,
+		m.AuthCacheHits,
+		m.AuthCacheMisses,
 	)
 	return m
 }

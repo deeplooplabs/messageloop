@@ -171,10 +171,30 @@ func main() {
 			components = append(components, kcpServer)
 		}
 		app.Register(components...)
+		// S1M-15 drain protocol (design §3.3:304-313): SIGTERM always drains —
+		// there is no second mode. The fixed four-step order:
+		//  1. readiness 0 (/health 503) + close every client listener so no new
+		//     session can start; the admin HTTP listener stays up (lynx closes
+		//     it after PreStop) so the draining state stays observable.
+		//  2. every session gets Redirect{DRAIN, retry_after uniform in
+		//     [0, drain_window)} and is closed with 3516 — Redirect first, then
+		//     the disconnect (the client does the stagger via retry_after).
+		//  3. wait drain_window + close grace, then the DrainAll(3516) fallback.
+		//  4. the existing cluster shutdown flow (node.Shutdown, unchanged).
+		// Validate guarantees drain_window + 10s fits the shutdown budget below,
+		// so the sequence can never be cut off by the termination grace period.
+		drainWindow := config.DefaultShutdownDrainWindow
+		if d, err := time.ParseDuration(cfg.Server.Shutdown.DrainWindow); err == nil && d > 0 {
+			drainWindow = d
+		}
 		app.OnPreStop(func(ctx context.Context) error {
-			// Drain all client connections before shutting down.
-			node.Shutdown()
-			// Release the pre-bound gRPC / QUIC / KCP listeners as a defensive measure.
+			// Step 1: flip readiness and stop accepting new connections.
+			node.BeginDrain()
+			// Close the WebSocket listener first (the lynx-registered Stop would
+			// only run after this hook; http.Server.Shutdown is idempotent and
+			// hijacked WS connections are unaffected by it). Then release the
+			// pre-bound gRPC / QUIC / KCP listeners as today.
+			_ = wsServer.Stop(ctx)
 			grpcServers.Close()
 			if quicServer != nil {
 				_ = quicServer.Close()
@@ -182,6 +202,13 @@ func main() {
 			if kcpServer != nil {
 				_ = kcpServer.Close()
 			}
+			// Steps 2+3: Redirect{DRAIN}+3516 per session, wait for the drain
+			// window plus the close grace, then the DrainAll fallback.
+			node.DrainSessions(drainWindow)
+			// Step 4: the existing shutdown flow (cluster teardown, proxy
+			// router close, and a final no-op DrainAll sweep for any session
+			// that slipped past step 1).
+			node.Shutdown()
 			// Stop the registry last: resolver watch goroutines, then the
 			// backend's Pub/Sub watchers, then the dedicated client pool.
 			// registryredis.New received a caller-built client, so its Close
@@ -204,7 +231,10 @@ func main() {
 		lynx.WithName("MessageLoop"),
 		lynx.WithBindFlagsFunc(lynx.DefaultBindFlagsFunc),
 		lynx.WithBindConfigFunc(bindConfigWithEnv),
-		lynx.WithShutdownTimeout(30*time.Second),
+		// The process termination budget: config.Validate's drain_window rule
+		// (drain_window + 10s ≤ budget) reads the same constant, so the
+		// drain can never exceed the supervisor's grace period.
+		lynx.WithShutdownTimeout(config.ProcessShutdownBudget),
 		lynx.WithLoggerProvider(zap.NewLogger),
 	)
 

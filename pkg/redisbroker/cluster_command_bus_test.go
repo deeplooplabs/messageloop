@@ -3,8 +3,11 @@ package redisbroker
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -273,12 +276,29 @@ func TestClusterCommandBus_CloneCommandMetadataIsIndependent(t *testing.T) {
 	require.Nil(t, cloneCommandMetadata(nil))
 }
 
-// TestClusterCommandBus_WaitsForMatchingReply verifies that SendCommand's reply
-// wait skips results whose CommandID does not match and keeps waiting for the
-// matching result instead of returning a cross-wired reply.
-func TestClusterCommandBus_WaitsForMatchingReply(t *testing.T) {
-	bus := &redisClusterCommandBus{hmacKey: testClusterCommandBusKey, now: time.Now}
+// newDispatcherTestBus builds an in-memory bus for dispatcher/waiter unit
+// tests (no Redis client needed unless the test resolves through the stored
+// state).
+func newDispatcherTestBus() *redisClusterCommandBus {
+	return &redisClusterCommandBus{
+		hmacKey: testClusterCommandBusKey,
+		now:     time.Now,
+		pending: make(map[string]*commandReplyWaiter),
+	}
+}
+
+// TestClusterCommandBus_DispatcherRoutesByCommandID verifies the S1M-15
+// dispatcher contract that replaced the per-command reply subscription: a
+// verified reply is routed to the waiter registered under its command_id and
+// to nothing else. The old wait loop skipped mismatched replies as defense in
+// depth; the dispatcher never delivers them at all, so the waiter observes
+// only its own command's result (the equivalent transfer of the pre-S1M-15
+// TestClusterCommandBus_WaitsForMatchingReply).
+func TestClusterCommandBus_DispatcherRoutesByCommandID(t *testing.T) {
+	bus := newDispatcherTestBus()
 	cmd := &cluster.ClusterCommand{CommandID: "expected-command"}
+	waiter := bus.registerPending("expected-command")
+	defer bus.unregisterPending("expected-command")
 
 	mismatchedResult := &cluster.ClusterCommandResult{
 		CommandID: "other-command",
@@ -296,45 +316,77 @@ func TestClusterCommandBus_WaitsForMatchingReply(t *testing.T) {
 	matching, err := json.Marshal(matchingResult)
 	require.NoError(t, err)
 
-	replies := make(chan *redis.Message, 2)
-	replies <- &redis.Message{Payload: string(mismatched)}
-	replies <- &redis.Message{Payload: string(matching)}
-	close(replies)
-
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	result, err := bus.waitForReply(ctx, cmd, replies)
+	bus.dispatchReply(ctx, string(mismatched))
+	select {
+	case d := <-waiter.deliveries:
+		t.Fatalf("a reply for another command must not reach this waiter: %+v", d)
+	default:
+	}
+
+	bus.dispatchReply(ctx, string(matching))
+	result, err := bus.waitForReply(ctx, cmd, waiter)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.Equal(t, "expected-command", result.CommandID)
 	require.Equal(t, cluster.ClusterCommandStatusSucceeded, result.Status)
+
+	// The dispatcher never delivers a non-terminal reply: the waiter's
+	// channel stays empty (P1-9 — a waiting sender keeps waiting without it).
+	bus.unregisterPending("expected-command")
+	inProgress := &cluster.ClusterCommandResult{
+		CommandID: "expected-command",
+		Status:    cluster.ClusterCommandStatusInProgress,
+		IssuedAt:  time.Now(),
+	}
+	require.NoError(t, clusterhmac.SignResult(testClusterCommandBusKey, inProgress))
+	bus.registerPending("expected-command")
+	bus.dispatchReply(ctx, mustJSON(t, inProgress))
+	select {
+	case d := <-waiter.deliveries:
+		t.Fatalf("a non-terminal reply must not be delivered: %+v", d)
+	default:
+	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	data, err := json.Marshal(v)
+	require.NoError(t, err)
+	return string(data)
 }
 
 // TestClusterCommandBus_ReplyWaitTimesOutOnOnlyMismatchedReplies verifies the
-// reply wait ends at the command deadline when no matching reply arrives.
+// reply wait ends at the command deadline when no matching reply is ever
+// routed (the S1M-15 equivalent of the pre-dispatcher mismatch-only wait):
+// the mismatched reply is dropped by the dispatcher, the sender keeps
+// waiting, and the deadline resolves through the timeout path into
+// unknown_final_state with the timeout counter recorded.
 func TestClusterCommandBus_ReplyWaitTimesOutOnOnlyMismatchedReplies(t *testing.T) {
-	bus := &redisClusterCommandBus{
-		client:  redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"}),
-		hmacKey: testClusterCommandBusKey,
-		now:     time.Now,
-	}
+	redisCfg := requireCommandBusRedis(t)
+	bus := newTestClusterCommandBus(t, redisCfg, "node-a", "inc-a")
+	busMetrics := metrics.NewMetrics(prometheus.NewRegistry())
+	bus.SetMetrics(busMetrics)
+
 	cmd := &cluster.ClusterCommand{CommandID: "expected-command"}
+	waiter := bus.registerPending("expected-command")
+	defer bus.unregisterPending("expected-command")
 
 	mismatchedResult := &cluster.ClusterCommandResult{CommandID: "other-command", IssuedAt: time.Now()}
 	require.NoError(t, clusterhmac.SignResult(testClusterCommandBusKey, mismatchedResult))
-	mismatched, err := json.Marshal(mismatchedResult)
-	require.NoError(t, err)
-
-	replies := make(chan *redis.Message, 1)
-	replies <- &redis.Message{Payload: string(mismatched)}
-	close(replies)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 
-	_, err = bus.waitForReply(ctx, cmd, replies)
-	require.Error(t, err, "expected the reply wait to end with an error at the deadline")
+	bus.dispatchReply(ctx, mustJSON(t, mismatchedResult))
+	result, err := bus.waitForReply(ctx, cmd, waiter)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, cluster.ClusterCommandStatusUnknownFinalState, result.Status,
+		"with no matching reply routed, the deadline must resolve as unknown final state")
+	require.Equal(t, float64(1), testutil.ToFloat64(busMetrics.ClusterCommandTimeouts))
 }
 
 func TestClusterCommandBus_ResolveTimedOutCommandPrefersTerminalResult(t *testing.T) {
@@ -645,46 +697,56 @@ func TestClusterCommandBus_RecoversAfterConsumerGroupLoss(t *testing.T) {
 	require.NoError(t, sender.Shutdown(context.Background()))
 }
 
-// TestClusterCommandBus_DeadlineAndClosedReplyChannelYieldsUnknownFinalState
-// verifies P1-C5: when the command deadline fires at the exact moment the
-// reply channel closes (both select arms ready), the timeout resolution must
-// win and the caller observes UnknownFinalState — never a hard error.
-func TestClusterCommandBus_DeadlineAndClosedReplyChannelYieldsUnknownFinalState(t *testing.T) {
+// TestClusterCommandBus_DeadlineAndLostDeliveryYieldsUnknownFinalState
+// verifies P1-C5 (S1M-15 transfer): when the command deadline fires at the
+// exact moment the link-lost signal arrives on a closing delivery channel
+// (both select arms ready), the timeout resolution must win and the caller
+// observes UnknownFinalState — never a hard error.
+func TestClusterCommandBus_DeadlineAndLostDeliveryYieldsUnknownFinalState(t *testing.T) {
 	redisCfg := requireCommandBusRedis(t)
 
 	bus := newTestClusterCommandBus(t, redisCfg, "node-a", "inc-a")
 	cmd := testClusterCommand("deadline-race", "node-a", "inc-a")
 
+	waiter := bus.registerPending(cmd.CommandID)
+	defer bus.unregisterPending(cmd.CommandID)
+	close(waiter.deliveries)
+
 	expired, cancel := context.WithTimeout(context.Background(), -time.Millisecond)
 	defer cancel()
-	replies := make(chan *redis.Message)
-	close(replies)
 
-	result, err := bus.waitForReply(expired, cmd, replies)
+	result, err := bus.waitForReply(expired, cmd, waiter)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.Equal(t, cluster.ClusterCommandStatusUnknownFinalState, result.Status,
-		"an expired deadline with a simultaneously closed reply channel must resolve as unknown final state")
+		"an expired deadline with a simultaneously lost reply link must resolve as unknown final state")
 	require.Equal(t, "UNKNOWN_FINAL_STATE", result.ErrorCode)
 }
 
-// TestClusterCommandBus_ReplyChannelClosedWithoutDeadlineReturnsError verifies
-// the non-deadline counterpart of the P1-C5 race: a reply channel that closes
-// while the context is still live is still a hard error (the caller is not
-// inside a timeout).
-func TestClusterCommandBus_ReplyChannelClosedWithoutDeadlineReturnsError(t *testing.T) {
-	bus := &redisClusterCommandBus{}
-	cmd := &cluster.ClusterCommand{CommandID: "closed-without-deadline"}
+// TestClusterCommandBus_LinkLostWithoutDeadlineYieldsUnknownFinalState
+// verifies the non-deadline counterpart of the P1-C5 race under the S1M-15
+// reply link: a link-lost signal while the command context is still live
+// resolves through the stored terminal state (none here) into
+// unknown_final_state — the transport-failure semantics of the per-command
+// reply channel close this link replaced, without hanging the sender.
+func TestClusterCommandBus_LinkLostWithoutDeadlineYieldsUnknownFinalState(t *testing.T) {
+	redisCfg := requireCommandBusRedis(t)
+	bus := newTestClusterCommandBus(t, redisCfg, "node-a", "inc-a")
 
-	replies := make(chan *redis.Message)
-	close(replies)
+	cmd := testClusterCommand("link-lost-live-ctx", "node-a", "inc-a")
+	waiter := bus.registerPending(cmd.CommandID)
+	defer bus.unregisterPending(cmd.CommandID)
+	bus.resolvePendingLinkLost()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	_, err := bus.waitForReply(ctx, cmd, replies)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "reply channel closed")
+	result, err := bus.waitForReply(ctx, cmd, waiter)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, cluster.ClusterCommandStatusUnknownFinalState, result.Status,
+		"a lost reply link with a live context must still resolve as unknown final state")
+	require.Equal(t, "UNKNOWN_FINAL_STATE", result.ErrorCode)
 }
 
 // TestClusterCommandBus_SendCommandFailsFastWhenTargetNotAlive verifies
@@ -920,11 +982,19 @@ func TestClusterCommandBus_RoundTripResultIsSigned(t *testing.T) {
 	require.NoError(t, clusterhmac.VerifyResult(testClusterCommandBusKey, result, time.Now()))
 }
 
-// waitForReply must skip forged replies (unsigned or badly signed) and accept
-// the properly signed one that arrives after them.
+// TestClusterCommandBus_ForgedRepliesAreSkipped pins the dispatcher-side HMAC
+// gate (S1M-15 transfer of the per-command wait loop's gate): forged replies
+// (unsigned or badly signed) are recorded and dropped, and the properly
+// signed one that arrives after them is the only delivery.
 func TestClusterCommandBus_ForgedRepliesAreSkipped(t *testing.T) {
-	bus := &redisClusterCommandBus{hmacKey: testClusterCommandBusKey, now: time.Now}
+	redisCfg := requireCommandBusRedis(t)
+	bus := newTestClusterCommandBus(t, redisCfg, "node-a", "inc-a")
+	busMetrics := metrics.NewMetrics(prometheus.NewRegistry())
+	bus.SetMetrics(busMetrics)
 	cmd := &cluster.ClusterCommand{CommandID: "victim"}
+
+	waiter := bus.registerPending("victim")
+	defer bus.unregisterPending("victim")
 
 	unsigned, err := json.Marshal(&cluster.ClusterCommandResult{
 		CommandID: "victim",
@@ -948,36 +1018,49 @@ func TestClusterCommandBus_ForgedRepliesAreSkipped(t *testing.T) {
 	genuinePayload, err := json.Marshal(genuine)
 	require.NoError(t, err)
 
-	replies := make(chan *redis.Message, 3)
-	replies <- &redis.Message{Payload: string(unsigned)}
-	replies <- &redis.Message{Payload: string(badMAC)}
-	replies <- &redis.Message{Payload: string(genuinePayload)}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	result, err := bus.waitForReply(ctx, cmd, replies)
+	bus.dispatchReply(ctx, string(unsigned))
+	bus.dispatchReply(ctx, string(badMAC))
+	select {
+	case d := <-waiter.deliveries:
+		t.Fatalf("a forged reply must never be delivered: %+v", d)
+	default:
+	}
+	bus.dispatchReply(ctx, string(genuinePayload))
+	result, err := bus.waitForReply(ctx, cmd, waiter)
 	require.NoError(t, err)
 	require.Equal(t, genuine.Signature, result.Signature, "the signed reply must win over the forged ones")
 	require.Equal(t, cluster.ClusterCommandStatusSucceeded, result.Status)
+	require.EqualValues(t, 2, testutil.ToFloat64(busMetrics.ClusterCommandHMACRejects.WithLabelValues("missing"))+
+		testutil.ToFloat64(busMetrics.ClusterCommandHMACRejects.WithLabelValues("bad")))
 }
 
-// When every reply is forged, the wait ends at the deadline with
-// unknown_final_state — a forged succeeded is never returned.
+// When every reply is forged, nothing is ever delivered and the wait ends at
+// the deadline with unknown_final_state — a forged succeeded is never
+// returned.
 func TestClusterCommandBus_ForgedReplyTimeoutYieldsUnknownFinalState(t *testing.T) {
 	redisCfg := requireCommandBusRedis(t)
 	bus := newTestClusterCommandBus(t, redisCfg, "node-a", "inc-a")
+
+	waiter := bus.registerPending("victim-timeout")
+	defer bus.unregisterPending("victim-timeout")
 
 	forged, err := json.Marshal(&cluster.ClusterCommandResult{
 		CommandID: "victim-timeout",
 		Status:    cluster.ClusterCommandStatusSucceeded,
 	})
 	require.NoError(t, err)
-	replies := make(chan *redis.Message, 1)
-	replies <- &redis.Message{Payload: string(forged)}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	result, err := bus.waitForReply(ctx, &cluster.ClusterCommand{CommandID: "victim-timeout"}, replies)
+	bus.dispatchReply(ctx, string(forged))
+	select {
+	case d := <-waiter.deliveries:
+		t.Fatalf("a forged reply must never be delivered: %+v", d)
+	default:
+	}
+	result, err := bus.waitForReply(ctx, &cluster.ClusterCommand{CommandID: "victim-timeout"}, waiter)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.Equal(t, cluster.ClusterCommandStatusUnknownFinalState, result.Status,
@@ -1265,21 +1348,191 @@ func TestClusterCommandBus_RedeliversPendingAfterCrash(t *testing.T) {
 	require.EqualValues(t, 1, handledCount.Load(), "handler business logic must run at most once")
 }
 
-// TestClusterCommandBus_NoRequestPubSubSubscription verifies KD-K31: a
-// started bus holds no Pub/Sub subscription for cluster command requests —
-// requests use the stream, and reply subscriptions are per-command and
-// short-lived.
-func TestClusterCommandBus_NoRequestPubSubSubscription(t *testing.T) {
+// TestClusterCommandBus_HoldsOnlyItsStableReplySubscription verifies the
+// S1M-15 reply model (transfer of the pre-S1M-15
+// TestClusterCommandBus_NoRequestPubSubSubscription, whose per-command
+// short-lived reply subscriptions this change replaced): a started bus holds
+// exactly ONE Pub/Sub subscription — its own stable reply channel
+// (reply:{incarnation}); requests still use the inbox stream, never Pub/Sub.
+func TestClusterCommandBus_HoldsOnlyItsStableReplySubscription(t *testing.T) {
 	redisCfg := requireCommandBusRedis(t)
 	ctx := context.Background()
 
 	receiver := newTestClusterCommandBus(t, redisCfg, "node-a", "inc-a")
 	receiver.start(t, ctx)
 
-	channels, err := receiver.client.PubSubChannels(ctx, clusterCommandReplyPrefix+"*").Result()
-	require.NoError(t, err)
-	require.Empty(t, channels,
-		"a started bus must not hold any cluster command Pub/Sub subscription")
+	require.Eventually(t, func() bool {
+		channels, err := receiver.client.PubSubChannels(ctx, clusterCommandReplyPrefix+"*").Result()
+		return err == nil && len(channels) == 1 && channels[0] == receiver.replyChannel()
+	}, 2*time.Second, 10*time.Millisecond,
+		"a started bus must hold exactly its own stable reply subscription")
+}
+
+// TestClusterCommandBus_ReplyChannelMetadataIsStablePerSender pins the
+// S1M-15 wire contract: SendCommand stamps cmd.Metadata[reply_channel] with
+// the sender's stable channel (prefix + its incarnation) — the same value on
+// every command, so the replying side's PUBLISH target is per-node, not
+// per-command UUID.
+func TestClusterCommandBus_ReplyChannelMetadataIsStablePerSender(t *testing.T) {
+	redisCfg := requireCommandBusRedis(t)
+	ctx := context.Background()
+
+	receiver := newTestClusterCommandBus(t, redisCfg, "node-a", "inc-a")
+	sender := newTestClusterCommandBus(t, redisCfg, "node-b", "inc-b")
+
+	var replyChannels struct {
+		mu       sync.Mutex
+		observed []string
+	}
+	receiver.SetHandler(func(_ context.Context, cmd *cluster.ClusterCommand) (*cluster.ClusterCommandResult, error) {
+		replyChannels.mu.Lock()
+		replyChannels.observed = append(replyChannels.observed, cmd.Metadata[clusterCommandReplyKey])
+		replyChannels.mu.Unlock()
+		return &cluster.ClusterCommandResult{Status: cluster.ClusterCommandStatusSucceeded}, nil
+	})
+	receiver.start(t, ctx)
+
+	for _, id := range []string{"stable-reply-1", "stable-reply-2"} {
+		result, err := sender.SendCommand(ctx, testClusterCommand(id, "node-a", "inc-a"))
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.Equal(t, cluster.ClusterCommandStatusSucceeded, result.Status)
+	}
+
+	replyChannels.mu.Lock()
+	defer replyChannels.mu.Unlock()
+	require.Len(t, replyChannels.observed, 2)
+	require.Equal(t, sender.replyChannel(), replyChannels.observed[0],
+		"the reply channel must be the sender's stable channel")
+	require.Equal(t, sender.replyChannel(), replyChannels.observed[1],
+		"every command from one sender must carry the SAME stable reply channel")
+	require.Equal(t, clusterCommandReplyPrefix+"inc-b", replyChannels.observed[0],
+		"the stable channel is the reply prefix + the sender's incarnation")
+}
+
+// TestClusterCommandBus_ConcurrentCommandsRouteTheirOwnResults verifies the
+// dispatcher under parallelism: N concurrent SendCommand callers each get
+// the terminal result of their OWN command (command_id routing through the
+// pending table, design §3.3:290-292).
+func TestClusterCommandBus_ConcurrentCommandsRouteTheirOwnResults(t *testing.T) {
+	redisCfg := requireCommandBusRedis(t)
+	ctx := context.Background()
+
+	receiver := newTestClusterCommandBus(t, redisCfg, "node-a", "inc-a")
+	sender := newTestClusterCommandBus(t, redisCfg, "node-b", "inc-b")
+
+	receiver.SetHandler(func(_ context.Context, cmd *cluster.ClusterCommand) (*cluster.ClusterCommandResult, error) {
+		return &cluster.ClusterCommandResult{
+			Status:   cluster.ClusterCommandStatusSucceeded,
+			Metadata: map[string]string{"echo": cmd.SessionID},
+		}, nil
+	})
+	receiver.start(t, ctx)
+
+	const n = 8
+	results := make([]*cluster.ClusterCommandResult, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i], errs[i] = sender.SendCommand(ctx, testClusterCommand(fmt.Sprintf("concurrent-%d", i), "node-a", "inc-a"))
+		}(i)
+	}
+	wg.Wait()
+
+	for i := 0; i < n; i++ {
+		require.NoError(t, errs[i], "command %d must succeed", i)
+		require.NotNil(t, results[i])
+		require.Equal(t, cluster.ClusterCommandStatusSucceeded, results[i].Status)
+		require.Equal(t, "sess-concurrent-"+strconv.Itoa(i), results[i].Metadata["echo"],
+			"command %d must receive its own result, not another command's", i)
+	}
+}
+
+// TestClusterCommandBus_LinkLostResolvesPendingCommands verifies the S1M-15
+// disconnect semantics (design §3.3:290-292): when the stable reply link
+// breaks, every in-flight command resolves immediately through the stored
+// terminal state — unknown_final_state when none was persisted — instead of
+// hanging until the command deadline.
+func TestClusterCommandBus_LinkLostResolvesPendingCommands(t *testing.T) {
+	redisCfg := requireCommandBusRedis(t)
+	ctx := context.Background()
+
+	sender := newTestClusterCommandBus(t, redisCfg, "node-b", "inc-b")
+	senderMetrics := metrics.NewMetrics(prometheus.NewRegistry())
+	sender.SetMetrics(senderMetrics)
+	// A live target lease so the send passes the alive pre-check, but no
+	// receiver: nothing will ever publish a reply for this command.
+	registerTestNodeLease(t, sender.redisClusterCommandBus, "node-a", "inc-a")
+
+	resultCh := make(chan *cluster.ClusterCommandResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		result, err := sender.SendCommand(ctx, testClusterCommand("link-lost-inflight", "node-a", "inc-a"))
+		resultCh <- result
+		errCh <- err
+	}()
+
+	// Wait until the command is registered in the pending table, then break
+	// the reply link (the client stays open, so the resolution can read the
+	// stored state).
+	require.Eventually(t, func() bool {
+		sender.pendingMu.Lock()
+		defer sender.pendingMu.Unlock()
+		return len(sender.pending) == 1
+	}, 2*time.Second, 10*time.Millisecond, "the command must be pending before the link breaks")
+
+	sender.stopReplyLink()
+
+	select {
+	case err := <-errCh:
+		require.NoError(t, err)
+		result := <-resultCh
+		require.NotNil(t, result)
+		require.Equal(t, cluster.ClusterCommandStatusUnknownFinalState, result.Status,
+			"a link break with no stored terminal state must resolve as unknown_final_state")
+		require.Equal(t, "UNKNOWN_FINAL_STATE", result.ErrorCode)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the in-flight command must resolve when the reply link breaks, not hang")
+	}
+	require.Equal(t, float64(1), testutil.ToFloat64(senderMetrics.ClusterCommandUnknownFinalState))
+}
+
+// TestClusterCommandBus_ShutdownTerminatesPendingCommands verifies the
+// lifecycle contract (design §3.3:290-292): a bus Shutdown resolves in-flight
+// commands instead of leaving their senders blocked — the exact final state
+// may race the client close (unknown_final_state or a transport error), but
+// the sender must never hang.
+func TestClusterCommandBus_ShutdownTerminatesPendingCommands(t *testing.T) {
+	redisCfg := requireCommandBusRedis(t)
+	ctx := context.Background()
+
+	sender := newTestClusterCommandBus(t, redisCfg, "node-b", "inc-b")
+	registerTestNodeLease(t, sender.redisClusterCommandBus, "node-a", "inc-a")
+
+	resultCh := make(chan *cluster.ClusterCommandResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		result, err := sender.SendCommand(ctx, testClusterCommand("shutdown-inflight", "node-a", "inc-a"))
+		resultCh <- result
+		errCh <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		sender.pendingMu.Lock()
+		defer sender.pendingMu.Unlock()
+		return len(sender.pending) == 1
+	}, 2*time.Second, 10*time.Millisecond, "the command must be pending before shutdown")
+
+	require.NoError(t, sender.Shutdown(context.Background()))
+
+	select {
+	case <-resultCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown must resolve in-flight commands, not leave senders blocked")
+	}
 }
 
 // TestClusterCommandBus_StateKeyResultsAreVerified pins the P1-8 fix: the

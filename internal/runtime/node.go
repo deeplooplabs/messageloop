@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -38,11 +39,16 @@ type Node struct {
 	subLocks         [numSubLocks]sync.Mutex
 	proxy            *proxy.Router
 	heartbeatManager *HeartbeatManager
-	rpcTimeout       time.Duration
-	limits           config.Limits
-	metrics          *Metrics
-	surveys          map[string]*Survey
-	surveyMu         sync.RWMutex
+	// draining is the S1M-15 readiness bit (design §3.3 排空 step 1): set by
+	// BeginDrain before the listeners close, read by HealthHandler (503
+	// "draining") so load balancers stop routing to this node while the
+	// drain sequence runs. No other health semantics change.
+	draining   atomic.Bool
+	rpcTimeout time.Duration
+	limits     config.Limits
+	metrics    *Metrics
+	surveys    map[string]*Survey
+	surveyMu   sync.RWMutex
 	// batcher merges high-occupancy channels' publications into one frame
 	// per flush window (server.broadcast). nil = disabled: the broker
 	// handler calls the hub fan-out directly, byte-identical to the
@@ -416,9 +422,13 @@ func (n *Node) Shutdown() {
 	}
 
 	// Signal the disconnect code to indicate server-initiated shutdown.
+	// S1M-15 (design §3.3 排空): the drain path never uses 3503 — that code
+	// stays reserved for the Server API's explicit disconnect; every
+	// shutdown-driven close is 3516 (DisconnectServerDraining), optionally
+	// preceded by the Redirect{DRAIN} the OnPreStop sequence already sent.
 	done := make(chan struct{})
 	go func() {
-		n.hub.DrainAll(DisconnectForceNoReconnect)
+		n.hub.DrainAll(DisconnectServerDraining)
 		close(done)
 	}()
 
@@ -461,6 +471,94 @@ func (n *Node) Shutdown() {
 // SetCluster sets the cluster control-plane coordinator for this node.
 func (n *Node) SetCluster(runtime *Cluster) {
 	n.cluster = runtime
+}
+
+// --- S1M-15 drain protocol (design §3.3:304-313) ---
+
+// drainSendWorkers bounds the concurrent per-session Redirect+close sends of
+// DrainSessions, mirroring the bounded pool of Hub.DrainAll.
+const drainSendWorkers = 64
+
+// drainCloseGrace is the extra wait after drain_window before the fallback
+// DrainAll fires (design §3.3 step 3: "等待 drain_window + 5 s 让连接关闭").
+// Variable so tests can shorten it; the documented production default is the
+// config package's ShutdownDrainCloseGrace (5s).
+var drainCloseGrace = config.ShutdownDrainCloseGrace
+
+// BeginDrain flips the readiness bit to 0 (S1M-15 drain step 1): HealthHandler
+// answers 503 "draining" from this point so load balancers stop routing new
+// traffic while the drain sequence runs. No other health semantics change.
+func (n *Node) BeginDrain() {
+	n.draining.Store(true)
+}
+
+// Draining reports whether the node entered the drain sequence.
+func (n *Node) Draining() bool {
+	return n.draining.Load()
+}
+
+// DrainSessions runs steps 2 and 3 of the fixed S1M-15 drain order for every
+// current session:
+//
+//  2. send Redirect{DRAIN, retry_after_ms drawn uniformly in
+//     [0, drain_window)} and close the session with 3516 (DisconnectServerDraining)
+//     — the Redirect frame always goes out first; each session draws its own
+//     value and the server does no stagger of its own (the reconnect jitter
+//     is entirely the client's retry_after job, design §3.3:310).
+//  3. wait drain_window plus the close grace so clients have time to
+//     observe the guidance and leave, then run the bounded DrainAll fallback
+//     with 3516 for anything still attached (DrainAll itself is unchanged,
+//     S1M-04).
+//
+// This method does NOT flip readiness and does not touch the cluster: step 1
+// (BeginDrain + listener close) and step 4 (the existing Shutdown flow) stay
+// with the caller — cmd/server's OnPreStop sequences all four.
+func (n *Node) DrainSessions(drainWindow time.Duration) {
+	sessions := n.hub.Sessions()
+	windowMs := drainWindow.Milliseconds()
+	if windowMs < 0 {
+		windowMs = 0
+	}
+
+	var redirected atomic.Int64
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, drainSendWorkers)
+	for _, c := range sessions {
+		if c == nil {
+			continue
+		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(c *Session) {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			// Per-session uniform draw in [0, drain_window): the millisecond
+			// truncation matches the wire field's unit; 0 is a valid draw.
+			var retryAfter time.Duration
+			if windowMs > 0 {
+				retryAfter = time.Duration(rand.Int64N(windowMs)) * time.Millisecond
+			}
+			err := wire.SendDrainRedirect(func(msg *clientpb.OutboundMessage) error {
+				return c.Send(context.Background(), msg)
+			}, "", retryAfter)
+			if err == nil {
+				redirected.Add(1)
+			}
+			_ = c.Close(DisconnectServerDraining)
+		}(c)
+	}
+	wg.Wait()
+	if n.metrics != nil && redirected.Load() > 0 {
+		n.metrics.RedirectsSent.WithLabelValues("drain").Add(float64(redirected.Load()))
+	}
+
+	// Step 3: the drain window plus the close grace before the fallback.
+	timer := time.NewTimer(drainWindow + drainCloseGrace)
+	defer timer.Stop()
+	<-timer.C
+	n.hub.DrainAll(DisconnectServerDraining)
 }
 
 // SetHealthCheck registers a connectivity probe (e.g. a Redis ping) invoked
@@ -1008,6 +1106,14 @@ func (n *Node) SetupProxy(cfgs []*proxy.ProxyConfig, resolver *registry.Resolver
 		p, err := n.createProxy(cfg, resolver)
 		if err != nil {
 			return fmt.Errorf("failed to create proxy %s: %w", cfg.Name, err)
+		}
+		// S1M-15 (design §3.3:326): the optional auth result cache wraps any
+		// backend type. Only successes are cached, keyed by sha256(token),
+		// single-flight merged, LRU bounded; ttl 0 (the default) leaves the
+		// proxy untouched. The decorator forwards SetMetrics to the wrapped
+		// proxy, so the wiring below keeps working through the wrapper.
+		if cfg.AuthCacheTTL > 0 {
+			p = proxy.NewAuthCacheProxy(p, cfg.AuthCacheTTL, n.metrics)
 		}
 		// Wire the shared metrics into proxies that accept them — the same
 		// optional-interface injection the broker and the command bus use
