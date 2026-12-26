@@ -25,11 +25,16 @@ config.yaml
 config-node*.yaml
 .env
 
-# Not needed to build cmd/server
+# Not needed to build cmd/server. The SDK modules are not compiled into the
+# image either, but the root module's graph resolves them through its
+# replace directives (sdks/go since S1M-07, via cmd/loadgen's require), so
+# their manifests stay in the context for the manifest COPY + go mod download.
 _examples
 docs
 sdks/ts
-sdks/go
+sdks/go/*
+!sdks/go/go.mod
+!sdks/go/go.sum
 
 # Deployment assets themselves
 Dockerfile

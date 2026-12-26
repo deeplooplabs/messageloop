@@ -11,10 +11,12 @@ FROM golang:${GO_VERSION} AS builder
 WORKDIR /src
 
 # Copy the module manifests first so dependency download stays cached across
-# source changes. The ./protocol module is pulled in through the replace
-# directive in go.mod.
+# source changes. The ./protocol and ./sdks/go modules are pulled in through
+# the replace directives in go.mod (the SDK module since S1M-07: cmd/loadgen
+# imports it, so the root module graph always resolves it).
 COPY go.mod go.sum ./
 COPY protocol/go.mod protocol/go.sum ./protocol/
+COPY sdks/go/go.mod sdks/go/go.sum ./sdks/go/
 RUN --mount=type=cache,target=/go/pkg/mod \
     go mod download
 
