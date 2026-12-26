@@ -73,6 +73,13 @@ type Options struct {
 	ReconnectBackoffFactor float64
 	// ReconnectMaxAttempts is the maximum number of reconnect attempts (0 = unlimited).
 	ReconnectMaxAttempts int
+	// AllowRedirect lets the client act on the server's Redirect envelopes
+	// (S1M-06): when true (the default) a reconnect after a Redirect waits at
+	// least retry_after_ms and, when the Redirect carries an endpoint with the
+	// same scheme as the current connection, dials that endpoint once before
+	// returning to the original address. When false the retry_after delay is
+	// still honored but the endpoint is ignored.
+	AllowRedirect bool
 
 	// TLSConfig is the TLS configuration used by DialQUIC, DialKCP and
 	// DialGRPC. QUIC requires TLS 1.3; leave nil to use a default config
@@ -110,6 +117,7 @@ func defaultOptions() *Options {
 		ReconnectMaxDelay:      30 * time.Second,
 		ReconnectBackoffFactor: 2.0,
 		ReconnectMaxAttempts:   0,
+		AllowRedirect:          true,
 	}
 }
 
@@ -204,6 +212,15 @@ func WithReconnectBackoff(initial, max time.Duration, factor float64) Option {
 func WithReconnectMaxAttempts(max int) Option {
 	return func(o *Options) {
 		o.ReconnectMaxAttempts = max
+	}
+}
+
+// WithAllowRedirect controls whether the client follows Redirect endpoint
+// suggestions (S1M-06). The default is true; passing false keeps the
+// retry_after delay but ignores the Redirect endpoint.
+func WithAllowRedirect(enabled bool) Option {
+	return func(o *Options) {
+		o.AllowRedirect = enabled
 	}
 }
 

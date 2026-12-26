@@ -21,6 +21,15 @@ const (
 	// DisconnectUnsupportedVersion means the protocol generation is not
 	// supported: reconnecting in place cannot help, the SDK must be upgraded.
 	DisconnectUnsupportedVersion = 3514
+	// DisconnectServerBusy means admission control rejected the connect. The
+	// SDK reconnects; when the server sent a Redirect envelope before closing,
+	// it waits per that Redirect's retry_after_ms first.
+	DisconnectServerBusy = 3515
+	// DisconnectServerDraining means the server is draining for shutdown or the
+	// session belongs to another cell. The SDK reconnects; when the server sent
+	// a Redirect envelope before closing, it waits per that Redirect's
+	// retry_after_ms first.
+	DisconnectServerDraining = 3516
 )
 
 // DisconnectError is a typed disconnect error signaled by the server. The
@@ -29,7 +38,7 @@ const (
 // DISCONNECT_ERROR envelope metadata and the SDK maps it back to this type so
 // both transports surface the same error.
 type DisconnectError struct {
-	// Code is the numeric disconnect code (3000, 3500-3514).
+	// Code is the numeric disconnect code (3000, 3500-3516).
 	Code uint32
 	// Reason is a short human-readable description of the disconnect.
 	Reason string

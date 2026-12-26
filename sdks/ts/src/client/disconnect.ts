@@ -5,6 +5,10 @@
 export const DISCONNECT_INVALID_TOKEN = 3500;
 export const DISCONNECT_FORCE_NO_RECONNECT = 3503;
 export const DISCONNECT_UNSUPPORTED_VERSION = 3514;
+/** Admission control rejected the connect; follow a preceding Redirect's retry_after_ms. */
+export const DISCONNECT_SERVER_BUSY = 3515;
+/** Server draining for shutdown or wrong cell; follow a preceding Redirect's retry_after_ms. */
+export const DISCONNECT_SERVER_DRAINING = 3516;
 
 /**
  * A server-signalled disconnect, carrying the numeric code from the WebSocket
@@ -17,7 +21,7 @@ export const DISCONNECT_UNSUPPORTED_VERSION = 3514;
  * `onClose` listeners.
  */
 export class DisconnectError extends Error {
-  /** Numeric disconnect code: 3000, 3500-3514 (0 = no server verdict). */
+  /** Numeric disconnect code: 3000, 3500-3516 (0 = no server verdict). */
   readonly code: number;
   /** Server-provided reason, empty when the close frame carried none. */
   readonly reason: string;

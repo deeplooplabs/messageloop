@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -260,6 +262,20 @@ type client struct {
 	// (3503 do-not-reconnect, 3514 upgrade required, 3500 resume rejected)
 	// can read it. Guarded by mu.
 	lastDisconnect *DisconnectError
+
+	// redirect holds the most recent Redirect envelope guidance (S1M-06): the
+	// endpoint suggestion, the mandated minimum reconnect delay and the
+	// reason (recorded only — the SDK never branches on it). It is not an
+	// error and does not change the connection state; the coded disconnect
+	// that follows drives the normal reconnect flow. Consumed by the next
+	// reconnect attempt and also cleared on any successful connection.
+	// Guarded by mu.
+	redirect *clientpb.Redirect
+	// cellID is the identifier of the cell serving the current session, from
+	// Connected.cell_id (S1M-06). It is echoed back on resume Connects only —
+	// the SDK never interprets it (WRONG_CELL routing is server-side, S1M-19).
+	// Guarded by mu.
+	cellID string
 }
 
 // Dial creates a new WebSocket client connecting to the specified URL.
@@ -386,6 +402,117 @@ func (c *client) dialTransport() (transport, error) {
 		return newGRPCTransport(c.ctx, c.dialAddr, grpcDialOptions(c.opts))
 	}
 	return nil, fmt.Errorf("no dial address configured")
+}
+
+// dialEndpoint dials a transport for a reconnect, targeting the Redirect
+// endpoint instead of the original address when following is permitted
+// (S1M-06). The original addresses are never overwritten, so the next
+// reconnect returns to them automatically. An empty endpoint — or a Redirect
+// that must not be followed — dials the originals exactly like Connect does.
+func (c *client) dialEndpoint(endpoint string) (transport, error) {
+	if target := c.redirectedDialAddress(endpoint); target != "" {
+		return c.dialAddress(target)
+	}
+	return c.dialTransport()
+}
+
+// redirectedDialAddress reports which address a reconnect dial should target:
+// the Redirect endpoint when following is allowed — allow_redirect on, the
+// endpoint non-empty, and its scheme equal to the current connection's
+// (ws↔ws, wss↔wss, grpc↔grpc) — or "" to keep the original address. A
+// scheme-mismatched endpoint is ignored the same as allowRedirect=false.
+func (c *client) redirectedDialAddress(endpoint string) string {
+	if endpoint == "" || !c.opts.AllowRedirect {
+		return ""
+	}
+	if scheme := addrScheme(endpoint); scheme == "" || scheme != c.transportScheme() {
+		return ""
+	}
+	return endpoint
+}
+
+// dialAddress builds a transport to an explicit address (a Redirect
+// endpoint), choosing the transport from the address's scheme while reusing
+// the client's own dial options (encoding, timeouts, TLS, FEC shards). Like
+// dialTransport it honors the newTransport override (tests).
+func (c *client) dialAddress(addr string) (transport, error) {
+	if c.newTransport != nil {
+		return c.newTransport()
+	}
+	switch addrScheme(addr) {
+	case "ws", "wss":
+		return newWSTransport(addr, c.opts.Encoding, c.opts.DialTimeout)
+	case "quic":
+		return newQUICTransport(c.ctx, addr, c.opts.Encoding, c.opts.DialTimeout, quicTLSConfig(c.opts))
+	case "kcp":
+		return newKCPTransport(c.ctx, addr, c.opts.Encoding, c.opts.DialTimeout, quicTLSConfig(c.opts), c.kcpDataShards, c.kcpParityShards)
+	case "grpc":
+		return newGRPCTransport(c.ctx, addr, grpcDialOptions(c.opts))
+	default:
+		return nil, fmt.Errorf("unsupported redirect endpoint address %q", addr)
+	}
+}
+
+// transportScheme reports the scheme of the address the client currently
+// dials, mirroring dialTransport's precedence (WebSocket URL, then QUIC, KCP
+// and gRPC addresses). QUIC and KCP dials take their scheme from the dial
+// kind, not the address text: their addresses are bare host:port, which
+// classifies as gRPC, and a bare Redirect endpoint must not steer them.
+func (c *client) transportScheme() string {
+	switch {
+	case c.dialURL != "":
+		return addrScheme(c.dialURL)
+	case c.dialQUIC != "":
+		return "quic"
+	case c.dialKCP != "":
+		return "kcp"
+	case c.dialAddr != "":
+		return addrScheme(c.dialAddr)
+	default:
+		return ""
+	}
+}
+
+// addrScheme classifies a dial address into a transport scheme: "ws"/"wss"
+// for WebSocket URLs (http/https accepted as aliases), "quic"/"kcp"/"grpc"
+// for explicit scheme prefixes, and "grpc" for a bare host:port — the form
+// gRPC addresses use. A bare endpoint therefore only ever follows a gRPC
+// connection; a QUIC/KCP server endpoint must carry an explicit scheme to be
+// followed. "" means the address is not classifiable and is never followed.
+func addrScheme(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return ""
+	}
+	if !strings.Contains(addr, "://") {
+		return "grpc"
+	}
+	u, err := url.Parse(addr)
+	if err != nil {
+		return ""
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "ws", "wss", "grpc", "quic", "kcp":
+		return strings.ToLower(u.Scheme)
+	case "http":
+		return "ws"
+	case "https":
+		return "wss"
+	default:
+		return ""
+	}
+}
+
+// synthesizeReconnectDelay merges the full-jitter delay with the most recent
+// Redirect's retry_after_ms (S1M-06): delay = max(jitter, retry_after) when a
+// Redirect is pending, the plain jitter otherwise. The result is deliberately
+// not capped by ReconnectMaxDelay — retry_after is a server instruction and
+// outranks the client's own backoff ceiling.
+func synthesizeReconnectDelay(jitter, retryAfter time.Duration, hasRedirect bool) time.Duration {
+	if hasRedirect && retryAfter > jitter {
+		return retryAfter
+	}
+	return jitter
 }
 
 // newClient creates a new client with the given transport.
@@ -524,8 +651,16 @@ func (c *client) buildConnectMessage(resume bool) *clientpb.InboundMessage {
 	c.mu.RLock()
 	sessionID := c.sessionID
 	epoch := c.epoch
+	cellID := c.cellID
 	c.mu.RUnlock()
 	connectMsg.GetConnect().SessionId = sessionID
+	// Echo the serving cell back when resuming (S1M-06): Connect.cell_id
+	// carries the recorded Connected.cell_id so the server can route the
+	// resume to the right cell. Fresh sessions (no session ID) never carry
+	// one; the SDK only echoes, never interprets.
+	if sessionID != "" {
+		connectMsg.GetConnect().CellId = cellID
+	}
 	connectMsg.GetConnect().Subscriptions = c.resumeSubscriptions(epoch)
 	return connectMsg
 }
@@ -615,6 +750,12 @@ func (c *client) handleMessage(msg *clientpb.OutboundMessage, gen uint64) {
 	switch env := msg.GetEnvelope().(type) {
 	case *clientpb.OutboundMessage_Connected:
 		c.handleConnected(env.Connected, gen)
+
+	case *clientpb.OutboundMessage_Redirect:
+		// Migration guidance ahead of a coded disconnect (S1M-06): record it
+		// for the upcoming reconnect without treating it as an error or
+		// touching the connection state.
+		c.handleRedirect(env.Redirect)
 
 	case *clientpb.OutboundMessage_Error:
 		// If the error references a pending RPC request, a pending
@@ -718,9 +859,15 @@ func (c *client) handleConnected(connected *clientpb.Connected, gen uint64) {
 
 	c.sessionID = connected.GetSessionId()
 	c.epoch = connected.GetStreamEpoch()
+	// Record the serving cell (S1M-06) so resume Connects echo it back in
+	// Connect.cell_id. The SDK only echoes the value, never interprets it.
+	c.cellID = connected.GetCellId()
 	// A live connection is the new baseline: a disconnect verdict from the
-	// previous connection must not decide the next reconnection episode.
+	// previous connection must not decide the next reconnection episode, and
+	// any pending Redirect guidance was meant for the reconnect that just
+	// succeeded — clear it all.
 	c.lastDisconnect = nil
+	c.redirect = nil
 
 	// Signal that the connection is established. Closing the channel under
 	// the same lock as Close() serializes the two: Close() closes and nils
@@ -2305,6 +2452,37 @@ func (c *client) dropResumeSession() {
 	c.mu.Unlock()
 }
 
+// handleRedirect records a Redirect envelope's guidance (S1M-06). The
+// envelope is not an error and does not change the connection state: the
+// server follows it with a coded disconnect (3515/3516) whose Error frame or
+// close drives the existing reconnect flow, and this record only supplies
+// that reconnect's delay and dial parameters. When no disconnect follows
+// (abnormal ordering) the record is kept until the next reconnect consumes
+// it; a successful connection clears it.
+func (c *client) handleRedirect(r *clientpb.Redirect) {
+	if r == nil {
+		return
+	}
+	c.mu.Lock()
+	c.redirect = r
+	c.mu.Unlock()
+}
+
+// takeRedirect consumes the pending Redirect guidance, if any: it applies to
+// exactly one reconnect attempt (the next one) and is cleared on use. The
+// reason is carried in the record but deliberately unused — the SDK does not
+// branch on RedirectReason.
+func (c *client) takeRedirect() (endpoint string, retryAfter time.Duration, ok bool) {
+	c.mu.Lock()
+	r := c.redirect
+	c.redirect = nil
+	c.mu.Unlock()
+	if r == nil {
+		return "", 0, false
+	}
+	return r.GetEndpoint(), time.Duration(r.GetRetryAfterMs()) * time.Millisecond, true
+}
+
 // reconnectLoop attempts to reconnect with exponential backoff.
 func (c *client) reconnectLoop() {
 	if !c.reconnecting.CompareAndSwap(false, true) {
@@ -2359,12 +2537,24 @@ func (c *client) reconnectLoop() {
 		// node failure or rolling publish no longer share one rhythm
 		// (design 2026-12-26 §2.1 #4). attempt is 1-based, the function's n
 		// counts from 0.
-		delay := jitteredDelay(
-			c.opts.ReconnectInitialDelay,
-			c.opts.ReconnectBackoffFactor,
-			attempt-1,
-			c.opts.ReconnectMaxDelay,
-			rand.Float64(),
+		//
+		// A pending Redirect (S1M-06) is consumed once, here: its
+		// retry_after_ms raises the delay above the jittered value —
+		// deliberately not capped by ReconnectMaxDelay, because a server
+		// instruction outranks the client's own backoff ceiling — and its
+		// endpoint steers this one dial (reconnect hands it to dialEndpoint).
+		// Without a Redirect the delay is the unchanged full-jitter value.
+		redirectEndpoint, retryAfter, hasRedirect := c.takeRedirect()
+		delay := synthesizeReconnectDelay(
+			jitteredDelay(
+				c.opts.ReconnectInitialDelay,
+				c.opts.ReconnectBackoffFactor,
+				attempt-1,
+				c.opts.ReconnectMaxDelay,
+				rand.Float64(),
+			),
+			retryAfter,
+			hasRedirect,
 		)
 		select {
 		case <-c.ctx.Done():
@@ -2373,7 +2563,7 @@ func (c *client) reconnectLoop() {
 		case <-time.After(delay):
 		}
 
-		if err := c.reconnect(); err != nil {
+		if err := c.reconnectEndpoint(redirectEndpoint); err != nil {
 			// A refused resume (3500, e.g. another user's or another
 			// namespace's session) cannot succeed by presenting the same
 			// session ID again: degrade the next attempt to a fresh session
@@ -2406,6 +2596,14 @@ func (c *client) reportTerminalDisconnect(dis *DisconnectError, attempts int) {
 
 // reconnect creates a new transport and sends a Connect with session resumption.
 func (c *client) reconnect() error {
+	return c.reconnectEndpoint("")
+}
+
+// reconnectEndpoint is reconnect with an explicit Redirect endpoint for this
+// one dial ("" when there is none): when following is permitted the endpoint
+// is dialed instead of the original address, which is restored automatically
+// because it is never overwritten.
+func (c *client) reconnectEndpoint(redirectEndpoint string) error {
 	// Close old transport
 	c.mu.RLock()
 	old := c.transport
@@ -2413,7 +2611,7 @@ func (c *client) reconnect() error {
 	_ = old.Close()
 
 	// Create new transport
-	trans, err := c.dialTransport()
+	trans, err := c.dialEndpoint(redirectEndpoint)
 	if err != nil {
 		return err
 	}
@@ -2429,18 +2627,26 @@ func (c *client) reconnect() error {
 	c.mu.RLock()
 	sessionID := c.sessionID
 	epoch := c.epoch
+	cellID := c.cellID
 	c.mu.RUnlock()
 
+	connect := &clientpb.Connect{
+		ClientId:   c.opts.ClientID,
+		ClientType: c.opts.ClientType,
+		Token:      c.opts.Token,
+		Version:    c.opts.Version,
+		SessionId:  sessionID,
+	}
+	// Echo the serving cell back when resuming (S1M-06, same rule as
+	// buildConnectMessage): recorded Connected.cell_id on resume Connects
+	// only, never interpreted client-side.
+	if sessionID != "" {
+		connect.CellId = cellID
+	}
 	connectMsg := &clientpb.InboundMessage{
 		Id: c.generateID(),
 		Envelope: &clientpb.InboundMessage_Connect{
-			Connect: &clientpb.Connect{
-				ClientId:   c.opts.ClientID,
-				ClientType: c.opts.ClientType,
-				Token:      c.opts.Token,
-				Version:    c.opts.Version,
-				SessionId:  sessionID,
-			},
+			Connect: connect,
 		},
 	}
 

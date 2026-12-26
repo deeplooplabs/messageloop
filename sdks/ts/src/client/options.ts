@@ -36,6 +36,15 @@ export interface ClientOptions {
   reconnectMaxAttempts: number;
   /** Exponential backoff multiplier for reconnection delays */
   reconnectBackoffMultiplier: number;
+  /**
+   * Follow the server's Redirect envelopes (S1M-06): when true (the default)
+   * a reconnect after a Redirect waits at least retry_after_ms and, when the
+   * Redirect carries an endpoint with the same scheme as the current
+   * connection, dials that endpoint once before returning to the original
+   * URL. When false the retry_after delay is still honored but the endpoint
+   * is ignored.
+   */
+  allowRedirect: boolean;
 }
 
 /**
@@ -64,6 +73,7 @@ const defaultOptions: Partial<ClientOptions> = {
   reconnectMaxDelay: 30000,
   reconnectMaxAttempts: 0,
   reconnectBackoffMultiplier: 2,
+  allowRedirect: true,
 };
 
 /**
@@ -221,6 +231,17 @@ export function setReconnectMaxAttempts(attempts: number): ClientOption {
 }
 
 /**
+ * Set the allow-redirect option (Go SDK WithAllowRedirect equivalent). The
+ * default is true; false keeps the retry_after delay but ignores the Redirect
+ * endpoint.
+ */
+export function setAllowRedirect(enabled: boolean): ClientOption {
+  return (options: ClientOptions) => {
+    options.allowRedirect = enabled;
+  };
+}
+
+/**
  * Build client options from option setters.
  */
 export function buildClientOptions(
@@ -243,6 +264,7 @@ export function buildClientOptions(
     reconnectMaxDelay: defaultOptions.reconnectMaxDelay!,
     reconnectMaxAttempts: defaultOptions.reconnectMaxAttempts!,
     reconnectBackoffMultiplier: defaultOptions.reconnectBackoffMultiplier!,
+    allowRedirect: defaultOptions.allowRedirect!,
   };
 
   // Generate random client ID if not provided

@@ -94,6 +94,43 @@ export function jitteredDelay(
 }
 
 /**
+ * Transport scheme of a WebSocket URL: "ws" or "wss" (http/https accepted as
+ * aliases). "" when the URL does not parse.
+ */
+function urlScheme(raw: string): string {
+  try {
+    const protocol = new URL(raw).protocol; // "ws:", "wss:", "http:", "https:"
+    if (protocol === "ws:" || protocol === "http:") return "ws";
+    if (protocol === "wss:" || protocol === "https:") return "wss";
+    return "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Reconnect delay with Redirect support (S1M-06): the full-jitter delay,
+ * raised to the most recent Redirect's retry_after_ms when one is pending
+ * (`redirect` non-null). The server instruction is deliberately NOT capped by
+ * maxMs — retry_after_ms outranks the client's own backoff ceiling. Without a
+ * Redirect this is exactly jitteredDelay.
+ */
+export function reconnectDelay(
+  initialMs: number,
+  multiplier: number,
+  attempts: number,
+  maxMs: number,
+  r: number,
+  redirect: { retryAfterMs: number } | null
+): number {
+  const delay = jitteredDelay(initialMs, multiplier, attempts, maxMs, r);
+  if (redirect && redirect.retryAfterMs > delay) {
+    return redirect.retryAfterMs;
+  }
+  return delay;
+}
+
+/**
  * MessageLoop client for connecting to the messaging server.
  */
 export class MessageLoopClient implements IClient {
@@ -214,6 +251,27 @@ export class MessageLoopClient implements IClient {
    * session id is still resumable (3500 says it is not).
    */
   private lastDisconnect: DisconnectError | null = null;
+
+  /**
+   * The most recent Redirect envelope guidance (S1M-06): the endpoint
+   * suggestion, the mandated minimum reconnect delay and the reason
+   * (recorded only — the SDK never branches on it). It is not an error and
+   * does not change the connection state; the coded disconnect that follows
+   * drives the normal reconnect flow. Consumed by the next reconnect attempt
+   * and also cleared on any successful connection.
+   */
+  private redirect: {
+    endpoint: string;
+    retryAfterMs: number;
+    reason: number;
+  } | null = null;
+
+  /**
+   * The cell serving the current session, from Connected.cell_id (S1M-06).
+   * Echoed back on resume Connects only — the SDK never interprets it
+   * (WRONG_CELL routing is server-side, S1M-19).
+   */
+  private cellId: string = "";
 
   // Session resumption state
   private epoch: string = "";
@@ -353,19 +411,42 @@ export class MessageLoopClient implements IClient {
    * Handle an incoming message from the transport.
    */
   private handleMessage(msg: OutboundMessage): void {
+    // Intercept the Redirect envelope before parseOutboundMessage (S1M-06):
+    // it is migration guidance, not an error — record it without touching the
+    // connection state or invoking any handler. The server follows it with a
+    // coded disconnect (3515/3516) that drives the normal reconnect flow; if
+    // no disconnect follows (abnormal ordering) the record is kept until the
+    // next reconnect consumes it.
+    if (msg.envelope.case === "redirect") {
+      const r = msg.envelope.value;
+      this.redirect = {
+        endpoint: r.endpoint || "",
+        retryAfterMs: typeof r.retryAfterMs === "number" ? r.retryAfterMs : 0,
+        reason: r.reason ?? 0,
+      };
+      return;
+    }
+
     const parsed = parseOutboundMessage(msg);
 
     switch (parsed.type) {
       case "connected": {
         this.sessionId = parsed.data.sessionId || null;
         this.epoch = parsed.data.streamEpoch || "";
+        // Record the serving cell (S1M-06) so resume Connects echo it back
+        // in Connect.cell_id. The SDK only echoes the value, never
+        // interprets it.
+        this.cellId = parsed.data.cellId || "";
         const resumed = parsed.data.resumed || false;
         this.isConnectedFlag = true;
         this.reconnectAttempts = 0;
         this.isReconnecting = false;
         // A live connection is the new baseline: a verdict from the previous
-        // connection must not decide the next reconnection episode.
+        // connection must not decide the next reconnection episode, and any
+        // pending Redirect guidance was meant for the reconnect that just
+        // succeeded — clear it all.
         this.lastDisconnect = null;
+        this.redirect = null;
         this.connectWaitReject = null;
         this.connectError = null;
 
@@ -989,31 +1070,70 @@ export class MessageLoopClient implements IClient {
     this.isReconnecting = true;
     this.setConnectionState("reconnecting");
 
+    // Consume the most recent Redirect once per attempt (S1M-06): its
+    // retry_after_ms raises the delay above the jittered value — deliberately
+    // not capped by reconnectMaxDelay, because a server instruction outranks
+    // the client's own backoff ceiling — and its endpoint steers this one
+    // dial (reconnect resolves it against the original URL). Without a
+    // Redirect the delay is the unchanged full-jitter value.
+    const redirect = this.takeRedirect();
+
     // Calculate delay with full jitter: every attempt samples its own delay
     // uniformly from [0, min(max, initial × multiplier^attempts)); the bound
     // still grows exponentially with each failed attempt, but mass reconnects
     // after a node failure or rolling publish no longer share one rhythm.
-    const delay = jitteredDelay(
+    const delay = reconnectDelay(
       this.options.reconnectInitialDelay,
       this.options.reconnectBackoffMultiplier,
       this.reconnectAttempts,
       this.options.reconnectMaxDelay,
-      Math.random()
+      Math.random(),
+      redirect
     );
 
     this.reconnectAttempts++;
+    const redirectEndpoint = redirect ? redirect.endpoint : "";
 
     this.reconnectTimer = setTimeout(() => {
-      this.reconnect().catch(() => {
+      this.reconnect(redirectEndpoint).catch(() => {
         // Reconnect failed, will retry
       });
     }, delay);
   }
 
   /**
-   * Perform reconnection.
+   * Consume the pending Redirect guidance, if any: it applies to exactly one
+   * reconnect attempt (the next one) and is cleared on use. A successful
+   * connection clears it independently (the "connected" handler).
    */
-  private async reconnect(): Promise<void> {
+  private takeRedirect(): { endpoint: string; retryAfterMs: number } | null {
+    const redirect = this.redirect;
+    this.redirect = null;
+    return redirect;
+  }
+
+  /**
+   * Which URL the reconnect dial should target: the Redirect endpoint when
+   * following is allowed (allowRedirect on and the endpoint's scheme equal to
+   * the current connection's — ws↔ws, wss↔wss), otherwise the original URL. A
+   * scheme-mismatched endpoint is ignored the same as allowRedirect=false.
+   * The original URL is never overwritten, so following lasts for this one
+   * dial only.
+   */
+  private redirectDialTarget(endpoint: string): string {
+    if (!endpoint || !this.options.allowRedirect) return this.url;
+    const current = urlScheme(this.url);
+    if (current === "" || current !== urlScheme(endpoint)) return this.url;
+    return endpoint;
+  }
+
+  /**
+   * Perform reconnection. redirectEndpoint is the Redirect endpoint for this
+   * one dial ("" when there is none): when following is permitted it is
+   * dialed instead of the original URL, which is restored automatically
+   * because it is never overwritten.
+   */
+  private async reconnect(redirectEndpoint = ""): Promise<void> {
     if (this.isClosedFlag || !this.url) {
       this.isReconnecting = false;
       return;
@@ -1032,10 +1152,16 @@ export class MessageLoopClient implements IClient {
 
       this.setConnectionState("connecting");
 
-      // Create new transport
-      const transport = await WebSocketTransport.dial(this.url, this.codec, {
-        timeout: this.options.connectTimeout,
-      });
+      // Create new transport, dialing the Redirect endpoint when following
+      // is allowed (S1M-06); the original URL stays on the client, so the
+      // next attempt targets it again.
+      const transport = await WebSocketTransport.dial(
+        this.redirectDialTarget(redirectEndpoint),
+        this.codec,
+        {
+          timeout: this.options.connectTimeout,
+        }
+      );
 
       // The client may have been closed while dialing: do not resurrect it.
       if (this.isClosedFlag) {
@@ -1188,14 +1314,33 @@ export class MessageLoopClient implements IClient {
       };
     });
 
+    const resumeSessionId = this.isReconnecting
+      ? this.sessionId || undefined
+      : undefined;
     const connectMsg = createConnectMessage(
       this.options.clientId,
       this.options.clientType,
       this.options.token,
       this.options.version,
       subs,
-      this.isReconnecting ? (this.sessionId || undefined) : undefined
+      resumeSessionId
     );
+
+    // Echo the serving cell back when resuming (S1M-06): Connect.cell_id
+    // carries the recorded Connected.cell_id so the server can route the
+    // resume to the right cell. Fresh sessions never carry one; the SDK only
+    // echoes, never interprets. Set directly on the wire message because the
+    // Connect builder has no cellId parameter (protocol arms live in the
+    // generated module).
+    if (resumeSessionId && this.cellId) {
+      const envelope = connectMsg.envelope as {
+        case?: string;
+        value: { cellId?: string };
+      };
+      if (envelope.case === "connect") {
+        envelope.value.cellId = this.cellId;
+      }
+    }
 
     await this.transport.send(connectMsg as any);
   }
@@ -1797,6 +1942,7 @@ function buildClientOptions(setters: ClientOption[]): ClientOptions {
     reconnectMaxDelay: 30000,
     reconnectMaxAttempts: 0,
     reconnectBackoffMultiplier: 2,
+    allowRedirect: true,
   };
 
   for (const setter of setters) {
