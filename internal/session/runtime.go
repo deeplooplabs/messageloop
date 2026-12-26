@@ -154,6 +154,13 @@ type Runtime interface {
 	// S1M-10): Detach arms an expiry timer from it and deregisters a session
 	// left Detached for this long. 0 disables the timer.
 	ResumeWindow() time.Duration
+	// FlushSessionOffsets writes the session's Max Written offsets to the
+	// cluster offsets HASH (S1M-13 写入面一, design §3.2 快照与偏移): Detach
+	// calls it once when the session enters Detached, before the resume
+	// window starts. Best-effort by contract — implementors log failures and
+	// return them; Detach never propagates them (a missing offsets HASH is
+	// safe for the max(S,H,C) resume checkpoint).
+	FlushSessionOffsets(ctx context.Context, c *Session) error
 	AdjustClusterChannelSubscriptionsTimeout(channel string, delta int64)
 	ResumeRemoteSession(ctx context.Context, c *Session, sessionID, authUser string) (*cluster.ClusterSessionSnapshot, bool, error)
 	RestoreSessionSubscriptions(ctx context.Context, c *Session, subs []cluster.ClusterSubscriptionSnapshot) []RestoreFailure

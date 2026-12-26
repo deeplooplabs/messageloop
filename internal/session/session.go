@@ -395,7 +395,35 @@ func (s *Session) Detach(reason Disconnect) {
 	if att != nil && att.Transport != nil {
 		_ = att.Transport.Close(reason)
 	}
+	// S1M-13 写入面一: persist the session's Max Written offsets once at the
+	// detach boundary (design §3.2 快照与偏移 — detach 时写一次), so a later
+	// cross-node resume has an H value for the max(S,H,C) checkpoint even
+	// when no snapshot rewrite happens. Best-effort: a failure only warns,
+	// because H is the safest input to lose — the checkpoint degrades, never
+	// breaks. Runs after the state flip and outside the session lock, so a
+	// bounded Redis write never blocks a read loop holding mu.
+	s.flushOffsetsOnDetach()
 	s.armDetachExpiry()
+}
+
+// sessionDetachFlushTimeout bounds the detach-time offsets HASH write: the
+// same step budget the cluster-side saga steps use. A slow directory must
+// not stretch the detach (and with it the read loop's teardown) beyond this.
+const sessionDetachFlushTimeout = 2 * time.Second
+
+// flushOffsetsOnDetach drives the one-time offsets HASH write of a detach
+// (S1M-13). The runtime is optional (tests build bare sessions); failures
+// are warned and swallowed by contract.
+func (s *Session) flushOffsetsOnDetach() {
+	if s.rt == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sessionDetachFlushTimeout)
+	defer cancel()
+	if err := s.rt.FlushSessionOffsets(ctx, s); err != nil {
+		log.WarnContext(ctx, "failed to persist session offsets at detach",
+			err, "session", s.SessionID())
+	}
 }
 
 // armDetachExpiry arms the resume_window timer after a successful Detach.

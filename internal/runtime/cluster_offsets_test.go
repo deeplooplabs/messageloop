@@ -11,6 +11,7 @@ import (
 
 	"github.com/deeplooplabs/messageloop/internal/config"
 	clientpb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2"
+	sharedv2 "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/shared/v2"
 )
 
 // --- B4: ClusterSessionSnapshot.ChannelOffsets ---
@@ -232,6 +233,15 @@ func makeOffsetPubs(first, last uint64) []*Publication {
 // with the given snapshot and broker history.
 func remoteResumeTestNode(t *testing.T, snapshot *ClusterSessionSnapshot, history []*Publication, epoch string) *Node {
 	t.Helper()
+	node, _ := remoteResumeTestNodeWithOffsets(t, snapshot, nil, history, epoch)
+	return node
+}
+
+// remoteResumeTestNodeWithOffsets is remoteResumeTestNode with a seeded
+// offsets HASH (S1M-13): the fake directory serves the offsets as the H
+// values of the fused resume read.
+func remoteResumeTestNodeWithOffsets(t *testing.T, snapshot *ClusterSessionSnapshot, offsets map[string]uint64, history []*Publication, epoch string) (*Node, *fakeSessionDirectory) {
+	t.Helper()
 	directory := &fakeSessionDirectory{
 		lease: &ClusterSessionLease{
 			SessionID:     "sess-off-resume",
@@ -239,7 +249,8 @@ func remoteResumeTestNode(t *testing.T, snapshot *ClusterSessionSnapshot, histor
 			IncarnationID: "inc-b",
 			LeaseVersion:  3,
 		},
-		snapshot: snapshot,
+		snapshot:       snapshot,
+		sessionOffsets: map[string]map[string]uint64{"sess-off-resume": offsets},
 	}
 	bus := &fakeClusterCommandBus{result: &ClusterCommandResult{Status: ClusterCommandStatusSucceeded}}
 	runtime, err := NewCluster(ClusterOptions{Enabled: true, NodeID: "node-a", IncarnationID: "inc-a", Backend: "memory"}, ClusterDependencies{
@@ -254,12 +265,21 @@ func remoteResumeTestNode(t *testing.T, snapshot *ClusterSessionSnapshot, histor
 	node.SetBroker(&fakeEpochHistoryBroker{epoch: epoch, pubs: history})
 	authProxy := &connectAuthProxyStub{userID: "user-1"}
 	require.NoError(t, node.AddProxy(authProxy, "", SystemMethodAuthenticate))
-	return node
+	return node, directory
 }
 
 // connectOffsets returns the offsets of the replayed publications of a remote
 // resume Connect, read from the full replay stream.
 func connectOffsets(t *testing.T, node *Node, transport *capturingTransport, clientOffset uint64, clientEpoch string) []uint64 {
+	t.Helper()
+	return connectOffsetsWithCursor(t, node, transport, cursorOf(clientEpoch, clientOffset))
+}
+
+// connectOffsetsWithCursor is connectOffsets with an explicit cursor
+// position: nil builds a subscription WITHOUT a cursor — the S1M-13 case
+// where C must count as absent (cursorOf(epoch, 0) is an explicitly-set
+// zero, which max(S,H,C) legitimately treats as present).
+func connectOffsetsWithCursor(t *testing.T, node *Node, transport *capturingTransport, cursor *sharedv2.Position) []uint64 {
 	t.Helper()
 	ctx := context.Background()
 	client, _, err := NewClient(ctx, node, transport, JSONMarshaler{})
@@ -274,7 +294,7 @@ func connectOffsets(t *testing.T, node *Node, transport *capturingTransport, cli
 				Token:     "t",
 				SessionId: "sess-off-resume",
 				Subscriptions: []*clientpb.Subscription{
-					{Channel: "dev:off.news", Recover: true, Cursor: cursorOf(clientEpoch, clientOffset)},
+					{Channel: "dev:off.news", Recover: true, Cursor: cursor},
 				},
 			},
 		},
@@ -283,9 +303,13 @@ func connectOffsets(t *testing.T, node *Node, transport *capturingTransport, cli
 	return publicationOffsets(replayPublications(outboundMessages(t, transport)))
 }
 
-// TestClient_RemoteResume_ServerOffsetWinsOverClientOffset verifies that a
-// cross-node resume recovers from the server-recorded ChannelOffsets[ch]+1
-// even when the client reports a different (lower, stale) offset.
+// TestClient_RemoteResume_ServerOffsetWinsOverClientOffset pins the S1M-13
+// max(S,H,C) checkpoint semantics for the S-vs-C comparison: the checkpoint
+// is the LARGEST existing value, so a client cursor behind the
+// server-recorded offset recovers from the snapshot's value (the snapshot is
+// a lower bound of what was actually delivered), while a cursor AHEAD of the
+// snapshot replays from the cursor instead of re-delivering what the client
+// already confirmed (design §3.2:259-261, §10:806).
 func TestClient_RemoteResume_ServerOffsetWinsOverClientOffset(t *testing.T) {
 	snapshot := &ClusterSessionSnapshot{
 		SessionID:     "sess-off-resume",
@@ -297,10 +321,66 @@ func TestClient_RemoteResume_ServerOffsetWinsOverClientOffset(t *testing.T) {
 		},
 		BrokerEpoch: "v2",
 	}
-	node := remoteResumeTestNode(t, snapshot, makeOffsetPubs(1, 10), "v2")
+	node, _ := remoteResumeTestNodeWithOffsets(t, snapshot, nil, makeOffsetPubs(1, 10), "v2")
 	offsets := connectOffsets(t, node, &capturingTransport{}, 2, "v2")
 	assert.Equal(t, []uint64{6, 7, 8, 9, 10}, offsets,
-		"server-recorded offset (5) must win over the client-reported offset (2)")
+		"max(5, 2) = 5: the server-recorded offset must win when the client cursor is behind")
+}
+
+// TestClient_RemoteResume_ClientCursorAheadReplaysFromCursor is the other
+// half of the max(S,H,C) adaptation (§6): S and C both present with C > S —
+// the resume replays from C+1 instead of re-sending everything the client
+// already has.
+func TestClient_RemoteResume_ClientCursorAheadReplaysFromCursor(t *testing.T) {
+	snapshot := &ClusterSessionSnapshot{
+		SessionID:     "sess-off-resume",
+		UserID:        "user-1",
+		ClientID:      "client-1",
+		Subscriptions: []ClusterSubscriptionSnapshot{{Channel: "dev:off.news"}},
+		ChannelOffsets: map[string]uint64{
+			"dev:off.news": 5,
+		},
+		BrokerEpoch: "v2",
+	}
+	node, _ := remoteResumeTestNodeWithOffsets(t, snapshot, nil, makeOffsetPubs(1, 10), "v2")
+	offsets := connectOffsets(t, node, &capturingTransport{}, 8, "v2")
+	assert.Equal(t, []uint64{9, 10}, offsets,
+		"max(5, 8) = 8: the client cursor ahead of the snapshot must win and replay from 9")
+}
+
+// TestClient_RemoteResume_FlushedOffsetUsedWhenSnapshotMissing is the H leg
+// of max(S,H,C): a snapshot with no ChannelOffsets for the channel but a
+// persisted offsets HASH entry recovers from H+1 (S1M-13, design §3.2:252).
+func TestClient_RemoteResume_FlushedOffsetUsedWhenSnapshotMissing(t *testing.T) {
+	snapshot := &ClusterSessionSnapshot{
+		SessionID:     "sess-off-resume",
+		UserID:        "user-1",
+		ClientID:      "client-1",
+		Subscriptions: []ClusterSubscriptionSnapshot{{Channel: "dev:off.news"}},
+		BrokerEpoch:   "v2",
+	}
+	offsets := map[string]uint64{"dev:off.news": 6}
+	node, _ := remoteResumeTestNodeWithOffsets(t, snapshot, offsets, makeOffsetPubs(1, 10), "v2")
+	offsetsReplayed := connectOffsetsWithCursor(t, node, &capturingTransport{}, nil)
+	assert.Equal(t, []uint64{7, 8, 9, 10}, offsetsReplayed,
+		"the flushed offsets HASH value (6) must drive the checkpoint when the snapshot has none")
+}
+
+// TestClient_RemoteResume_FlushedOffsetLosesToLargerCursor — max() over all
+// three: S missing, H = 4, C = 9 → checkpoint 9.
+func TestClient_RemoteResume_FlushedOffsetLosesToLargerCursor(t *testing.T) {
+	snapshot := &ClusterSessionSnapshot{
+		SessionID:     "sess-off-resume",
+		UserID:        "user-1",
+		ClientID:      "client-1",
+		Subscriptions: []ClusterSubscriptionSnapshot{{Channel: "dev:off.news"}},
+		BrokerEpoch:   "v2",
+	}
+	offsets := map[string]uint64{"dev:off.news": 4}
+	node, _ := remoteResumeTestNodeWithOffsets(t, snapshot, offsets, makeOffsetPubs(1, 10), "v2")
+	offsetsReplayed := connectOffsets(t, node, &capturingTransport{}, 9, "v2")
+	assert.Equal(t, []uint64{10}, offsetsReplayed,
+		"max(H=4, C=9) = 9: the larger cursor wins over the flushed offset")
 }
 
 // TestClient_RemoteResume_SnapshotEpochMismatchForcesFullRecovery verifies
@@ -323,11 +403,12 @@ func TestClient_RemoteResume_SnapshotEpochMismatchForcesFullRecovery(t *testing.
 		"a snapshot epoch mismatch must force full recovery")
 }
 
-// TestClient_RemoteResume_MissingOffsetSkipped verifies the resume rule
-// (PR-03, §5.1): when the snapshot carries no ChannelOffsets for the channel,
-// recovery is skipped entirely — the client-reported offset is never used to
-// replay history, and nothing is replayed from the beginning.
-func TestClient_RemoteResume_MissingOffsetSkipped(t *testing.T) {
+// TestClient_RemoteResume_MissingCheckpointSkipped verifies the adapted
+// resume rule (S1M-13 §6: "S、H、C 皆缺才 skip"): with no snapshot offset,
+// no flushed offsets HASH entry AND no client cursor there is no recovery
+// point — recovery is skipped entirely, nothing is replayed from the
+// beginning.
+func TestClient_RemoteResume_MissingCheckpointSkipped(t *testing.T) {
 	snapshot := &ClusterSessionSnapshot{
 		SessionID:     "sess-off-resume",
 		UserID:        "user-1",
@@ -335,8 +416,28 @@ func TestClient_RemoteResume_MissingOffsetSkipped(t *testing.T) {
 		Subscriptions: []ClusterSubscriptionSnapshot{{Channel: "dev:off.news"}},
 		BrokerEpoch:   "v2",
 	}
-	node := remoteResumeTestNode(t, snapshot, makeOffsetPubs(1, 10), "v2")
-	offsets := connectOffsets(t, node, &capturingTransport{}, 2, "v2")
+	node, _ := remoteResumeTestNodeWithOffsets(t, snapshot, nil, makeOffsetPubs(1, 10), "v2")
+	offsets := connectOffsetsWithCursor(t, node, &capturingTransport{}, nil)
 	assert.Empty(t, offsets,
-		"without a server-recorded offset the resume must skip recovery, not replay from the client offset")
+		"with S, H and C all absent the resume must skip recovery, not replay from the beginning")
+}
+
+// TestClient_RemoteResume_ClientCursorReplaysWhenSnapshotMissing is the
+// §10:806 semantic change (the B1 §8 Snapshot-wins matrix entry, updated):
+// a snapshot with no offset NO LONGER forces a skip when the client carries
+// a cursor — the resume replays from the cursor's offset+1. The client
+// claims its own cursor, so a stale cursor only over-delivers (deduped by
+// the stable message ID), never under-delivers.
+func TestClient_RemoteResume_ClientCursorReplaysWhenSnapshotMissing(t *testing.T) {
+	snapshot := &ClusterSessionSnapshot{
+		SessionID:     "sess-off-resume",
+		UserID:        "user-1",
+		ClientID:      "client-1",
+		Subscriptions: []ClusterSubscriptionSnapshot{{Channel: "dev:off.news"}},
+		BrokerEpoch:   "v2",
+	}
+	node, _ := remoteResumeTestNodeWithOffsets(t, snapshot, nil, makeOffsetPubs(1, 10), "v2")
+	offsets := connectOffsets(t, node, &capturingTransport{}, 2, "v2")
+	assert.Equal(t, []uint64{3, 4, 5, 6, 7, 8, 9, 10}, offsets,
+		"a snapshot without an offset must no longer skip when the client carries a cursor: replay from C+1")
 }

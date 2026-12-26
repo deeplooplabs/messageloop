@@ -327,6 +327,39 @@ type OwnerSessionSetRefresher interface {
 	TouchOwnerSessions(ctx context.Context, nodeID, incarnationID string, ttl time.Duration) error
 }
 
+// SessionOffsetWriter is the optional SessionDirectory extension for the
+// per-session offsets HASH (S1M-13, design §3.2 快照与偏移、键布局 :137): the
+// write face of ml:cluster:session:offsets:{sid} (HASH channel → max written
+// offset). Writers: the detach-time write (once per detach) and the node's
+// periodic flush of sessions whose offsets changed. The release script
+// deletes the key alongside the lease and snapshot (SessionStateReleaser).
+// Wired by type assertion like the other optional extensions; a directory
+// without it keeps the legacy behavior of "offsets never persisted" — H is
+// absent from the max(S,H,C) resume checkpoint, which is always safe.
+type SessionOffsetWriter interface {
+	// WriteSessionOffsets writes one session's offsets HASH: every non-zero
+	// offsets entry is HSET into the session's key and the key's TTL is set
+	// to ttl (the snapshot TTL). Zero-valued and empty-channel entries are
+	// skipped (the same omission rule as ClusterSessionSnapshot.ChannelOffsets).
+	// An empty map writes nothing (a session that never delivered history
+	// leaves no key). One pipeline round trip per call.
+	WriteSessionOffsets(ctx context.Context, sessionID string, offsets map[string]uint64, ttl time.Duration) error
+}
+
+// SessionResumeStateGetter is the optional fused-read extension of
+// SessionDirectory (S1M-13, design §3.2 resume 检查点): the cross-node resume
+// path needs the lease, the snapshot AND the offsets HASH, and the fused read
+// collapses the two serial GET round trips (lease, snapshot) plus the new
+// HGETALL into ONE pipeline round trip. Wired by type assertion; callers
+// without it keep the two standalone GETs with no offsets (H absent).
+type SessionResumeStateGetter interface {
+	// GetSessionResumeState reads the triple in one round trip. The per-value
+	// nil semantics mirror the standalone reads exactly: an absent lease is a
+	// nil pointer, an absent snapshot is a nil pointer, and an absent or empty
+	// offsets HASH is a nil map. An error fails the whole read.
+	GetSessionResumeState(ctx context.Context, sessionID string) (lease *ClusterSessionLease, snapshot *ClusterSessionSnapshot, offsets map[string]uint64, err error)
+}
+
 // RedisErrorObserver is the optional extension reporting the most recent
 // backend error the directory observed (S1M-11 stable window, design §3.3).
 // Only network/timeout-class errors count; redis.Nil (a missing key reply) is

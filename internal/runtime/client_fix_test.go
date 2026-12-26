@@ -1836,6 +1836,14 @@ func (f *failingGetLeaseDirectory) GetSessionLease(context.Context, string) (*Cl
 	return nil, f.err
 }
 
+// GetSessionResumeState keeps the failing-store contract on the fused read
+// (S1M-13): when the lease store is unreachable, the whole lease + snapshot
+// + offsets read fails — the promoted fakeSessionDirectory method (nil
+// embedded pointer) must not silently report "no session".
+func (f *failingGetLeaseDirectory) GetSessionResumeState(context.Context, string) (*ClusterSessionLease, *ClusterSessionSnapshot, map[string]uint64, error) {
+	return nil, nil, nil, f.err
+}
+
 // --- Fix task 4 (P1-A3): close() must not leak subscriptions added by a
 // concurrent Subscribe ---
 

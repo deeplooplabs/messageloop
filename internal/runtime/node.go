@@ -61,6 +61,20 @@ type Node struct {
 	// NewNode defaults it to DefaultResumeWindow; cmd wiring overrides it via
 	// SetResumeWindow. 0 disables the detached expiry timer.
 	resumeWindow time.Duration
+	// offsetFlushInterval is the periodic offsets-HASH flush period
+	// (cluster.offset_flush_interval, S1M-13): the flush loop persists
+	// sessions whose Max Written offsets changed once per interval. NewNode
+	// defaults it to DefaultOffsetFlushInterval; cmd wiring overrides it via
+	// SetOffsetFlushInterval. 0 disables ONLY the periodic flush (the detach
+	// write stays).
+	offsetFlushInterval time.Duration
+	// offsetFlushTable is the last-flushed value table of the periodic
+	// offsets flush (S1M-13): session → channel → last persisted offset.
+	// Created lazily with the loop.
+	offsetFlushMu     sync.Mutex
+	offsetFlushCancel context.CancelFunc
+	offsetFlushWG     sync.WaitGroup
+	offsetFlushTable  *flushedOffsets
 	// recentClaims tracks session IDs whose lease ownership this node
 	// incarnation recently won (S1M-11): the self-audit's orphan branch skips
 	// them, so a mid-import session is never mistaken for an orphan.
@@ -109,14 +123,16 @@ func NewNode(cfg *config.Server) *Node {
 	}
 
 	node := &Node{
-		hub:          session.NewHub(0, limits.MaxConnectionsPerUser),
-		rpcTimeout:   proxy.DefaultRPCTimeout,
-		limits:       limits,
-		surveys:      make(map[string]*Survey),
-		presence:     NewMemoryPresenceStore(),
-		requireAuth:  cfg != nil && cfg.RequireAuth,
-		resumeWindow: DefaultResumeWindow,
-		recentClaims: newRecentClaims(),
+		hub:                 session.NewHub(0, limits.MaxConnectionsPerUser),
+		rpcTimeout:          proxy.DefaultRPCTimeout,
+		limits:              limits,
+		surveys:             make(map[string]*Survey),
+		presence:            NewMemoryPresenceStore(),
+		requireAuth:         cfg != nil && cfg.RequireAuth,
+		resumeWindow:        DefaultResumeWindow,
+		offsetFlushInterval: DefaultOffsetFlushInterval,
+		offsetFlushTable:    newFlushedOffsets(),
+		recentClaims:        newRecentClaims(),
 	}
 	if cfg != nil {
 		node.serverNamespace = cfg.Namespace
@@ -243,6 +259,11 @@ func (n *Node) Run(ctx context.Context) error {
 		})
 	}
 
+	// S1M-13: the periodic offsets-HASH flush rides the node lifecycle —
+	// started only when the cluster is enabled with a positive interval and
+	// a directory implementing the write face (see startOffsetFlushLoop).
+	n.startOffsetFlushLoop(ctx)
+
 	// Broker failures are funneled through an error channel instead of a
 	// panic: a broker that fails to start (e.g. Redis unreachable) must
 	// surface as a Run error so the caller (lynx) can react, rather than
@@ -308,6 +329,10 @@ func (n *Node) Shutdown() {
 	}
 
 	if n.cluster != nil {
+		// S1M-13: stop the periodic offsets flush BEFORE the control plane
+		// shuts down — the loop writes through the directory's Redis client,
+		// which the cluster shutdown closes.
+		n.stopOffsetFlushLoop()
 		// The control plane gets its own budget: reusing the drain ctx would
 		// hand it an already-expired deadline exactly when the drain timed
 		// out, turning an orderly shutdown into "cancel everything at once".
@@ -968,6 +993,23 @@ func (n *Node) ResumeWindow() time.Duration {
 // NewNode defaults it to DefaultResumeWindow.
 func (n *Node) SetResumeWindow(window time.Duration) {
 	n.resumeWindow = window
+}
+
+// SetOffsetFlushInterval overrides the periodic offsets-HASH flush period
+// (late injection, the SetResumeWindow precedent): cmd wiring applies
+// cluster.offset_flush_interval here; NewNode defaults it to
+// DefaultOffsetFlushInterval. 0 disables ONLY the periodic flush — the
+// detach write stays, because it is then the session's only persistence
+// point for H.
+func (n *Node) SetOffsetFlushInterval(interval time.Duration) {
+	n.offsetFlushInterval = interval
+}
+
+// OffsetFlushInterval returns the periodic offsets-HASH flush period
+// (cluster.offset_flush_interval, S1M-13). 0 means the periodic flush is
+// disabled.
+func (n *Node) OffsetFlushInterval() time.Duration {
+	return n.offsetFlushInterval
 }
 
 // markRecentClaim records one session lease ownership win (claim, CAS or

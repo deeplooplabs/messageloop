@@ -75,6 +75,15 @@ type ClusterSessionSnapshot struct {
 	BrokerEpoch string            `json:"broker_epoch,omitempty"`
 	AuthContext map[string]string `json:"auth_context,omitempty"`
 	UpdatedAt   time.Time         `json:"updated_at"`
+	// FlushedOffsets carries the session's persisted offsets HASH
+	// (ml:cluster:session:offsets:{sid}, S1M-13, design §3.2 快照与偏移:
+	// channel → max written offset, written at detach and by the periodic
+	// flush). It is a TRANSIENT field (json:"-"): it never enters the stored
+	// snapshot blob — a fused resume read (SessionResumeStateGetter) attaches
+	// it to the decoded snapshot so recoveryCursor can compute the
+	// max(S,H,C) checkpoint. Directories without the fused read leave it
+	// nil, which makes H absent and keeps the legacy semantics safe.
+	FlushedOffsets map[string]uint64 `json:"-"`
 }
 
 // ClusterChannelInfo describes one shared subscription key projection.

@@ -213,9 +213,10 @@ func (d *redisSessionDirectory) ownerSessionsKey(nodeID, incarnationID string) s
 }
 
 // sessionOffsetsKey is the per-session HASH of channel → max written offset
-// (S1M-09). This PR only defines the key and deletes it on release; the
-// write face (detach write + interval flush) is S1M-13. Its TTL will track
-// the snapshot TTL once a writer exists.
+// (S1M-09). S1M-13 lands the write/read faces: the release script DELs it
+// (KEYS[3]), WriteSessionOffsets HSETs non-zero entries, and
+// GetSessionResumeState reads it in the fused resume pipeline. Its TTL
+// tracks the snapshot TTL (defaultClusterSessionSnapshotTTL on the callers).
 func (d *redisSessionDirectory) sessionOffsetsKey(sessionID string) string {
 	return d.opts.ClusterPrefix + "session:offsets:" + sessionID
 }
@@ -849,6 +850,97 @@ func (d *redisSessionDirectory) PutSessionSnapshot(ctx context.Context, snapshot
 	return d.setJSON(ctx, d.sessionSnapshotKey(snapshot.SessionID), snapshot, ttl)
 }
 
+// WriteSessionOffsets writes one session's offsets HASH in one TxPipeline
+// round trip (SessionOffsetWriter, S1M-13, design §3.2 快照与偏移): every
+// non-zero entry is HSET into ml:cluster:session:offsets:{sid} and the key's
+// TTL is (re)set to ttl — the same lifetime the snapshot carries, refreshed
+// by every write. Empty-channel and zero-valued entries are skipped (the
+// same omission rule as ClusterSessionSnapshot.ChannelOffsets); a session
+// with no non-zero offsets writes nothing, so a session that never delivered
+// history leaves no key at all.
+func (d *redisSessionDirectory) WriteSessionOffsets(ctx context.Context, sessionID string, offsets map[string]uint64, ttl time.Duration) error {
+	if sessionID == "" || len(offsets) == 0 {
+		return nil
+	}
+	fields := make([]any, 0, len(offsets)*2)
+	for channel, offset := range offsets {
+		if channel == "" || offset == 0 {
+			continue
+		}
+		fields = append(fields, channel, offset)
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	key := d.sessionOffsetsKey(sessionID)
+	pipe := d.client.TxPipeline()
+	pipe.HSet(ctx, key, fields...)
+	if ttl > 0 {
+		pipe.Expire(ctx, key, ttl)
+	}
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// GetSessionResumeState reads the session lease, the snapshot and the offsets
+// HASH in ONE pipeline round trip (SessionResumeStateGetter, S1M-13, design
+// §3.2 resume 检查点): the cross-node resume path collapses its two serial
+// GETs plus the new HGETALL into one RT. The per-value nil semantics mirror
+// the standalone reads exactly — an absent lease or snapshot is a nil
+// pointer (redis.Nil inside the pipeline is a missing key, not a failure),
+// an absent offsets HASH is a nil map, and a blob that no longer parses
+// fails the whole read (getJSON's behavior). Offsets with a zero or
+// unparsable value are dropped, never surfaced as 0.
+func (d *redisSessionDirectory) GetSessionResumeState(ctx context.Context, sessionID string) (*cluster.ClusterSessionLease, *cluster.ClusterSessionSnapshot, map[string]uint64, error) {
+	if sessionID == "" {
+		return nil, nil, nil, nil
+	}
+	pipe := d.client.TxPipeline()
+	leaseCmd := pipe.Get(ctx, d.sessionLeaseKey(sessionID))
+	snapshotCmd := pipe.Get(ctx, d.sessionSnapshotKey(sessionID))
+	offsetsCmd := pipe.HGetAll(ctx, d.sessionOffsetsKey(sessionID))
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+		return nil, nil, nil, err
+	}
+
+	var lease *cluster.ClusterSessionLease
+	if raw, err := leaseCmd.Result(); err == nil {
+		lease = &cluster.ClusterSessionLease{}
+		if err := json.Unmarshal([]byte(raw), lease); err != nil {
+			return nil, nil, nil, err
+		}
+	} else if !errors.Is(err, redis.Nil) {
+		return nil, nil, nil, err
+	}
+
+	var snapshot *cluster.ClusterSessionSnapshot
+	if raw, err := snapshotCmd.Result(); err == nil {
+		snapshot = &cluster.ClusterSessionSnapshot{}
+		if err := json.Unmarshal([]byte(raw), snapshot); err != nil {
+			return nil, nil, nil, err
+		}
+	} else if !errors.Is(err, redis.Nil) {
+		return nil, nil, nil, err
+	}
+
+	var offsets map[string]uint64
+	if raw, err := offsetsCmd.Result(); err == nil {
+		for channel, value := range raw {
+			offset, parseErr := strconv.ParseUint(value, 10, 64)
+			if parseErr != nil || offset == 0 {
+				continue
+			}
+			if offsets == nil {
+				offsets = make(map[string]uint64, len(raw))
+			}
+			offsets[channel] = offset
+		}
+	} else if !errors.Is(err, redis.Nil) {
+		return nil, nil, nil, err
+	}
+	return lease, snapshot, offsets, nil
+}
+
 func (d *redisSessionDirectory) GetSessionSnapshot(ctx context.Context, sessionID string) (*cluster.ClusterSessionSnapshot, error) {
 	if sessionID == "" {
 		return nil, nil
@@ -1358,4 +1450,6 @@ var _ cluster.SessionStateCleaner = (*redisSessionDirectory)(nil)
 var _ cluster.OwnerSessionLister = (*redisSessionDirectory)(nil)
 var _ cluster.SessionStateBatchReleaser = (*redisSessionDirectory)(nil)
 var _ cluster.OwnerSessionSetRefresher = (*redisSessionDirectory)(nil)
+var _ cluster.SessionOffsetWriter = (*redisSessionDirectory)(nil)
+var _ cluster.SessionResumeStateGetter = (*redisSessionDirectory)(nil)
 var _ cluster.RedisErrorObserver = (*redisSessionDirectory)(nil)

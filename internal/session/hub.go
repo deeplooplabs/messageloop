@@ -291,6 +291,15 @@ type Subscriber struct {
 	// ClusterSessionSnapshot.ChannelOffsets for exact cross-node resume.
 	// Zero when nothing was delivered yet (transient publications carry
 	// offset 0 and never update it). Wildcard subscriptions never track it.
+	//
+	// Semantics (B1 §7.1, comment-only clarification — the name stays): this
+	// is the Max CONFIRMED TRANSPORT WRITE offset — a frame handed to the
+	// transport whose write returned success. It is NOT a client
+	// acknowledgment (the v2 protocol carries no delivery ACK), NOT a
+	// contiguous cursor (a later frame can confirm past a failed one, so it
+	// is a per-channel max), and NOT evidence the application processed the
+	// message. It is the value the cluster snapshot (S) and the offsets HASH
+	// (H, S1M-13) persist for the max(S,H,C) resume checkpoint.
 	DeliveredOffset uint64
 }
 

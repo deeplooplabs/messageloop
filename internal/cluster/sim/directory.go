@@ -627,10 +627,9 @@ func (d *Directory) ReleaseSessionState(_ context.Context, sessionID string, exp
 }
 
 // PutSessionOffset records the last delivered offset for one channel of a
-// session (the in-memory ml:cluster:session:offsets:{sid} HASH). The
-// production write face (detach write + interval flush) is S1M-13; this
-// seeding exists so release and future resume tests can exercise the
-// offsets lifecycle before that lands.
+// session (the in-memory ml:cluster:session:offsets:{sid} HASH). Scenario
+// seeding helper: the production write face (WriteSessionOffsets, S1M-13)
+// is what nodes drive at detach and on the periodic flush.
 func (d *Directory) PutSessionOffset(sessionID, channel string, offset uint64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -640,6 +639,73 @@ func (d *Directory) PutSessionOffset(sessionID, channel string, offset uint64) {
 		d.sessionOffsets[sessionID] = offsets
 	}
 	offsets[channel] = offset
+}
+
+// SessionOffsets returns a copy of one session's offsets HASH for scenario
+// assertions (nil when the session never wrote offsets).
+func (d *Directory) SessionOffsets(sessionID string) map[string]uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	stored := d.sessionOffsets[sessionID]
+	if len(stored) == 0 {
+		return nil
+	}
+	out := make(map[string]uint64, len(stored))
+	for channel, offset := range stored {
+		out[channel] = offset
+	}
+	return out
+}
+
+// WriteSessionOffsets implements SessionOffsetWriter over the offsets mirror
+// (S1M-13, design §3.2 快照与偏移): non-zero entries are stored per channel,
+// zero-valued and empty-channel entries are skipped, and the TTL argument is
+// accepted but ignored (the in-memory model has no expiry bookkeeping).
+func (d *Directory) WriteSessionOffsets(_ context.Context, sessionID string, offsets map[string]uint64, _ time.Duration) error {
+	if sessionID == "" || len(offsets) == 0 {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	stored := d.sessionOffsets[sessionID]
+	if stored == nil {
+		stored = make(map[string]uint64)
+		d.sessionOffsets[sessionID] = stored
+	}
+	for channel, offset := range offsets {
+		if channel == "" || offset == 0 {
+			continue
+		}
+		stored[channel] = offset
+	}
+	return nil
+}
+
+// GetSessionResumeState implements SessionResumeStateGetter as the direct
+// in-memory triple read (S1M-13): lease, snapshot and offsets HASH in one
+// call under the directory lock, with the same per-value nil semantics as
+// the standalone getters (an absent record is nil, an absent offsets HASH is
+// a nil map).
+func (d *Directory) GetSessionResumeState(_ context.Context, sessionID string) (*cluster.ClusterSessionLease, *cluster.ClusterSessionSnapshot, map[string]uint64, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var lease *cluster.ClusterSessionLease
+	if stored := d.sessionLeases[sessionID]; stored != nil {
+		copy := *stored
+		lease = &copy
+	}
+	var snapshot *cluster.ClusterSessionSnapshot
+	if stored := d.snapshots[sessionID]; stored != nil {
+		snapshot = copySnapshot(stored)
+	}
+	var offsets map[string]uint64
+	if stored := d.sessionOffsets[sessionID]; len(stored) > 0 {
+		offsets = make(map[string]uint64, len(stored))
+		for channel, offset := range stored {
+			offsets[channel] = offset
+		}
+	}
+	return lease, snapshot, offsets, nil
 }
 
 // ListSessionLeases enumerates every stored session lease
@@ -783,5 +849,7 @@ var (
 	_ cluster.OwnerSessionLister            = (*Directory)(nil)
 	_ cluster.SessionStateBatchReleaser     = (*Directory)(nil)
 	_ cluster.OwnerSessionSetRefresher      = (*Directory)(nil)
+	_ cluster.SessionOffsetWriter           = (*Directory)(nil)
+	_ cluster.SessionResumeStateGetter      = (*Directory)(nil)
 	_ cluster.RedisErrorObserver            = (*Directory)(nil)
 )

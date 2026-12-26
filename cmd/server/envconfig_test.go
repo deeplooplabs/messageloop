@@ -337,6 +337,7 @@ func TestBindConfigWithEnvClusterControlPlaneKeys(t *testing.T) {
 	t.Setenv("MESSAGELOOP_CLUSTER_MEMBERSHIP_INTERVAL", "3s")
 	t.Setenv("MESSAGELOOP_CLUSTER_RECONCILE_INTERVAL", "45s")
 	t.Setenv("MESSAGELOOP_CLUSTER_PRESENCE_GRACE", "90s")
+	t.Setenv("MESSAGELOOP_CLUSTER_OFFSET_FLUSH_INTERVAL", "120s")
 	t.Setenv("MESSAGELOOP_CLUSTER_LEAVE_RATE", "5000")
 
 	source := newTestConfigSource(t, `
@@ -351,6 +352,7 @@ cluster:
   membership_interval: 2s
   reconcile_interval: 30s
   presence_grace: 60s
+  offset_flush_interval: 60s
   leave_rate: 2000
 `)
 	var cfg config.Config
@@ -359,5 +361,6 @@ cluster:
 	assert.Equal(t, "3s", cfg.Cluster.MembershipInterval)
 	assert.Equal(t, "45s", cfg.Cluster.ReconcileInterval)
 	assert.Equal(t, "90s", cfg.Cluster.PresenceGrace)
+	assert.Equal(t, "120s", cfg.Cluster.OffsetFlushInterval, "S1M-13: the offsets flush period is env-bindable")
 	assert.Equal(t, 5000, cfg.Cluster.LeaveRate)
 }

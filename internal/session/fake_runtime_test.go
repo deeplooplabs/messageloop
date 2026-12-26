@@ -65,6 +65,11 @@ type fakeRuntime struct {
 	// the owner-bearing release the close path now drives. Atomic for the
 	// same detach-expiry-timer reason as the flags above.
 	releasedSession atomic.Pointer[releasedClusterState]
+
+	// flushOffsetCalls counts the FlushSessionOffsets calls (S1M-13): the
+	// detach-time offsets HASH write. Atomic for the detach-expiry-timer
+	// reason above.
+	flushOffsetCalls atomic.Int32
 }
 
 type releasedClusterState struct {
@@ -214,6 +219,13 @@ func (f *fakeRuntime) ReleaseClusterSessionState(_ context.Context, sessionID, n
 }
 
 func (f *fakeRuntime) ResumeWindow() time.Duration { return f.resumeWindow }
+
+// FlushSessionOffsets counts the detach-time offsets write (S1M-13) and
+// always succeeds: session-plane fixtures only need the call accounting.
+func (f *fakeRuntime) FlushSessionOffsets(context.Context, *Session) error {
+	f.flushOffsetCalls.Add(1)
+	return nil
+}
 
 func (f *fakeRuntime) AdjustClusterChannelSubscriptionsTimeout(string, int64) {}
 

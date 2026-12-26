@@ -63,6 +63,15 @@ func main() {
 		if d, err := time.ParseDuration(cfg.Cluster.ResumeWindow); err == nil {
 			node.SetResumeWindow(d)
 		}
+		// cluster.offset_flush_interval (S1M-13): the periodic offsets-HASH
+		// flush period the node's flush loop ticks at. NewNode defaults it to
+		// 60s; an explicit value overrides, and an explicit 0 disables ONLY
+		// the periodic flush (the detach write stays — it is then the
+		// offsets' only persistence point). Deliberately not
+		// clusterDurationOr: that helper would swallow a configured 0.
+		if d, err := time.ParseDuration(cfg.Cluster.OffsetFlushInterval); err == nil {
+			node.SetOffsetFlushInterval(d)
+		}
 		reg := prometheus.NewRegistry()
 		reg.MustRegister(
 			collectors.NewGoCollector(),

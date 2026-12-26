@@ -1069,6 +1069,44 @@ func TestValidate_ClusterResumeWindow(t *testing.T) {
 	assert.ErrorContains(t, cfg.Validate(), "invalid duration for cluster.resume_window")
 }
 
+// S1M-13 (design §3.2:243 / §3.7): cluster.offset_flush_interval parses and
+// must be non-negative — 0 is meaningful (it disables ONLY the periodic
+// offsets flush, the detach write stays), so unlike the control-plane
+// periods it is not required to be positive. Omitted keeps the runtime
+// default.
+func TestValidate_ClusterOffsetFlushInterval(t *testing.T) {
+	base := func() *Config {
+		return &Config{
+			Transport: validTransport(),
+			Server:    validServer(),
+			Broker: BrokerConfig{
+				Type:  "redis",
+				Redis: RedisConfig{Addr: "localhost:6379", StreamApproximate: true},
+			},
+			Cluster: ClusterConfig{Enabled: true, NodeID: "node-a", Backend: "redis", HMACKey: "0123456789abcdef0123456789abcdef"},
+		}
+	}
+
+	cfg := base()
+	assert.NoError(t, cfg.Validate(), "an omitted offset_flush_interval is valid (runtime default applies)")
+
+	cfg = base()
+	cfg.Cluster.OffsetFlushInterval = "60s"
+	assert.NoError(t, cfg.Validate(), "an explicit positive interval is valid")
+
+	cfg = base()
+	cfg.Cluster.OffsetFlushInterval = "0s"
+	assert.NoError(t, cfg.Validate(), "an explicit 0 disables only the periodic flush (S1M-13 §2)")
+
+	cfg = base()
+	cfg.Cluster.OffsetFlushInterval = "-5s"
+	assert.ErrorContains(t, cfg.Validate(), "cluster.offset_flush_interval must be >= 0")
+
+	cfg = base()
+	cfg.Cluster.OffsetFlushInterval = "garbage"
+	assert.ErrorContains(t, cfg.Validate(), "invalid duration for cluster.offset_flush_interval")
+}
+
 // S1M-11 (design §3.3 检测 / §3.2 自审): the control-plane period and window
 // keys parse as durations and must be positive; leave_rate is a non-negative
 // int. Omitted keys keep the runtime defaults.

@@ -12,10 +12,20 @@ import (
 )
 
 const (
-	// defaultClusterSessionSnapshotTTL is the snapshot / owner-set TTL.
+	// defaultClusterSessionSnapshotTTL is the snapshot / owner-set TTL. The
+	// offsets HASH (S1M-13) shares the snapshot's lifetime: every write
+	// passes this value, so the resume checkpoint decays with the same
+	// horizon as the snapshot it complements.
 	defaultClusterSessionSnapshotTTL = 24 * time.Hour
 	defaultClusterQueryProjectionTTL = 10 * time.Minute
 )
+
+// DefaultOffsetFlushInterval is the periodic offsets-HASH flush period
+// (S1M-13, design §3.7: cluster.offset_flush_interval, default 60s). 0
+// disables ONLY the periodic flush — the detach write stays, because for a
+// 0-configured deployment it is the session's only remaining persistence
+// point.
+const DefaultOffsetFlushInterval = 60 * time.Second
 
 // DefaultResumeWindow is the detached retention window applied when
 // cluster.resume_window is not configured (S1M-10, design §3.2 detached
@@ -133,6 +143,21 @@ func (noopSessionDirectory) ReleaseSessionStates(_ context.Context, leases []*Cl
 // to refresh (OwnerSessionSetRefresher, S1M-11).
 func (noopSessionDirectory) TouchOwnerSessions(context.Context, string, string, time.Duration) error {
 	return nil
+}
+
+// WriteSessionOffsets on the noop directory writes nothing and succeeds:
+// there is no remote offsets HASH behind the call (SessionOffsetWriter,
+// S1M-13). H then reads as absent on every resume, which the max(S,H,C)
+// checkpoint treats as a safe missing input.
+func (noopSessionDirectory) WriteSessionOffsets(context.Context, string, map[string]uint64, time.Duration) error {
+	return nil
+}
+
+// GetSessionResumeState on the noop directory reports everything absent,
+// matching its standalone reads: the resume path classifies the session as
+// non-remote exactly like today (SessionResumeStateGetter, S1M-13).
+func (noopSessionDirectory) GetSessionResumeState(context.Context, string) (*ClusterSessionLease, *ClusterSessionSnapshot, map[string]uint64, error) {
+	return nil, nil, nil, nil
 }
 
 func (noopSessionDirectory) AddUserSession(context.Context, string, string, string, time.Duration) error {
@@ -437,6 +462,11 @@ func (n *Node) deleteClusterSessionState(ctx context.Context, sessionID, namespa
 		return nil
 	}
 
+	// S1M-13: the session's cluster state is ending (close / detached
+	// resume-window expiry) — drop the local flushed-value table entry so the
+	// periodic flush never compares against (or rewrites for) a dead session.
+	n.offsetFlushDrop(sessionID)
+
 	directory := n.clusterSessionDirectory()
 
 	if releaser, ok := directory.(SessionStateReleaser); ok {
@@ -524,19 +554,14 @@ func (n *Node) clusterSessionSnapshot(client *Client) *ClusterSessionSnapshot {
 	// Per-channel last delivered offset: read back from the hub subscriber
 	// record (the same re-read pattern as the ephemeral flag). Zero offsets
 	// (nothing delivered, or transient-only) are omitted from the snapshot.
-	channelOffsets := make(map[string]uint64, len(channels))
 	for _, channel := range channels {
 		ephemeral := false
-		var deliveredOffset uint64
 		if sub, ok := n.hub.LookupSubscriber(channel, client); ok {
 			ephemeral = sub.Ephemeral
-			deliveredOffset = sub.DeliveredOffset
 		}
 		subscriptions = append(subscriptions, ClusterSubscriptionSnapshot{Channel: channel, Ephemeral: ephemeral})
-		if deliveredOffset > 0 {
-			channelOffsets[channel] = deliveredOffset
-		}
 	}
+	channelOffsets := n.hubSubscriberOffsets(client, channels)
 
 	snapshot := &ClusterSessionSnapshot{
 		SessionID:     sessionID,
@@ -566,6 +591,258 @@ func (n *Node) clusterSessionSnapshot(client *Client) *ClusterSessionSnapshot {
 		snapshot.BrokerEpoch = n.broker.Epoch()
 	}
 	return snapshot
+}
+
+// hubSubscriberOffsets reads the per-channel Max Written offsets
+// (Subscriber.DeliveredOffset) of one session's exact subscriptions from the
+// hub. Zero offsets (nothing delivered, transient-only publications) and
+// wildcard patterns are omitted — the same shape
+// ClusterSessionSnapshot.ChannelOffsets carries. Shared by the snapshot
+// builder and the offsets-HASH write face (S1M-13) so both extractors can
+// never drift.
+func (n *Node) hubSubscriberOffsets(client *Client, channels []string) map[string]uint64 {
+	offsets := make(map[string]uint64, len(channels))
+	for _, channel := range channels {
+		if sub, ok := n.hub.LookupSubscriber(channel, client); ok && sub.DeliveredOffset > 0 {
+			offsets[channel] = sub.DeliveredOffset
+		}
+	}
+	return offsets
+}
+
+// writeSessionOffsets is the detach-time write of the offsets HASH
+// (S1M-13 写入面一, design §3.2:238-243): one best-effort write per detach,
+// reading the hub's current DeliveredOffset values and persisting the
+// non-zero ones (HSET + PEXPIRE in one round trip). A missing or failed
+// write never blocks the detach: H is only one of the three max(S,H,C)
+// resume inputs, and its absence degrades the checkpoint, never its safety.
+// On success the flushed-value table is updated so the periodic flush does
+// not immediately rewrite the same values (detach 后不重写).
+func (n *Node) writeSessionOffsets(ctx context.Context, c *Client) error {
+	if !n.ClusterEnabled() || c == nil {
+		return nil
+	}
+	writer, ok := n.clusterSessionDirectory().(cluster.SessionOffsetWriter)
+	if !ok {
+		// Legacy directory (no write face): don't write — H stays absent,
+		// which the max(S,H,C) checkpoint treats as a safe missing input.
+		return nil
+	}
+	offsets := n.hubSubscriberOffsets(c, c.SubscribedChannels())
+	if len(offsets) == 0 {
+		return nil
+	}
+	wctx, cancel := context.WithTimeout(ctx, clusterStepTimeout)
+	defer cancel()
+	if err := writer.WriteSessionOffsets(wctx, c.SessionID(), offsets, defaultClusterSessionSnapshotTTL); err != nil {
+		return err
+	}
+	n.offsetFlushMarkFlushed(c.SessionID(), offsets)
+	return nil
+}
+
+// flushedOffsets is the last-flushed value table of the periodic offsets
+// flush (S1M-13 写入面二, design §3.2:243): session → channel → the value
+// this node last persisted. Change detection compares the hub's current
+// values against it — a session whose values are unchanged costs ZERO Redis
+// commands per tick (稳态零命令), a session with new deliveries is flushed
+// inside one interval (不丢变化), and a failed write leaves the table stale
+// so the next tick retries. Memory scale is sessions × channels per node
+// (design §1.2 envelope: tens of thousands of connections, ~10^5 entries).
+type flushedOffsets struct {
+	mu      sync.Mutex
+	entries map[string]map[string]uint64
+}
+
+func newFlushedOffsets() *flushedOffsets {
+	return &flushedOffsets{entries: make(map[string]map[string]uint64)}
+}
+
+// changed reports whether current differs from the last flushed values for
+// sessionID (a session with no table entry always counts as changed once it
+// has offsets).
+func (f *flushedOffsets) changed(sessionID string, current map[string]uint64) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	last, ok := f.entries[sessionID]
+	if !ok || len(last) != len(current) {
+		return true
+	}
+	for channel, offset := range current {
+		if last[channel] != offset {
+			return true
+		}
+	}
+	return false
+}
+
+// mark records the values just persisted for sessionID.
+func (f *flushedOffsets) mark(sessionID string, values map[string]uint64) {
+	if sessionID == "" {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(values) == 0 {
+		delete(f.entries, sessionID)
+		return
+	}
+	copied := make(map[string]uint64, len(values))
+	for channel, offset := range values {
+		copied[channel] = offset
+	}
+	f.entries[sessionID] = copied
+}
+
+// drop removes sessionID's table entry (注销 / resume-window expiry / fence:
+// the session's hub state is gone or moved away, so there is nothing to
+// compare against anymore).
+func (f *flushedOffsets) drop(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.entries, sessionID)
+}
+
+// retain prunes entries whose session is no longer hosted by the hub — the
+// bounded-table companion of drop for paths that bypass the release (e.g. a
+// fenced takeover whose session object leaves this node without this node
+// observing the release). Runs on the flush tick.
+func (f *flushedOffsets) retain(alive func(sessionID string) bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for sessionID := range f.entries {
+		if !alive(sessionID) {
+			delete(f.entries, sessionID)
+		}
+	}
+}
+
+// startOffsetFlushLoop launches the periodic offsets flush (S1M-13 写入面二).
+// It runs only when the cluster is enabled, an interval is configured (>0)
+// and the directory implements SessionOffsetWriter — otherwise the periodic
+// face is off entirely (interval 0 = 周期刷盘关闭, detach 写保留).
+func (n *Node) startOffsetFlushLoop(ctx context.Context) {
+	if !n.ClusterEnabled() || n.offsetFlushInterval <= 0 {
+		return
+	}
+	if _, ok := n.clusterSessionDirectory().(cluster.SessionOffsetWriter); !ok {
+		return
+	}
+	n.offsetFlushMu.Lock()
+	if n.offsetFlushCancel != nil {
+		n.offsetFlushMu.Unlock()
+		return
+	}
+	loopCtx, cancel := context.WithCancel(ctx)
+	n.offsetFlushCancel = cancel
+	n.offsetFlushMu.Unlock()
+
+	n.offsetFlushWG.Add(1)
+	go func() {
+		defer n.offsetFlushWG.Done()
+		ticker := time.NewTicker(n.offsetFlushInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-loopCtx.Done():
+				return
+			case <-ticker.C:
+				n.flushChangedSessionOffsets(loopCtx)
+			}
+		}
+	}()
+}
+
+// stopOffsetFlushLoop cancels the periodic flush and waits (bounded) for the
+// goroutine to exit. Called from Node.Shutdown before the cluster control
+// plane (and its Redis clients) are torn down.
+func (n *Node) stopOffsetFlushLoop() {
+	n.offsetFlushMu.Lock()
+	cancel := n.offsetFlushCancel
+	n.offsetFlushCancel = nil
+	n.offsetFlushMu.Unlock()
+	if cancel == nil {
+		return
+	}
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		n.offsetFlushWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(clusterStepTimeout):
+		// The tick never blocks longer than its per-session write budget
+		// times the session count; leaving the goroutine to exit on its own
+		// after the canceled context is observed is safe (the directory is
+		// closed only after this budget elapses).
+	}
+}
+
+// flushChangedSessionOffsets is one flush tick: every locally hosted session
+// whose Max Written offsets differ from the last flushed values gets one
+// pipeline write (HSET + PEXPIRE). Unchanged sessions cost zero commands;
+// the table is pruned of sessions the hub no longer hosts.
+func (n *Node) flushChangedSessionOffsets(ctx context.Context) {
+	writer, ok := n.clusterSessionDirectory().(cluster.SessionOffsetWriter)
+	if !ok {
+		return
+	}
+	if n.offsetFlushTable == nil {
+		return
+	}
+	for _, session := range n.hub.Sessions() {
+		if ctx.Err() != nil {
+			return
+		}
+		sessionID := session.SessionID()
+		current := n.hubSubscriberOffsets(session, session.SubscribedChannels())
+		if len(current) == 0 {
+			continue
+		}
+		if !n.offsetFlushTable.changed(sessionID, current) {
+			continue
+		}
+		wctx, cancel := context.WithTimeout(ctx, clusterStepTimeout)
+		err := writer.WriteSessionOffsets(wctx, sessionID, current, defaultClusterSessionSnapshotTTL)
+		cancel()
+		if err != nil {
+			// Leave the table stale: the next tick retries (不丢变化).
+			log.WarnContext(ctx, "failed to flush session offsets",
+				err, "session", sessionID, "channels", len(current))
+			continue
+		}
+		n.offsetFlushTable.mark(sessionID, current)
+	}
+	// Prune entries for sessions this node no longer hosts (fenced takeovers
+	// bypass the local release path).
+	hosted := func(sessionID string) bool {
+		return n.hub.LookupSession(sessionID) != nil
+	}
+	n.offsetFlushTable.retain(hosted)
+}
+
+// offsetFlushMarkFlushed records values just persisted by any writer (detach
+// write and periodic flush share the table) so the next tick sees them as
+// unchanged.
+func (n *Node) offsetFlushMarkFlushed(sessionID string, values map[string]uint64) {
+	if n.offsetFlushTable == nil {
+		return
+	}
+	n.offsetFlushTable.mark(sessionID, values)
+}
+
+// offsetFlushDrop removes one session's flushed-value entry (deregistration
+// path).
+func (n *Node) offsetFlushDrop(sessionID string) {
+	if n.offsetFlushTable == nil {
+		return
+	}
+	n.offsetFlushTable.drop(sessionID)
 }
 
 // recentClaims tracks the session IDs whose lease ownership this node

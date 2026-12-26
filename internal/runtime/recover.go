@@ -19,9 +19,10 @@ type RecoverStatus int
 const (
 	// RecoverSkipped means History was never called: recover was not
 	// requested, the channel is a wildcard pattern, channel policy denies
-	// recovery, a resume snapshot carries no server-recorded offset, or a
-	// non-resume recover carries no cursor and the session has no
-	// server-recorded delivered offset (§4.1).
+	// recovery, a resume carries no recovery point at all (snapshot offset,
+	// flushed offsets HASH entry and client cursor all absent — S1M-13
+	// max(S,H,C)), or a non-resume recover carries no cursor and the session
+	// has no server-recorded delivered offset (§4.1).
 	RecoverSkipped RecoverStatus = iota
 	// RecoverOK means History succeeded (possibly with zero publications).
 	RecoverOK
@@ -54,10 +55,11 @@ func (s RecoverStatus) String() string {
 // ChannelRecovery is the outcome of one replay for one channel. The streamed
 // publications go out through the session's Send during recoverSubscription;
 // the struct only carries the authoritative cursor and status for the
-// per-channel RecoverComplete. Offset is the authoritative echo (last
-// delivered offset, or the pre-replay cursor for skipped/failed/empty), with
-// OffsetSet false when the offset is deliberately unset (fresh start with an
-// empty batch).
+// per-channel RecoverComplete. Offset is the SAFE checkpoint echo (B1 §7.3
+// three-value model): the last written offset when nothing disproves
+// continuity or a full batch must stay pageable, the pre-replay checkpoint
+// when a gap (or an epoch reset) means continuity is unproven, and unset
+// for a fresh/epoch-reset start with an empty batch.
 type ChannelRecovery struct {
 	Channel   string
 	Status    RecoverStatus
@@ -68,6 +70,13 @@ type ChannelRecovery struct {
 	gap       bool
 	gapReason sharedv2.GapReason
 	pubCount  int
+	// lastWritten is the offset of the last publication whose Send returned
+	// nil (B1 §7.3): diagnostics and test assertions only — it must never be
+	// echoed across an unproven gap.
+	lastWritten     uint64
+	lastWrittenSet  bool
+	preReplayOffset uint64
+	preReplaySet    bool
 }
 
 // offsetFrom reads the client subscription cursor's optional offset.
@@ -102,9 +111,11 @@ func (n *Node) StreamEpoch() string {
 // back as synthetic Recover=true subscriptions — the ordered-union tail of
 // PR-03 (request subscriptions first, snapshot-only channels after). The
 // recover module owns this entry contract end to end: the synthetic entries'
-// cursor is the server-recorded ChannelOffsets, and a channel missing an
-// offset is skipped by recoverySkip (never replayed from the beginning).
-// A nil snapshot classifies as non-resume and returns nil.
+// cursor is the server-recorded ChannelOffsets, and a channel with no
+// recovery point at all (snapshot offset, flushed offsets HASH entry and
+// client cursor — S1M-13 max(S,H,C)) is skipped by recoverySkip (never
+// replayed from the beginning). A nil snapshot classifies as non-resume and
+// returns nil.
 func (n *Node) SnapshotRecoverySubs(snapshot *ClusterSessionSnapshot, requestChannels, failedChannels []string) []*clientpb.Subscription {
 	if snapshot == nil {
 		return nil
@@ -189,9 +200,10 @@ func (n *Node) streamRecoveries(ctx context.Context, c *Session, in *clientpb.In
 // a Connect or Subscribe request and streams it out: every replayed
 // publication (each its own outbound frame, replay=true) is written through
 // the session's Send before the single RecoverComplete for the channel lands.
-// snapshot != nil marks a session resume: the server-recorded ChannelOffsets
-// win over the client-reported cursor, and a channel missing from
-// ChannelOffsets is skipped (never replayed from the beginning) unless the
+// snapshot != nil marks a session resume: the checkpoint is max(S, H, C) over
+// the values that exist (S = snapshot ChannelOffsets, H = FlushedOffsets from
+// the offsets HASH, C = the client cursor — S1M-13), and a channel where all
+// three are absent is skipped (never replayed from the beginning) unless the
 // client asked for a fresh start. The quota is decremented once publications
 // are delivered, so a single request shares the MaxRecoveredPublications cap
 // across all of its channels. A recovery failure never unsubscribes the
@@ -233,6 +245,9 @@ func (n *Node) recoverSubscription(
 		// this arm is defensive.
 		skip = cursorSkip
 	}
+	// B1 §7.3: the pre-replay checkpoint is the recovery starting point and
+	// the conservative echo when a gap makes continuity unproven.
+	res.preReplayOffset, res.preReplaySet = cursor, cursorSet
 	res.Offset, res.OffsetSet = cursor, cursorSet
 
 	if skip != "" {
@@ -275,7 +290,8 @@ func (n *Node) recoverSubscription(
 	}
 
 	historyPubs := historyPage.Pubs()
-	lastOffset, lastSet := cursor, cursorSet
+	// B1 §7.3 lastWritten: only a Send that returned nil advances it (a
+	// failed send breaks the loop without moving the checkpoint).
 	for _, pub := range historyPubs {
 		out := MakeOutboundMessage(in, func(o *clientpb.OutboundMessage) {
 			o.Envelope = &clientpb.OutboundMessage_Publication{
@@ -289,7 +305,7 @@ func (n *Node) recoverSubscription(
 			log.WarnContext(ctx, "replay send failed", err, "channel", sub.Channel)
 			break
 		}
-		lastOffset, lastSet = pub.Offset, true
+		res.lastWritten, res.lastWrittenSet = pub.Offset, true
 		quota.remaining--
 		res.pubCount++
 	}
@@ -298,6 +314,9 @@ func (n *Node) recoverSubscription(
 	res.gap = gap
 	res.gapReason = gapReasonV2(historyPage.GapReason)
 	if epochReset {
+		// An epoch reset is itself a gap (B1 §7.3): the safeCheckpoint below
+		// must treat continuity as unproven.
+		gap = true
 		res.gap = true
 		res.gapReason = sharedv2.GapReason_GAP_REASON_EPOCH_RESET
 	}
@@ -305,9 +324,23 @@ func (n *Node) recoverSubscription(
 		n.observeRecoveryGap(historyPage.GapReason)
 	}
 
-	// §5.4: the authoritative position is the last delivered publication's,
-	// never the plain cursor.
-	res.Offset, res.OffsetSet = lastOffset, lastSet
+	// B1 §7.3 safeCheckpoint (= the echoed RecoverComplete.position):
+	//   - a FULL batch echoes lastWritten so the client's next page
+	//     progresses instead of replaying the same range forever;
+	//   - a gap (HistoryPage.Gap or an epoch reset) on a non-full batch
+	//     echoes the pre-replay checkpoint — continuity past the cursor is
+	//     unproven, so the position must not jump over a hole (this includes
+	//     the known cross-millisecond false HeadTrimmed positive: echoing the
+	//     pre-replay checkpoint is conservative, never unsafe);
+	//   - otherwise the last written offset — and when nothing was written
+	//     (an empty batch, or a full batch whose every Send failed), the
+	//     pre-replay checkpoint: an empty batch echoes the cursor, and an
+	//     epoch reset echoes 0/unset.
+	if (len(historyPubs) == limit || !gap) && res.lastWrittenSet {
+		res.Offset, res.OffsetSet = res.lastWritten, res.lastWrittenSet
+	} else {
+		res.Offset, res.OffsetSet = res.preReplayOffset, res.preReplaySet
+	}
 
 	// Status order (P0-3): a full batch wins over RecoverEpochReset. An
 	// epoch reset that filled the batch leaves the rest of the new
@@ -339,9 +372,18 @@ func (n *Node) recoverSubscription(
 //	epochReset      the offsets were invalidated by an epoch change: recover
 //	                from the beginning.
 //
-// Only two conditions mean "from the start": sub.Fresh == true, or a resume
-// whose snapshot epoch differs from the broker epoch (both known). offset 0
-// alone never means from the start.
+// Only two conditions mean "from the start": sub.Fresh == true, or a stale
+// history generation (snapshot epoch or cursor epoch differing from the
+// broker epoch, both known). offset 0 alone never means from the start.
+//
+// S1M-13 (design §3.2:245-263, §10:806): on a resume the checkpoint is
+// max(S, H, C) over the values that exist — S = the snapshot's
+// ChannelOffsets (the subscribe-time value), H = FlushedOffsets (the offsets
+// HASH value from the detach write / periodic flush), C = the client cursor.
+// S/H/C all absent → skip. A snapshot miss alone no longer skips: a client
+// cursor or a flushed offset is a legal recovery point. No upper bound is
+// checked against C — a client-claimed cursor only affects its own replay,
+// the same self-inflicted category as fresh=true.
 func (n *Node) recoveryCursor(currentEpoch string, sub *clientpb.Subscription, snapshot *ClusterSessionSnapshot, resume bool, c *Session) (cursor uint64, curSet, epochReset bool, sinceOffset uint64, skip string) {
 	if sub.GetFresh() {
 		// Explicit from the start: ignore cursor.offset and server records.
@@ -349,19 +391,29 @@ func (n *Node) recoveryCursor(currentEpoch string, sub *clientpb.Subscription, s
 	}
 
 	if resume {
-		serverOffset, ok := snapshot.ChannelOffsets[sub.Channel]
 		if snapshot.BrokerEpoch != "" && currentEpoch != "" && snapshot.BrokerEpoch != currentEpoch {
 			// Both epochs are known and differ: the recorded offsets belong
 			// to an invalidated history generation, recover from scratch.
 			return 0, false, true, 0, ""
 		}
-		if !ok {
-			// The snapshot deliberately omits channels that never delivered
-			// history: replaying from the client cursor could flood 1000
-			// messages on every takeover.
-			return 0, false, false, 0, "resume snapshot has no server-recorded offset"
+		// A cursor tagged with a previous generation's epoch must not slice
+		// the new generation either — the same gate the non-resume branch
+		// applies, ported to the resume path (S1M-13): an old-generation
+		// cursor never switches onto new-generation history, so the whole
+		// range replays and the wire reports GAP_REASON_EPOCH_RESET.
+		if _, set := offsetFrom(sub.Cursor); set {
+			if cursorEpoch := sub.Cursor.GetStreamEpoch(); cursorEpoch != "" && currentEpoch != "" && cursorEpoch != currentEpoch {
+				return 0, false, true, 0, ""
+			}
 		}
-		return serverOffset, true, false, serverOffset + 1, ""
+		checkpoint, found := resumeCheckpoint(sub, snapshot)
+		if !found {
+			// S, H and C are all absent: there is no recovery point, and
+			// replaying from the beginning could flood 1000 messages on
+			// every takeover.
+			return 0, false, false, 0, "resume has no server-recorded, flushed or client cursor offset"
+		}
+		return checkpoint, true, false, checkpoint + 1, ""
 	}
 
 	// Non-resume: the client cursor is a hint. A set offset (including 0) is a
@@ -387,10 +439,37 @@ func (n *Node) recoveryCursor(currentEpoch string, sub *clientpb.Subscription, s
 	return 0, false, false, 0, "no cursor and no server-recorded delivered offset"
 }
 
+// resumeCheckpoint computes the S1M-13 resume checkpoint max(S, H, C) over
+// the values that exist for one channel: S = snapshot.ChannelOffsets (the
+// subscription-change value), H = snapshot.FlushedOffsets (the detach write
+// / periodic flush value), C = the client cursor offset (a set offset counts
+// even when 0, mirroring the non-resume hint semantics). found=false means
+// all three are absent → the resume is skipped.
+func resumeCheckpoint(sub *clientpb.Subscription, snapshot *ClusterSessionSnapshot) (checkpoint uint64, found bool) {
+	if s, ok := snapshot.ChannelOffsets[sub.Channel]; ok {
+		checkpoint, found = s, true
+	}
+	if h, ok := snapshot.FlushedOffsets[sub.Channel]; ok {
+		if !found || h > checkpoint {
+			checkpoint = h
+		}
+		found = true
+	}
+	if c, set := offsetFrom(sub.Cursor); set {
+		if !found || c > checkpoint {
+			checkpoint = c
+		}
+		found = true
+	}
+	return checkpoint, found
+}
+
 // recoverySkip merges the pre-History skip gates (§5.1): the wildcard /
-// channel-policy / resume-offset gates plus the non-resume cursor gate.
+// channel-policy / resume-checkpoint gates plus the non-resume cursor gate.
 // Only a gate order that skips BEFORE History may skip; everything else
-// streams.
+// streams. The resume gate is the same predicate recoveryCursor applies
+// (S1M-13: skip only when S, H and C are ALL absent — never replay a resume
+// from the beginning).
 func (n *Node) recoverySkip(currentEpoch string, sub *clientpb.Subscription, snapshot *ClusterSessionSnapshot, c *Session) string {
 	if !sub.Recover {
 		return "recover not requested"
@@ -403,14 +482,20 @@ func (n *Node) recoverySkip(currentEpoch string, sub *clientpb.Subscription, sna
 		return "channel policy denies recovery"
 	}
 	if snapshot != nil {
-		_, ok := snapshot.ChannelOffsets[sub.Channel]
-		if !ok && !sub.GetFresh() {
-			// A channel missing from ChannelOffsets is skipped (never replayed
-			// from the beginning) unless the client explicitly asked for a
-			// fresh start.
-			return "resume snapshot has no server-recorded offset"
+		if sub.GetFresh() {
+			// An explicit fresh start always runs History, snapshot or not.
+			return ""
 		}
-		return ""
+		if _, ok := snapshot.ChannelOffsets[sub.Channel]; ok {
+			return ""
+		}
+		if _, ok := snapshot.FlushedOffsets[sub.Channel]; ok {
+			return ""
+		}
+		if _, set := offsetFrom(sub.Cursor); set {
+			return ""
+		}
+		return "resume has no server-recorded, flushed or client cursor offset"
 	}
 	// Non-resume, fresh, recover=true: History always runs.
 	if sub.GetFresh() {
@@ -532,6 +617,12 @@ func (n *Node) finishRecovery(ctx context.Context, c *Session, in *clientpb.Inbo
 		"status", res.Status.String(),
 		"count", res.pubCount,
 		"truncated", res.Status == RecoverTruncated,
+	}
+	// B1 §7.3: lastWritten is diagnostics-only (never echoed across a gap),
+	// so it lands in the log line but never in the RecoverComplete position
+	// when a gap holds the echo back at the pre-replay checkpoint.
+	if res.lastWrittenSet {
+		fields = append(fields, "last_written", res.lastWritten, "position", res.Offset, "position_set", res.OffsetSet)
 	}
 	if res.Err != nil {
 		fields = append(fields, "error", res.Err)

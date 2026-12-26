@@ -44,6 +44,20 @@ type fakeSessionDirectory struct {
 	userSessions map[string][]string
 	addedUsers   []userSessionEntry
 	removedUsers []userSessionEntry
+
+	// offsets mirror + write log (S1M-13): sessionOffsets backs
+	// GetSessionResumeState's H values, offsetWrites records every
+	// WriteSessionOffsets call in order so the detach-write and flush-loop
+	// tests can assert what was persisted and how often.
+	sessionOffsets map[string]map[string]uint64
+	offsetWrites   []fakeOffsetWrite
+}
+
+// fakeOffsetWrite is one recorded WriteSessionOffsets call.
+type fakeOffsetWrite struct {
+	sessionID string
+	offsets   map[string]uint64
+	ttl       time.Duration
 }
 
 type userSessionEntry struct {
@@ -168,6 +182,68 @@ func (f *fakeSessionDirectory) ListUserSessions(_ context.Context, namespace, us
 		return nil, nil
 	}
 	return append([]string(nil), f.userSessions[namespace+"\x00"+userID]...), nil
+}
+
+// WriteSessionOffsets records the call and mirrors it into sessionOffsets
+// (SessionOffsetWriter, S1M-13): zero-valued and empty-channel entries are
+// skipped like the production implementations. A nil receiver (embedded-nil
+// wrappers like failingGetLeaseDirectory) writes nothing — the promoted
+// method must not turn a fixture into a panic.
+func (f *fakeSessionDirectory) WriteSessionOffsets(_ context.Context, sessionID string, offsets map[string]uint64, ttl time.Duration) error {
+	if f == nil {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	copied := make(map[string]uint64, len(offsets))
+	for channel, offset := range offsets {
+		if channel == "" || offset == 0 {
+			continue
+		}
+		copied[channel] = offset
+	}
+	if len(copied) == 0 {
+		return nil
+	}
+	f.offsetWrites = append(f.offsetWrites, fakeOffsetWrite{sessionID: sessionID, offsets: copied, ttl: ttl})
+	if f.sessionOffsets == nil {
+		f.sessionOffsets = make(map[string]map[string]uint64)
+	}
+	stored := f.sessionOffsets[sessionID]
+	if stored == nil {
+		stored = make(map[string]uint64)
+		f.sessionOffsets[sessionID] = stored
+	}
+	for channel, offset := range copied {
+		stored[channel] = offset
+	}
+	return nil
+}
+
+// GetSessionResumeState returns the triple in one call (SessionResumeStateGetter,
+// S1M-13): lease, snapshot and the offsets mirror, with the same per-value
+// nil semantics as the standalone getters. A nil receiver (embedded-nil
+// wrappers like failingGetLeaseDirectory) reads as all-absent, so the fused
+// read keeps reporting the overridden GetSessionLease's error instead of
+// panicking on the promoted method.
+func (f *fakeSessionDirectory) GetSessionResumeState(_ context.Context, sessionID string) (*ClusterSessionLease, *ClusterSessionSnapshot, map[string]uint64, error) {
+	if f == nil {
+		return nil, nil, nil, nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	lease := f.lease
+	if f.leases != nil {
+		lease = f.leases[sessionID]
+	}
+	var offsets map[string]uint64
+	if stored := f.sessionOffsets[sessionID]; len(stored) > 0 {
+		offsets = make(map[string]uint64, len(stored))
+		for channel, offset := range stored {
+			offsets[channel] = offset
+		}
+	}
+	return lease, f.snapshot, offsets, nil
 }
 
 type fakeClusterCommandBus struct {

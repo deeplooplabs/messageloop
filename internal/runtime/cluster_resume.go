@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/lynxland/x/log"
 
+	"github.com/deeplooplabs/messageloop/internal/cluster"
 	"github.com/deeplooplabs/messageloop/pkg/topics"
 )
 
@@ -36,9 +37,31 @@ func (n *Node) resumeRemoteSession(ctx context.Context, client *Client, sessionI
 	}
 
 	directory := n.clusterSessionDirectory()
-	lease, err := directory.GetSessionLease(ctx, sessionID)
-	if err != nil {
-		return nil, false, err
+	// S1M-13: the resume read is a fused lease + snapshot + offsets HASH
+	// pipeline (SessionResumeStateGetter, design §3.2 resume 检查点) — the
+	// two serial GET round trips collapse into one RT that also carries the
+	// offsets HASH (H of the max(S,H,C) checkpoint). Directories without the
+	// fused read keep the two standalone GETs and leave H absent. The
+	// per-value nil semantics are identical on both paths, and the takeover
+	// / rollback / dead-owner rules below are untouched.
+	var (
+		lease          *ClusterSessionLease
+		snapshot       *ClusterSessionSnapshot
+		flushedOffsets map[string]uint64
+		err            error
+		fused          bool
+	)
+	if getter, ok := directory.(cluster.SessionResumeStateGetter); ok {
+		fused = true
+		lease, snapshot, flushedOffsets, err = getter.GetSessionResumeState(ctx, sessionID)
+		if err != nil {
+			return nil, false, err
+		}
+	} else {
+		lease, err = directory.GetSessionLease(ctx, sessionID)
+		if err != nil {
+			return nil, false, err
+		}
 	}
 	if lease == nil {
 		return nil, false, nil
@@ -61,12 +84,19 @@ func (n *Node) resumeRemoteSession(ctx context.Context, client *Client, sessionI
 		return nil, false, DisconnectInvalidToken
 	}
 
-	snapshot, err := directory.GetSessionSnapshot(ctx, sessionID)
-	if err != nil {
-		return nil, false, err
+	if !fused {
+		snapshot, err = directory.GetSessionSnapshot(ctx, sessionID)
+		if err != nil {
+			return nil, false, err
+		}
 	}
 	if snapshot == nil {
 		return nil, false, nil
+	}
+	// H rides the snapshot as the transient FlushedOffsets field: it never
+	// enters the stored blob, only this recovery path's cursor decision.
+	if flushedOffsets != nil {
+		snapshot.FlushedOffsets = flushedOffsets
 	}
 
 	// Claim the lease atomically with CompareAndSwapSessionLease: another

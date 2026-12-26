@@ -142,6 +142,14 @@ func (r nodeRuntime) ReleaseClusterSessionState(ctx context.Context, sessionID, 
 // S1M-10) to the session plane: Detach arms its expiry timer from here.
 func (r nodeRuntime) ResumeWindow() time.Duration { return r.n.resumeWindow }
 
+// FlushSessionOffsets is the detach-time offsets HASH write (S1M-13 写入面一,
+// design §3.2 快照与偏移): the Node reads the session's Max Written offsets
+// from the hub and persists the non-zero ones through the directory's
+// SessionOffsetWriter. Best-effort by contract: the session plane only warns.
+func (r nodeRuntime) FlushSessionOffsets(ctx context.Context, c *session.Session) error {
+	return r.n.writeSessionOffsets(ctx, c)
+}
+
 func (r nodeRuntime) AdjustClusterChannelSubscriptionsTimeout(channel string, delta int64) {
 	r.n.adjustClusterChannelSubscriptionsTimeout(channel, delta)
 }

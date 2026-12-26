@@ -100,6 +100,7 @@ var envConfigKeys = []string{
 	"cluster.membership_interval",
 	"cluster.reconcile_interval",
 	"cluster.presence_grace",
+	"cluster.offset_flush_interval",
 	"cluster.leave_rate",
 	"cluster.hmac_key",
 	"cluster.hmac_key_file",

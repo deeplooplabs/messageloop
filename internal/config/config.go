@@ -89,6 +89,15 @@ type ClusterConfig struct {
 	// Duration string; omitted → the runtime default (60s); explicit values
 	// must parse and be positive.
 	PresenceGrace string `yaml:"presence_grace" json:"presence_grace" mapstructure:"presence_grace"`
+	// OffsetFlushInterval is the periodic flush period of the per-session
+	// offsets HASH (S1M-13, design §3.2:243 / §3.7): once per interval the
+	// node pipelines HSET+PEXPIRE for every session whose Max Written
+	// offsets changed since the last flush. Duration string; omitted → the
+	// runtime default (60s); explicit values must parse and be
+	// non-negative. 0 disables ONLY the periodic flush — the detach-time
+	// write stays (a 0 deployment's intent is to shed the periodic Redis
+	// load, not to remove the offsets' only persistence point).
+	OffsetFlushInterval string `yaml:"offset_flush_interval" json:"offset_flush_interval" mapstructure:"offset_flush_interval"`
 	// LeaveRate caps the synthetic presence leaves of the cleanup phase 2
 	// (S1M-11), per second. Omitted → the runtime default (2000); explicit
 	// values must be non-negative (0 applies the default).
@@ -908,6 +917,20 @@ func (c *Config) Validate() error {
 		}
 		if d < 0 {
 			return fmt.Errorf("cluster.resume_window must be >= 0 (0 disables the detached retention timer), got %q", c.Cluster.ResumeWindow)
+		}
+	}
+
+	// cluster.offset_flush_interval (S1M-13, design §3.7): an explicit value
+	// must parse and be non-negative — 0 is meaningful (it disables ONLY the
+	// periodic offsets flush; the detach write stays), so unlike the
+	// control-plane periods above it is not required to be positive.
+	if c.Cluster.OffsetFlushInterval != "" {
+		d, err := time.ParseDuration(c.Cluster.OffsetFlushInterval)
+		if err != nil {
+			return fmt.Errorf("invalid duration for cluster.offset_flush_interval: %w", err)
+		}
+		if d < 0 {
+			return fmt.Errorf("cluster.offset_flush_interval must be >= 0 (0 disables the periodic offsets flush), got %q", c.Cluster.OffsetFlushInterval)
 		}
 	}
 
