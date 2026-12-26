@@ -308,7 +308,14 @@ func TestSession_WriteEOF_ClosesWith3000(t *testing.T) {
 	})
 	require.ErrorIs(t, sess.Send(ctx, dataMsg), io.EOF, "the caller must observe the write error")
 
-	require.Eventually(t, func() bool { return sess.State() == SessionClosed }, time.Second, time.Millisecond)
+	// The state flip (closeTerminal) precedes the terminal Transport.Close:
+	// the teardown (presence leave, subscription removal) runs between them,
+	// so under load the recorded reason can land later than SessionClosed.
+	// Wait for the composite condition, like the data/control-lane tests
+	// above (the fixture's record is mutex-guarded; polling is race-safe).
+	require.Eventually(t, func() bool {
+		return sess.State() == SessionClosed && len(transport.record()) > 0
+	}, time.Second, time.Millisecond)
 	reasons := transport.record()
 	require.NotEmpty(t, reasons)
 	assert.Equal(t, DisconnectConnectionClosed.Code, reasons[0].Code,
