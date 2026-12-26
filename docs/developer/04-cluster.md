@@ -33,7 +33,7 @@ MessageLoop 可以以两种形态运行：
 ### 2.1 前提
 
 1. `broker.type: redis` 且 `broker.redis.addr` 已配置。集群控制面与 broker 共用同一个 `broker.redis` 配置段（`addr` / `password` / `db` 等，见 cmd/server/main.go 的 `setupCluster`），不单独配置 Redis 连接。
-2. 集群内所有节点的 `broker.redis` 必须指向同一个 Redis 实例与同一个 DB，共享同一键空间（所有键以 `ml2:` 前缀隔离，见第 3 节）。指向不同实例或 DB 的节点彼此不可见。
+2. 集群内所有节点的 `broker.redis` 必须指向同一个 Redis 实例与同一个 DB，共享同一键空间（所有键以 `ml:` 前缀隔离，见第 3 节）。指向不同实例或 DB 的节点彼此不可见。
 3. 每个节点必须有全局唯一的 `cluster.node_id`。
 4. 全集群共用同一个 HMAC 命令总线密钥（`cluster.hmac_key` 或 `cluster.hmac_key_file`，至少 32 字节）。
 
@@ -56,7 +56,7 @@ MessageLoop 可以以两种形态运行：
 
 HMAC 密钥校验分两层：`Validate()` 在配置期拒绝两源同设、均未设置与内联密钥不足 32 字节；启动接线 `ClusterConfig.ResolveHMACKey()` 负责读取密钥文件并做最终长度检查，失败即拒绝启动。详见[《配置参考》](02-configuration.md) cluster 节。
 
-**进程实例标识（IncarnationID）**不来自配置：启动时对该节点的 node_epoch 计数器发号一次（Redis 后端 `INCR ml2:cluster:node_epoch:<nodeID>`，internal/runtime 装配；`memory`/`noop` 后端用进程内单调计数器），`IncarnationID` 就是 epoch 的十进制字符串（`"1"`、`"2"`……）。该键刻意不在 `ml2:cluster:node:` 前缀下，不会被节点租约扫描收割。Redis 后端无法分配时拒绝启动，不回落随机 ID。数值形式的 IncarnationID 可比较新旧（`NodeEpochNewer`，internal/cluster/epoch.go）；非数值形式的测试 ID（如 `inc-a`）原样保留、不可比较。节点的完整身份是 `(NodeID, IncarnationID)` 二元组：旧进程重启后得到更大的 IncarnationID，从而与旧实例的租约区分开。
+**进程实例标识（IncarnationID）**不来自配置：启动时对该节点的 node_epoch 计数器发号一次（Redis 后端 `INCR ml:cluster:node_epoch:<nodeID>`，internal/runtime 装配；`memory`/`noop` 后端用进程内单调计数器），`IncarnationID` 就是 epoch 的十进制字符串（`"1"`、`"2"`……）。该键刻意不在 `ml:cluster:node:` 前缀下，不会被节点租约扫描收割。Redis 后端无法分配时拒绝启动，不回落随机 ID。数值形式的 IncarnationID 可比较新旧（`NodeEpochNewer`，internal/cluster/epoch.go）；非数值形式的测试 ID（如 `inc-a`）原样保留、不可比较。节点的完整身份是 `(NodeID, IncarnationID)` 二元组：旧进程重启后得到更大的 IncarnationID，从而与旧实例的租约区分开。
 
 ### 2.3 两节点配置示例
 
@@ -127,12 +127,12 @@ cluster:
 
 每个节点的存在性由一个节点租约（node lease）记录表达（`ClusterNodeLease`：`NodeID`、`IncarnationID`、`StartedAt`、`ExpiresAt`）：
 
-- **键**：`ml2:cluster:node:<nodeID>:<incarnationID>`（pkg/redisbroker/cluster_directory.go 的 `nodeLeaseKey`），值为租约 JSON。
+- **键**：`ml:cluster:node:<nodeID>:<incarnationID>`（pkg/redisbroker/cluster_directory.go 的 `nodeLeaseKey`），值为租约 JSON。
 - **TTL**：90 秒（`defaultClusterNodeLeaseTTL`）。
 - **续租**：`ClusterNodeLeaseManager`（internal/runtime/cluster_state.go）启动时立即写一次租约（失败即组件启动失败），之后每 30 秒（`defaultClusterNodeLeaseRenewInterval`）续租一次。续租失败只记警告日志、不中断节点运行（节点租约随后到期自然退出集群）；失败连续升级：失败次数达到 TTL/间隔比值时日志级别升为 Error，并计入指标 `messageloop_cluster_node_lease_renew_failures_total`。
 - **离开**：节点没有主动注销机制——进程退出后，其租约在 90 秒内自然过期消失（优雅关闭 `Cluster.Shutdown` 只是停止续租）。修复器的 membership 节拍（默认 5 秒 ±20% 抖动的节点租约扫描，见第 6 节）发现某 incarnation 从存活集合中消失（或租约已过期）即触发 `OnLeave`：立即删除该死 incarnation 名下的全部会话租约（作废其 fencing，同步清理 user 索引）并删除其 owner 投影，不必等 600 秒会话 TTL；宽限期 = 一次扫描周期。节点自身的 incarnation 永远不会被自己 `OnLeave`。
 
-节点发现通过扫描节点租约键实现：命令总线的 `BroadcastCommand` 用 `SCAN ml2:cluster:node:*` 枚举存活节点，每个租约键对应一个可投递目标。租约过期即从广播目标中消失。节点身份是 `(NodeID, IncarnationID)`，同一 `node_id` 的旧实例（已重启产生新 `IncarnationID`）会与新实例并存一段时间，直到旧租约过期——期间广播可能向同一逻辑节点的两个实例各投递一份命令，但已死的旧实例不会应答，其命令以失败结果呈现，不产生实际副作用。
+节点发现通过扫描节点租约键实现：命令总线的 `BroadcastCommand` 用 `SCAN ml:cluster:node:*` 枚举存活节点，每个租约键对应一个可投递目标。租约过期即从广播目标中消失。节点身份是 `(NodeID, IncarnationID)`，同一 `node_id` 的旧实例（已重启产生新 `IncarnationID`）会与新实例并存一段时间，直到旧租约过期——期间广播可能向同一逻辑节点的两个实例各投递一份命令，但已死的旧实例不会应答，其命令以失败结果呈现，不产生实际副作用。
 
 ### 3.3 命令总线
 
@@ -142,15 +142,15 @@ cluster:
 
 | 键 | 用途 |
 | --- | --- |
-| `ml2:cluster:cmd:stream:<nodeID>:<incarnationID>` | 请求 inbox 流：发给指定节点实例的命令 `XADD` 到该流（近似 `MAXLEN ~ 10000` 截断）；每条流带一个固定名为 `inbox` 的 consumer group，消费者名即本进程 incarnationID；节点实例启动时 `XGROUP CREATE ... MKSTREAM`（已存在则忽略 BUSYGROUP），用 `XREADGROUP ... >` 读新消息，并周期 `XAUTOCLAIM`（idle ≥ 30 秒）认领崩溃消费者留下的 pending 条目，处理完一律 `XACK` |
-| `ml2:cluster:cmd:reply:<commandID>` | 应答通道：每个命令生成一个随机 UUID 应答通道，命令入流前把通道名写入命令元数据；应答经 Pub/Sub 返回 |
-| `ml2:cluster:cmd:state:<commandID>` | 命令状态键：持久化命令的终态结果，也是命令去重（dedupe）的依据 |
+| `ml:cluster:cmd:stream:<nodeID>:<incarnationID>` | 请求 inbox 流：发给指定节点实例的命令 `XADD` 到该流（近似 `MAXLEN ~ 10000` 截断）；每条流带一个固定名为 `inbox` 的 consumer group，消费者名即本进程 incarnationID；节点实例启动时 `XGROUP CREATE ... MKSTREAM`（已存在则忽略 BUSYGROUP），用 `XREADGROUP ... >` 读新消息，并周期 `XAUTOCLAIM`（idle ≥ 30 秒）认领崩溃消费者留下的 pending 条目，处理完一律 `XACK` |
+| `ml:cluster:cmd:reply:<commandID>` | 应答通道：每个命令生成一个随机 UUID 应答通道，命令入流前把通道名写入命令元数据；应答经 Pub/Sub 返回 |
+| `ml:cluster:cmd:state:<commandID>` | 命令状态键：持久化命令的终态结果，也是命令去重（dedupe）的依据 |
 
 **发送流程（`SendCommand`）**：
 
 1. 生成 `CommandID`（未指定时），标记 `IssuedBy`（发送方 NodeID，仅审计用途，见下方信任边界）与 `IssuedAt`。
 2. **目标存活预检**：读取目标节点的租约，目标实例没有存活租约时直接返回 `TARGET_NODE_NOT_ALIVE`——不入流、不等待超时。这让"向已死节点发命令"快速失败（例如跨节点恢复立即走死节点降级路径），而不是白等一个必然超时的应答。
-3. 查询 `ml2:cluster:cmd:state:<commandID>`：若已有终态结果，直接返回（去重命中）；若处于 `pending`，返回 `in_progress`。
+3. 查询 `ml:cluster:cmd:state:<commandID>`：若已有终态结果，直接返回（去重命中）；若处于 `pending`，返回 `in_progress`。
 4. 创建随机应答通道并 `SUBSCRIBE`，把通道名写入命令元数据。
 5. **签名**：`SignCommand` 以节点配置的 HMAC 密钥对命令的规范字节（internal/cluster/hmac，逐字节固定的行式编码，不含 `IssuedBy`）计算 `hex(HMAC-SHA256)` 写入 `Signature`；签名失败则不入流。
 6. 把命令 JSON（含 `Signature`）作为单一 `payload` 字段 `XADD` 到目标节点的 inbox 流。
@@ -187,8 +187,8 @@ cluster:
 
 | 数据 | 键 | TTL | 内容要点 |
 | --- | --- | --- | --- |
-| 会话租约 | `ml2:cluster:session:lease:<sessionID>` | 默认 600 秒；按心跳配置缩短（`sessionLeaseTTL()` = `max(30s, 2×idle_timeout, 3×ping_interval, idle_timeout+20s)`，心跳禁用时保持 600s） | `SessionID`、`NodeID`、`IncarnationID`、`Namespace`、`UserID`、`ClientID`、`LeaseVersion`、`Authenticated`、`ConnectedAt`、`LastActivityAt`、`ExpiresAt` |
-| 会话快照 | `ml2:cluster:session:snapshot:<sessionID>` | 24 小时（`defaultClusterSessionSnapshotTTL`） | 会话身份（namespace/user/client/protocol）、订阅列表、逐频道 `ChannelOffsets`（上次成功投递的历史 offset）与 `BrokerEpoch`（快照时刻的 broker 世代），供精确跨节点恢复（见 4.4） |
+| 会话租约 | `ml:cluster:session:lease:<sessionID>` | 默认 600 秒；按心跳配置缩短（`sessionLeaseTTL()` = `max(30s, 2×idle_timeout, 3×ping_interval, idle_timeout+20s)`，心跳禁用时保持 600s） | `SessionID`、`NodeID`、`IncarnationID`、`Namespace`、`UserID`、`ClientID`、`LeaseVersion`、`Authenticated`、`ConnectedAt`、`LastActivityAt`、`ExpiresAt` |
+| 会话快照 | `ml:cluster:session:snapshot:<sessionID>` | 24 小时（`defaultClusterSessionSnapshotTTL`） | 会话身份（namespace/user/client/protocol）、订阅列表、逐频道 `ChannelOffsets`（上次成功投递的历史 offset）与 `BrokerEpoch`（快照时刻的 broker 世代），供精确跨节点恢复（见 4.4） |
 
 会话所有权 = 「会话租约指向的节点实例正在服务该会话」。`LeaseVersion` 是所有权代际计数：新连接从 1 起，每次 resume/takeover 递增。它被用于接管时的版本校验，防止旧代际的接管命令误伤新代际的会话。
 
@@ -235,7 +235,7 @@ Attach 失败则走真正的 `Close`（presence Leave、撤订阅、删目录状
 跨节点恢复的历史续读逻辑与本地恢复共用同一套 Replayer（internal/runtime/recover.go）：
 
 - **恢复起点**：`fresh=true` 或「resume 且快照 `BrokerEpoch` 与当前 broker epoch 不一致（两边都非空）」→ 从频道历史开头恢复；否则订阅 cursor 带 offset 时从 `offset+1` 续读；cursor 未带 offset 时回退服务端快照记录的逐频道 delivered offset（`ChannelOffsets[ch]+1`，由广播路径的投递确认填充，服务端记录优先于客户端携带值）；既无 cursor 又无服务端记录则跳过该频道的恢复。
-- **epoch 的唯一门是快照 `BrokerEpoch`**：它记录快照时刻的 broker 代际，与当前 broker epoch（Redis 部署存于 `ml2:broker:epoch`，首节点 SETNX 写入、集群共享、跨重启持久）不一致时强制全量恢复。客户端协议层的 `Position.stream_epoch` 主要用于进出线转换与客户端自身的代际判断；服务端恢复路径不校验客户端携带的 epoch。
+- **epoch 的唯一门是快照 `BrokerEpoch`**：它记录快照时刻的 broker 代际，与当前 broker epoch（Redis 部署存于 `ml:broker:epoch`，首节点 SETNX 写入、集群共享、跨重启持久；键前缀与升级/回滚窗口的 `RENAME` 步骤见[《配置参考》](02-configuration.md)键表注释）不一致时强制全量恢复。客户端协议层的 `Position.stream_epoch` 主要用于进出线转换与客户端自身的代际判断；服务端恢复路径不校验客户端携带的 epoch。
 - 全量恢复仅发生在：客户端显式要求从头（`fresh=true`）、或快照世代与当前 broker 不一致（epoch 键被清理/重建、或快照来自极旧的会话）。
 
 集群部署下的推论：epoch 键集群共享，快照的 `BrokerEpoch` 在任意节点上比对结果一致，因此跨节点恢复的续读位置判定与本地恢复完全相同。
@@ -250,8 +250,8 @@ Server API 支持按 `user_id` 对用户的全部 session 做 Publish / Disconne
 
 | 键 | 类型 | TTL | 说明 |
 | --- | --- | --- | --- |
-| `ml2:cluster:user:member:<namespace>:<userID>:<sessionID>` | string（值 `"1"`） | 与 session lease 相同 | 成员键：续期时随 lease 一起刷新 |
-| `ml2:cluster:user:sessions:<namespace>:<userID>` | set | 无（成员过期靠 repair 修剪） | 用户→session 集合；展开时 `SMEMBERS` 后逐个读 lease 校验 |
+| `ml:cluster:user:member:<namespace>:<userID>:<sessionID>` | string（值 `"1"`） | 与 session lease 相同 | 成员键：续期时随 lease 一起刷新 |
+| `ml:cluster:user:sessions:<namespace>:<userID>` | set | 无（成员过期靠 repair 修剪） | 用户→session 集合；展开时 `SMEMBERS` 后逐个读 lease 校验 |
 
 **维护**：所有 lease 写入路径共用单一 helper `SyncUserIndex`（internal/runtime/cluster_user_index.go），由 Redis directory 在 lease CAS 成功（唯一的写入方式）与 `DeleteSessionLeaseIfOwner` 之后调用：
 
@@ -287,15 +287,15 @@ Server API 支持按 `user_id` 对用户的全部 session 做 Publish / Disconne
 **数据结构**：投影按节点隔离（pkg/redisbroker/cluster_query_store.go）。每个节点实例拥有一个 Redis hash：
 
 ```
-ml2:cluster:channel:owner:<nodeID>:<incarnationID>
+ml:cluster:channel:owner:<nodeID>:<incarnationID>
 ```
 
-hash 的字段是频道名、值是本节点在该频道的订阅者计数。增量调整用 Lua 脚本原子执行：`HGET` 当前值 → 加/减 delta → 结果 ≤ 0 时 `HDEL` 该频道，hash 变空则 `DEL` 整个键；否则 `HSET` + 刷新 `EXPIRE`（TTL 10 分钟，`defaultClusterQueryProjectionTTL`）。`ListChannels` 用 `SCAN ml2:cluster:channel:owner:*` 枚举所有 owner hash，`HGETALL` 后按频道聚合求和，按频道名排序。
+hash 的字段是频道名、值是本节点在该频道的订阅者计数。增量调整用 Lua 脚本原子执行：`HGET` 当前值 → 加/减 delta → 结果 ≤ 0 时 `HDEL` 该频道，hash 变空则 `DEL` 整个键；否则 `HSET` + 刷新 `EXPIRE`（TTL 10 分钟，`defaultClusterQueryProjectionTTL`）。`ListChannels` 用 `SCAN ml:cluster:channel:owner:*` 枚举所有 owner hash，`HGETALL` 后按频道聚合求和，按频道名排序。
 
 **修复流程**：所有派生视图的修复收敛为一个 `clusterRepairer`（internal/runtime/cluster_repair.go），`NewCluster` 只启动这一个修复组件。它由一条定时循环驱动两档节奏：
 
 - **30 秒档**（`ClusterRepairerConfig.Interval`）每轮 `repairOnce`：从本地 hub 取活跃频道及真实订阅者数（`GetActiveChannels`），用 `ReplaceNodeChannels` 全量重建本节点的 owner hash（`DEL` + `HSET` + `EXPIRE`，事务管道内完成）；随后收割节点租约已消失的死节点 owner 投影；最后扫描会话租约重建 user→sessions 索引（见 4.5）。由此：本节点上的幽灵增量（因订阅 saga 部分失败等）每轮被纠正；节点宕机后，其 owner hash 在 10 分钟 TTL 内自然消失，全集群聚合计数随之回落——投影修复 + TTL 过期共同构成投影的最终一致。
-- **membership 档**（`ClusterRepairerConfig.MembershipInterval`，默认 5 秒、每拍 ±20% 抖动）每拍 `SCAN ml2:cluster:node:*` 维护上一拍存活 incarnation 集合：上一拍有、本拍消失（或 `ExpiresAt` 已过）且非自身的 incarnation 触发 `OnLeave`——逐个删除其名下全部会话租约（走 `DeleteSessionLeaseIfOwner` 的 owner-exact 原子删除，同步清理 user 索引；不做 Evict，对方已死）并删除其 owner 投影，不必等 600 秒会话 TTL。第一拍只建集合不触发；自身 incarnation 永不触发。这是控制面循环，热路径（publish/subscribe/ping）不做任何扫描。
+- **membership 档**（`ClusterRepairerConfig.MembershipInterval`，默认 5 秒、每拍 ±20% 抖动）每拍 `SCAN ml:cluster:node:*` 维护上一拍存活 incarnation 集合：上一拍有、本拍消失（或 `ExpiresAt` 已过）且非自身的 incarnation 触发 `OnLeave`——逐个删除其名下全部会话租约（走 `DeleteSessionLeaseIfOwner` 的 owner-exact 原子删除，同步清理 user 索引；不做 Evict，对方已死）并删除其 owner 投影，不必等 600 秒会话 TTL。第一拍只建集合不触发；自身 incarnation 永不触发。这是控制面循环，热路径（publish/subscribe/ping）不做任何扫描。
 
 修复成功与失败分别计入 `messageloop_cluster_projection_repairs_total` / `messageloop_cluster_projection_repair_failures_total` 指标。
 
@@ -305,21 +305,21 @@ hash 的字段是频道名、值是本节点在该频道的订阅者计数。增
 
 | 键 | 类型 | TTL | 内容 |
 | --- | --- | --- | --- |
-| `ml2:presence:member:<channel>:<clientID>` | string | 60 秒（`PresenceTTL`） | `PresenceInfo` JSON（`ClientID`、`UserID`、`ConnectedAt`） |
-| `ml2:presence:idx:<channel>` | set | 60 秒（与成员键同 TTL） | 频道内在线客户端 ID 集合索引 |
-| `ml2:presence:occ:gen:<channel>` | string（计数器） | 无 TTL | OccupancyGen：每次 `INCR` |
+| `ml:presence:member:<channel>:<clientID>` | string | 60 秒（`PresenceTTL`） | `PresenceInfo` JSON（`ClientID`、`UserID`、`ConnectedAt`） |
+| `ml:presence:idx:<channel>` | set | 60 秒（与成员键同 TTL） | 频道内在线客户端 ID 集合索引 |
+| `ml:presence:occ:gen:<channel>` | string（计数器） | 无 TTL | OccupancyGen：每次 `INCR` |
 
 `Add`（订阅登记/心跳刷新）在一条流水线内完成 `SET` 成员 + `SADD` 索引 + `EXPIRE` 索引；`Remove`（退订/断开）`DEL` 成员 + `SREM` 索引；`Get`（查询）先 `SMEMBERS` 索引，再流水线读取每个成员并反序列化，发现成员键已过期缺失则顺手 `SREM` 清理索引残留，并对每个被清理的幽灵成员合成一条 leave 事件（取新 OccupancyGen，经 LiveBus 发布）。
 
 聚合原理：所有节点把 presence 写入同一个 Redis 命名空间，因此任何节点调用 `Get` 拿到的都是全集群的在线集合——Presence 天然按频道聚合，无需额外协议。成员 TTL 由订阅侧通过 `Add` 刷新（客户端 ping 触发的刷新经节流，见 4.1），异常退出的会话会在 TTL 内自然消失。
 
-**加入/离开事件（Occupancy）跨节点投递**：每次 Join/Leave 取单调 OccupancyGen（Redis：`INCR ml2:presence:occ:gen:<ch>`），存完 store 后只 `PublishOccupancy(ch, evt)` 走 live bus 精确频道（`ml2:pubsub:<ch>`，payload 类型 `occupancy`，与 `pub` 信封分开解析）。跨节点投递只依赖 LiveBus 的 Interest，与 `cluster.enabled` 相互独立：控制面关着也能靠 Redis broker 把 occupancy 事件扇到共享同一 Redis 的节点；反之集群开着事件同样只按 Interest 投递。接收端（本机与跨节点同一条 `onOccupancy`）：`interested()` 命中的节点拿到事件，按 `lastApplied[ch][session]` 去迟后 `deliverPresenceEvent` 扇到订阅者；事件主体不被扇回给自己。通配覆盖（`im.**` 的节点收到 `im.room.1` 的 join）由 `CompileInterest` 编译订阅在 Broker 层完成，事件本身只发在精确频道上。事件不进历史，不会混入恢复流。远端订阅（经命令总线，见 3.4）同样走 presence 策略开关。只有频道策略 `legacy_presence_channel: true` 时，精确频道才会额外把旧 JSON 瞬时发到 `ch/__presence` 伴生频道。
+**加入/离开事件（Occupancy）跨节点投递**：每次 Join/Leave 取单调 OccupancyGen（Redis：`INCR ml:presence:occ:gen:<ch>`），存完 store 后只 `PublishOccupancy(ch, evt)` 走 live bus 精确频道（`ml:pubsub:<ch>`，payload 类型 `occupancy`，与 `pub` 信封分开解析）。跨节点投递只依赖 LiveBus 的 Interest，与 `cluster.enabled` 相互独立：控制面关着也能靠 Redis broker 把 occupancy 事件扇到共享同一 Redis 的节点；反之集群开着事件同样只按 Interest 投递。接收端（本机与跨节点同一条 `onOccupancy`）：`interested()` 命中的节点拿到事件，按 `lastApplied[ch][session]` 去迟后 `deliverPresenceEvent` 扇到订阅者；事件主体不被扇回给自己。通配覆盖（`im.**` 的节点收到 `im.room.1` 的 join）由 `CompileInterest` 编译订阅在 Broker 层完成，事件本身只发在精确频道上。事件不进历史，不会混入恢复流。远端订阅（经命令总线，见 3.4）同样走 presence 策略开关。只有频道策略 `legacy_presence_channel: true` 时，精确频道才会额外把旧 JSON 瞬时发到 `ch/__presence` 伴生频道。
 
 ## 8. 历史消息
 
 集群模式下历史由 Redis Streams 承载，是全集群共享的：
 
-- 发布路径（pkg/redisbroker/redis.go 的 `Publish`）：Lua 脚本原子完成 `INCR ml2:stream:seq:<channel>`（每频道稠密 seq）+ `XADD` 写入 `ml2:stream:<channel>`（条目带 `s` 字段；`StreamMaxLength` 默认 10000 条、近似截断、`HistoryTTL` 默认 24 小时，seq 键与 stream 同 TTL），从 Stream ID 解析出 offset；再 `PUBLISH` 到 `ml2:pubsub:<channel>` 做实时分发。任意节点发布，全部节点共享同一份历史。
+- 发布路径（pkg/redisbroker/redis.go 的 `Publish`）：Lua 脚本原子完成 `INCR ml:stream:seq:<channel>`（每频道稠密 seq）+ `XADD` 写入 `ml:stream:<channel>`（条目带 `s` 字段；`StreamMaxLength` 默认 10000 条、近似截断、`HistoryTTL` 默认 24 小时，seq 键与 stream 同 TTL），从 Stream ID 解析出 offset；再 `PUBLISH` 到 `ml:pubsub:<channel>` 做实时分发。任意节点发布，全部节点共享同一份历史。
 - 消费路径（pkg/redisbroker/pubsub.go）：每个节点只订阅本节点登记过 Interest 的频道（精确 `SUBSCRIBE` + 编译后的 pattern `PSUBSCRIBE`，见[《架构指南》](01-architecture.md)）；断线以指数退避重连（1 秒起、上限 30 秒）。
 - **offset 语义**：offset 由 Stream ID 编码而来，`offset = ts<<20 | seq`（毫秒时间戳与序列号拼入 uint64，history.go）。历史查询 `History(ch, sinceOffset, limit)` 用包含起始 ID——Redis broker 与内存 broker 的 `since_offset` 均为包含（inclusive）语义，返回 `offset >= since_offset`；`limit <= 0` 时上限为 `DefaultHistoryLimit`（1000 条）。offset 编码不是稠密序号；中洞检测走条目旁的稠密 seq（`s` 字段）：页内相邻条目 seq 不连续 → `GapReason=Middle`，无 `s` 的 legacy 条目不参与判定（证据链断开时不诬报）。
 - **catch-up 洞通知**：重连 catch-up 检出洞（中洞按稠密 seq，尾截按回放批被 `StreamMaxLength` 截断且 stream 仍有更新条目）时，除计数 + Warn 外，broker 经 `SetGapHandler` 第二管道上报一次（每频道每次 catch-up 至多一条），node 侧向该频道本地订阅者（精确 + 命中通配）扇出 `GapNotice` 信封（channel + `gap_reason` + 最后已知安全 position），指标 `messageloop_live_gap_notice_total{reason}`。
@@ -334,10 +334,10 @@ hash 的字段是频道名、值是本节点在该频道的订阅者计数。增
 
 | 数据 | TTL | 宕机后的行为 |
 | --- | --- | --- |
-| 节点租约 `ml2:cluster:node:*` | 90 秒 | 过期后该节点从广播目标（Survey 等）中消失；向它发命令会在存活预检处直接失败（`TARGET_NODE_NOT_ALIVE`） |
-| 会话租约 `ml2:cluster:session:lease:*` | 600 秒（或按心跳缩短） | 过期后会话不再被识别为属于任何存活节点；期间携带该 `SessionId` 的新连接会尝试 takeover，命令快速失败后经节点租约检查降级继续恢复（见 4.3） |
-| 会话快照 `ml2:cluster:session:snapshot:*` | 24 小时 | 保留足够久，客户端重连到任意存活节点都能拿到订阅列表等恢复信息 |
-| 节点投影 `ml2:cluster:channel:owner:*` | 10 分钟 | 过期后全集群频道列表自动收敛（见第 6 节） |
+| 节点租约 `ml:cluster:node:*` | 90 秒 | 过期后该节点从广播目标（Survey 等）中消失；向它发命令会在存活预检处直接失败（`TARGET_NODE_NOT_ALIVE`） |
+| 会话租约 `ml:cluster:session:lease:*` | 600 秒（或按心跳缩短） | 过期后会话不再被识别为属于任何存活节点；期间携带该 `SessionId` 的新连接会尝试 takeover，命令快速失败后经节点租约检查降级继续恢复（见 4.3） |
+| 会话快照 `ml:cluster:session:snapshot:*` | 24 小时 | 保留足够久，客户端重连到任意存活节点都能拿到订阅列表等恢复信息 |
+| 节点投影 `ml:cluster:channel:owner:*` | 10 分钟 | 过期后全集群频道列表自动收敛（见第 6 节） |
 | presence 成员 | 60 秒 | 过期后在线状态自动收敛（见第 7 节） |
 
 宕机节点承载的连接会被客户端感知为断线；客户端携带 `SessionId` 重连任意存活节点即走 resume 路径（本地命中则本机接管，否则远端接管 + 快照恢复订阅）。未开启 resume 的连接（客户端不带 `SessionId` 重连）自然是全新会话，不受影响。修复器的 membership 节拍（5 秒档）会在死节点租约消失后立即清掉其名下会话租约与投影，不必等 TTL 自然过期。
@@ -411,7 +411,7 @@ v1.1 引入的 registry(`registry.enabled`,[设计](../design/2026-10-15-rpc-con
 
 - **单节点 + 多后端实例**完全成立:一个 messageloop 进程 + registry,把 RPC 定向到 N 个战斗服实例,不需要任何集群控制面;
 - **集群 + 多后端实例**同样成立:每个 messageloop 节点各自持有一个 registry Resolver(进程内单例),独立从 registry 拉取/订阅快照;
-- registry 与 cluster 虽然都可能用 Redis,但使用**独立连接池**(registry.redis 段缺省继承 broker.redis 连接参数但独立建连),键前缀也不同(`ml2:registry/` vs `ml2:cluster:*`),互不干扰。
+- registry 与 cluster 虽然都可能用 Redis,但使用**独立连接池**(registry.redis 段缺省继承 broker.redis 连接参数但独立建连),键前缀也不同(`ml:registry/` vs `ml:cluster:*`),互不干扰。
 
 ### 按键路由语义与集群的关系
 

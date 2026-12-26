@@ -48,8 +48,8 @@ func TestRedisFencedPublish_ValidatesLeaseAtomically(t *testing.T) {
 	t.Cleanup(func() { _ = admin.Close() })
 
 	channel := "dev:fenced-publish-" + uuid.NewString()
-	streamKey := "ml2:stream:" + channel
-	seqKey := "ml2:stream:seq:" + channel
+	streamKey := "ml:stream:" + channel
+	seqKey := "ml:stream:seq:" + channel
 
 	offset, err := fenced.PublishFenced(ctx, channel, &stream.Publication{
 		Payload: []byte("first"),
@@ -83,7 +83,7 @@ func TestRedisFencedPublish_ValidatesLeaseAtomically(t *testing.T) {
 	require.ErrorIs(t, err, cluster.ErrSessionFenced)
 	require.EqualValues(t, 1, admin.XLen(ctx, streamKey).Val())
 
-	pubsub := admin.Subscribe(ctx, "ml2:pubsub:"+channel)
+	pubsub := admin.Subscribe(ctx, "ml:pubsub:"+channel)
 	messages := pubsub.Channel()
 	t.Cleanup(func() { _ = pubsub.Close() })
 
@@ -144,7 +144,7 @@ func TestRedisFencedPublish_FailClosedWhenRedisUnavailable(t *testing.T) {
 	}, fence)
 	require.Error(t, err)
 	require.False(t, errors.Is(err, cluster.ErrSessionFenced))
-	require.EqualValues(t, 0, admin.XLen(ctx, "ml2:stream:"+channel).Val())
+	require.EqualValues(t, 0, admin.XLen(ctx, "ml:stream:"+channel).Val())
 
 	err = broker.PublishTransientFenced(ctx, channel, &stream.Publication{
 		Payload: []byte("blocked"),

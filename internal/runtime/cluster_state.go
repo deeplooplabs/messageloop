@@ -69,6 +69,22 @@ func (noopSessionDirectory) DeleteSessionLeaseIfOwner(context.Context, string, s
 	return false, nil
 }
 
+// ClaimSessionState on the noop directory never claims: there is no remote
+// directory to register the session state with (SessionStateClaimer,
+// S1M-09). claimed=false tells the S1M-10 call sites to keep the legacy
+// two-step path, which on the noop directory always succeeds — the local
+// sync must never be fenced by a state it cannot even read back.
+func (noopSessionDirectory) ClaimSessionState(context.Context, *ClusterSessionLease, *ClusterSessionSnapshot, time.Duration) (bool, uint64, error) {
+	return false, 0, nil
+}
+
+// ReleaseSessionState on the noop directory never releases anything: there
+// is no remote state behind the call (SessionStateReleaser, S1M-09), and
+// released=false keeps the S1M-10 call sites on their legacy cleanup path.
+func (noopSessionDirectory) ReleaseSessionState(context.Context, string, ClusterNodeProjection, string, string) (bool, error) {
+	return false, nil
+}
+
 func (noopSessionDirectory) PutSessionSnapshot(context.Context, *ClusterSessionSnapshot, time.Duration) error {
 	return nil
 }

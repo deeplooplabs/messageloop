@@ -72,8 +72,8 @@ func TestRedisPublishScript_PartialFailureRetainsIncrement(t *testing.T) {
 	t.Cleanup(func() { _ = redisClient.Close() })
 
 	channel := "dev:redis-publish-script-failure"
-	streamKey := "ml2:stream:" + channel
-	seqKey := "ml2:stream:seq:" + channel
+	streamKey := "ml:stream:" + channel
+	seqKey := "ml:stream:seq:" + channel
 	publication := &stream.Publication{Payload: []byte("first"), Kind: stream.PayloadKindText}
 
 	offset, err := broker.Publish(channel, publication)
@@ -119,8 +119,8 @@ func TestRedisPublishScript_WrongSeqTypeDoesNotWriteStream(t *testing.T) {
 	t.Cleanup(func() { _ = redisClient.Close() })
 
 	channel := "dev:wrong-seq-type-" + uuid.NewString()
-	streamKey := "ml2:stream:" + channel
-	seqKey := "ml2:stream:seq:" + channel
+	streamKey := "ml:stream:" + channel
+	seqKey := "ml:stream:seq:" + channel
 	require.NoError(t, redisClient.RPush(ctx, seqKey, "not-a-counter").Err())
 
 	_, err := broker.Publish(channel, &stream.Publication{Payload: []byte("x"), Kind: stream.PayloadKindText})
@@ -142,8 +142,8 @@ func TestRedisPublishScript_XADDErrorRollsBackSeqIncrement(t *testing.T) {
 	t.Cleanup(func() { _ = admin.Close() })
 
 	channel := "dev:xadd-acl-failure-" + uuid.NewString()
-	streamKey := "ml2:stream:" + channel
-	seqKey := "ml2:stream:seq:" + channel
+	streamKey := "ml:stream:" + channel
+	seqKey := "ml:stream:seq:" + channel
 
 	_, err := broker.Publish(channel, &stream.Publication{Payload: []byte("failed"), Kind: stream.PayloadKindText})
 	require.Error(t, err)
@@ -168,8 +168,8 @@ func TestRedisPublishScript_PUBLISHErrorStillCommitsHistory(t *testing.T) {
 	offset, err := broker.Publish(channel, &stream.Publication{Payload: []byte("durable"), Kind: stream.PayloadKindText})
 	require.NoError(t, err, "PUBLISH failure is best-effort once history committed")
 	require.NotZero(t, offset)
-	require.EqualValues(t, 1, admin.XLen(ctx, "ml2:stream:"+channel).Val())
-	seq, err := admin.Get(ctx, "ml2:stream:seq:"+channel).Int64()
+	require.EqualValues(t, 1, admin.XLen(ctx, "ml:stream:"+channel).Val())
+	seq, err := admin.Get(ctx, "ml:stream:seq:"+channel).Int64()
 	require.NoError(t, err)
 	require.Equal(t, int64(1), seq)
 }

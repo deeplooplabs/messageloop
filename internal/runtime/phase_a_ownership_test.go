@@ -300,13 +300,19 @@ func TestLeaseExpirationReclaimEpochMonotonic(t *testing.T) {
 		SessionID: "sess-phasea-expiry", NodeID: "node-a", IncarnationID: "inc-a",
 		LeaseVersion: 1, ExpiresAt: time.Now().Add(time.Hour),
 	}
-	ok, err := directory.CompareAndSwapSessionLease(ctx, nil, first, 150*time.Millisecond)
+	ok, err := directory.CompareAndSwapSessionLease(ctx, nil, first, time.Minute)
 	require.NoError(t, err)
 	require.True(t, ok)
-	require.Eventually(t, func() bool {
-		lease, getErr := directory.GetSessionLease(ctx, "sess-phasea-expiry")
-		return getErr == nil && lease == nil
-	}, 3*time.Second, 25*time.Millisecond)
+	// S1M-09: session leases no longer carry a TTL, so the "lease expiry"
+	// gate is the owner-exact release (releaseSessionStateScript) — the same
+	// path the node-death cleanup drives from S1M-11. The asserted property
+	// is unchanged: ending a lease must never make its epoch reusable.
+	releaser, releaserOK := directory.(clusterpkg.SessionStateReleaser)
+	require.True(t, releaserOK, "the redis directory must implement SessionStateReleaser")
+	released, err := releaser.ReleaseSessionState(ctx, "sess-phasea-expiry",
+		clusterpkg.ClusterNodeProjection{NodeID: "node-a", IncarnationID: "inc-a"}, "", "")
+	require.NoError(t, err)
+	require.True(t, released)
 
 	reclaimed := &clusterpkg.ClusterSessionLease{
 		SessionID: "sess-phasea-expiry", NodeID: "node-a", IncarnationID: "inc-a",
@@ -400,11 +406,10 @@ func TestLeaseEpochRepeatedTransitionsMonotonic(t *testing.T) {
 
 	b11 := claim(a10, "node-b", "inc-b", time.Minute)
 	a12 := claim(b11, "node-a", "inc-a", time.Minute)
-	b13 := claim(a12, "node-b", "inc-b", 150*time.Millisecond)
-	require.Eventually(t, func() bool {
-		lease, getErr := directory.GetSessionLease(ctx, sessionID)
-		return getErr == nil && lease == nil
-	}, 3*time.Second, 25*time.Millisecond)
+	b13 := claim(a12, "node-b", "inc-b", time.Minute)
+	// S1M-09: leases are TTL-less, so the expiry gate is the lease delete —
+	// the reclaim property below is unchanged.
+	require.NoError(t, directory.DeleteSessionLease(ctx, sessionID))
 
 	a14 := claim(nil, "node-a", "inc-a", time.Minute)
 	require.Greater(t, a14.LeaseVersion, b13.LeaseVersion,

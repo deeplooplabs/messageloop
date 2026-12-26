@@ -45,7 +45,7 @@
 5. **TLS 证书/密钥成对**：以下五处的 `cert_file` 与 `key_file` 必须同时设置或同时为空：`server.api.tls`、`transport.websocket.tls`、`transport.grpc.tls`、`transport.quic.tls`、`transport.kcp.tls`。
 6. **Server API 鉴权**（`validateAPIAuth`）：`server.api.addr` 非空时必须至少配置一种凭证路径——`auth_tokens`、`proxy[].api_auth: true` 指派或 `allow_insecure: true`，否则 Validate 失败；每把 `auth_tokens` ≥ 20 字符；`auth_cache_ttl` 非空时必须是合法且为正的 Go duration；`proxy[].api_auth` 至多一个条目可指派且该条目必须带 `name`（G3）；`allow_insecure` 只允许搭配回环 `server.api.addr`（G5，非 loopback 即 Validate 错误）；`server.http.addr` 非 loopback 时必须配置 `server.http.auth_token`（admin HTTP 同规则对齐）。
 7. **broker 校验**：`broker.type` 必须为 `memory` 或 `redis`（空等价于 `memory`）；为 `redis` 时 `broker.redis.addr` 必填；`broker.redis.consumer_group` 非空直接拒绝（字段声明但未实现）；`broker.redis.stream_approximate` 非 true（含显式 false 与省略）直接拒绝（只实现了近似截断，必须显式确认）。
-8. **registry 校验**（`validateRegistry`）：`registry.enabled` 为 false（含省略）时唯一检查是 service 耦合——任一 proxy 条目写了 `service` 即拒绝（提示 `set registry.enabled=true`）。启用时 `registry.backend` 必填且当前仅接受 `redis`（`consul` 显式拒绝，计划下一发布；其他值报 `unknown registry.backend`）；`registry.redis` 的未设置项逐字段继承 `broker.redis`（显式值优先，继承在 `Validate()` 内就地回填，见 [registry 节](#registry-节)）；继承后 `addr` 仍为空即拒绝；`dial_timeout` / `read_timeout` / `write_timeout` 必须是合法 Go duration（在继承之后校验，继承来的非法值同样拒绝）；`key_prefix` 为空时回填 `ml2:registry/`。
+8. **registry 校验**（`validateRegistry`）：`registry.enabled` 为 false（含省略）时唯一检查是 service 耦合——任一 proxy 条目写了 `service` 即拒绝（提示 `set registry.enabled=true`）。启用时 `registry.backend` 必填且当前仅接受 `redis`（`consul` 显式拒绝，计划下一发布；其他值报 `unknown registry.backend`）；`registry.redis` 的未设置项逐字段继承 `broker.redis`（显式值优先，继承在 `Validate()` 内就地回填，见 [registry 节](#registry-节)）；继承后 `addr` 仍为空即拒绝；`dial_timeout` / `read_timeout` / `write_timeout` 必须是合法 Go duration（在继承之后校验，继承来的非法值同样拒绝）；`key_prefix` 为空时回填 `ml:registry/`。
 9. **cluster 前置条件与 HMAC**：`cluster.enabled: true` 要求 `broker.type: redis`（`cluster requires broker.type=redis`）。启用集群时 HMAC 密钥源校验也在 `Validate()` 内执行：`hmac_key` 与 `hmac_key_file` 二选一（两源同设或均未设置即拒绝），内联 `hmac_key` 长度不足 32 字节即拒绝。
 10. **Server API 能力位闭集**：`server.api.capabilities` 的每个名字都必须在闭集内（见 [server 节](#server-节)）。
 11. **已删除键拒绝**：`server.acl`、`server.channels`、`server.presence.cluster_emit` 任一出现即失败（无兼容期）。
@@ -380,13 +380,15 @@ Redis broker 使用以下键前缀（pkg/redisbroker/options.go），同一 Redi
 
 | 前缀 / 键 | 用途 |
 | --- | --- |
-| `ml2:stream:<channel>` | 历史 Stream（Redis Streams） |
-| `ml2:stream:seq:<channel>` | 每频道稠密 seq 计数器 |
-| `ml2:pubsub:<channel>` | 实时投递（Redis Pub/Sub） |
-| `ml2:pubsub:__live__` | pub/sub 连接的控制频道 |
-| `ml2:presence:` | 在线状态（成员键、频道索引、occupancy gen） |
-| `ml2:broker:epoch` | Redis broker 代际（集群共享，SETNX 写入） |
-| `ml2:cluster:*` | 集群控制面（节点/会话租约、快照、命令总线、频道投影、user 索引等，见[《分布式集群指南》](04-cluster.md)） |
+| `ml:stream:<channel>` | 历史 Stream（Redis Streams） |
+| `ml:stream:seq:<channel>` | 每频道稠密 seq 计数器 |
+| `ml:pubsub:<channel>` | 实时投递（Redis Pub/Sub） |
+| `ml:pubsub:__live__` | pub/sub 连接的控制频道 |
+| `ml:presence:` | 在线状态（成员键、频道索引、occupancy gen） |
+| `ml:broker:epoch` | Redis broker 代际（集群共享，SETNX 写入） |
+| `ml:cluster:*` | 集群控制面（节点/会话租约、快照、命令总线、频道投影、user 索引等，见[《分布式集群指南》](04-cluster.md)） |
+
+自 S1M-09 起全部键前缀为 `ml:`（维护者裁决 2026-12-26：协议代际不进键名；上一代前缀在 `ml:` 后多一个代际号，本表及各指南一律只写新键名）。升级/回滚窗口不做自动迁移：旧代际的带 TTL 键随 TTL 自行过期，新代码不读取、不依赖它们；唯一例外是无 TTL 的 broker epoch 键——整体替换升级后必须用一条 `RENAME` 把旧前缀的 `broker:epoch` 键搬到 `ml:broker:epoch`（回滚执行反向 `RENAME`），否则首次连接读不到旧 epoch，所有带 `recover` 的订阅都会按 epoch reset 从头回放（自造回放风暴）。旧代际的 `session_epoch` 计数器是无 TTL 的无害孤儿，事后清理。精确的 `RENAME` 命令见裁决原文（docs/design/2026-12-26-million-connection-cluster.md §5.3）与 pkg/redisbroker/options.go 的前缀注释。
 
 ## cluster 节
 
@@ -413,7 +415,7 @@ cluster:
 
 集群内所有节点必须共用同一密钥；密钥不会写入任何 Redis 键、日志或 metrics 标签。
 
-启用 Redis 集群时，控制面组件与 broker 共用同一个 `broker.redis` 配置，并使用 `ml2:cluster:` 前缀的键；启动前还要对该节点的 `node_epoch` 计数器发号一次（`INCR`，失败拒绝启动），得到进程实例标识 IncarnationID。集群模式下所有 `messageloop_*` 指标自动带 `node_id` 标签；`/health` 端点会附带 Redis 连通性探测（2s 超时）。
+启用 Redis 集群时，控制面组件与 broker 共用同一个 `broker.redis` 配置，并使用 `ml:cluster:` 前缀的键；启动前还要对该节点的 `node_epoch` 计数器发号一次（`INCR`，失败拒绝启动），得到进程实例标识 IncarnationID。集群模式下所有 `messageloop_*` 指标自动带 `node_id` 标签；`/health` 端点会附带 Redis 连通性探测（2s 超时）。
 
 拓扑、会话迁移与故障转移语义见[《分布式集群指南》](04-cluster.md)。
 
@@ -435,7 +437,7 @@ registry:
     # dial_timeout: "5s"         # 缺省 = broker.redis.dial_timeout
     # read_timeout: "3s"         # 缺省 = broker.redis.read_timeout
     # write_timeout: "3s"        # 缺省 = broker.redis.write_timeout
-    key_prefix: "ml2:registry/"  # 实例键与事件频道前缀；空 = 该默认值
+    key_prefix: "ml:registry/"  # 实例键与事件频道前缀；空 = 该默认值
 ```
 
 | 字段 | 类型 | 默认值 | 说明 |
@@ -450,7 +452,7 @@ registry:
 | `registry.redis.dial_timeout` | string | 继承 `broker.redis.dial_timeout` | 建立连接超时。非空必须是合法 Go duration——**与 `broker.redis` 自身不同，这里校验而非静默忽略**，且校验发生在继承之后（从 `broker.redis` 继承来的非法值同样拒绝启动） |
 | `registry.redis.read_timeout` | string | 继承 `broker.redis.read_timeout` | 读操作超时。校验规则同上 |
 | `registry.redis.write_timeout` | string | 继承 `broker.redis.write_timeout` | 写操作超时。校验规则同上 |
-| `registry.redis.key_prefix` | string | `ml2:registry/`（`DefaultRegistryKeyPrefix`） | 实例键（`instance/{service}/{id}`）、服务索引（`service/{service}`）与事件频道（`events/{service}`）的前缀；空值由 `Validate()` 回填默认。注册方必须使用相同前缀（lynx Registrar 的 `WithKeyPrefix` 或直写键布局，见[《Server API 参考》](03-server-api.md)「Proxy 后端(服务发现)」） |
+| `registry.redis.key_prefix` | string | `ml:registry/`（`DefaultRegistryKeyPrefix`） | 实例键（`instance/{service}/{id}`）、服务索引（`service/{service}`）与事件频道（`events/{service}`）的前缀；空值由 `Validate()` 回填默认。注册方必须使用相同前缀（lynx Registrar 的 `WithKeyPrefix` 或直写键布局，见[《Server API 参考》](03-server-api.md)「Proxy 后端(服务发现)」） |
 
 补充事实：
 
@@ -658,10 +660,10 @@ Redis broker 连接本机 6379，选择数据库 10。`stream_approximate: true`
 #   enabled: true
 #   backend: redis
 #   redis:
-#     key_prefix: "ml2:registry/"
+#     key_prefix: "ml:registry/"
 ```
 
-注释掉的 `registry:` 段是 v1.1 的服务注册发现，仅为 service 型代理后端（下文注释掉的 `example-service`）服务：启用时 `backend: redis` 必填；`registry.redis` 未设置字段逐项继承上面的 `broker.redis`（本例即 `127.0.0.1:6379` 与 db 10），并始终使用独立连接池；`key_prefix` 留空即默认 `ml2:registry/`。只用 endpoint 型代理时保持注释即可——启用 registry 不改变任何路由行为，且与 `cluster.enabled` 无关。
+注释掉的 `registry:` 段是 v1.1 的服务注册发现，仅为 service 型代理后端（下文注释掉的 `example-service`）服务：启用时 `backend: redis` 必填；`registry.redis` 未设置字段逐项继承上面的 `broker.redis`（本例即 `127.0.0.1:6379` 与 db 10），并始终使用独立连接池；`key_prefix` 留空即默认 `ml:registry/`。只用 endpoint 型代理时保持注释即可——启用 registry 不改变任何路由行为，且与 `cluster.enabled` 无关。
 
 ```yaml
 cluster:
@@ -690,7 +692,7 @@ proxy:
 
 部署多个节点时（如 `config-node1.yaml` / `config-node2.yaml`，二者已按此约定编写）：
 
-- **共享同一套 Redis 设置**：集群控制面与 broker 共用 `broker.redis` 段，各节点必须指向同一 Redis 实例与数据库，才能共享会话目录、命令总线与查询投影。键空间通过 `ml2:` 前缀隔离，无需额外配置；
+- **共享同一套 Redis 设置**：集群控制面与 broker 共用 `broker.redis` 段，各节点必须指向同一 Redis 实例与数据库，才能共享会话目录、命令总线与查询投影。键空间通过 `ml:` 前缀隔离，无需额外配置；
 - **`cluster.node_id` 必须全局唯一**：它是节点租约、命令路由与会话所有权的标识，重复的 `node_id` 会导致租约冲突与命令投递错乱；
 - **HMAC 密钥必须全集群一致**：命令总线验签用，任一节点密钥不同即无法通信；
 - 各节点面向客户端的监听地址与 `server.http.addr` / `server.api.addr` 应各不相同（负载均衡器对外暴露，节点间不直接互连）；

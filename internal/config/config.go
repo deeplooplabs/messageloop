@@ -596,7 +596,7 @@ func normalizeRedisAddrs(configured []string, addr string, cluster bool) []strin
 
 // DefaultRegistryKeyPrefix is the key/channel prefix used by the registry
 // redis backend when registry.redis.key_prefix is omitted (design v1.1 §4.4).
-const DefaultRegistryKeyPrefix = "ml2:registry/"
+const DefaultRegistryKeyPrefix = "ml:registry/"
 
 // RegistryConfig configures the service registry used to discover service-type
 // (registry-based) proxy backends (v1.1 PR-A, design §4.4). Enabling it only
@@ -947,7 +947,7 @@ func (c *Config) Validate() error {
 // rejected at startup. When enabled with the redis backend it also
 // normalizes the redis section in place — Validate otherwise never mutates
 // the config, but the inheritance contract (unset registry.redis fields
-// adopt broker.redis values, key_prefix defaults to ml2:registry/) is
+// adopt broker.redis values, key_prefix defaults to ml:registry/) is
 // defined to happen exactly at this stage so the assembly in cmd/server can
 // consume the resolved values directly.
 func (c *Config) validateRegistry() error {

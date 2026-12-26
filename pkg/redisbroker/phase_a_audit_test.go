@@ -100,8 +100,8 @@ func TestAudit_PublishCompensationFailureLeavesSeqIncremented(t *testing.T) {
 			t.Cleanup(func() { _ = admin.Close() })
 
 			channel := "dev:audit-compensation-" + uuid.NewString()
-			streamKey := "ml2:stream:" + channel
-			seqKey := "ml2:stream:seq:" + channel
+			streamKey := "ml:stream:" + channel
+			seqKey := "ml:stream:seq:" + channel
 			if seqExists {
 				require.NoError(t, admin.Set(ctx, seqKey, 1, 0).Err())
 			} else {

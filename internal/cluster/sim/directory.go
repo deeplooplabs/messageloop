@@ -2,6 +2,7 @@ package sim
 
 import (
 	"context"
+	"sort"
 	"sync"
 	"time"
 
@@ -12,7 +13,8 @@ import (
 // instance is shared by every node in a World, exactly like the Redis
 // directory in production. It implements cluster.SessionDirectory plus
 // the lease listers the repairer needs (ClusterSessionLeaseLister and
-// ClusterNodeLeaseLister).
+// ClusterNodeLeaseLister) and the S1M-09 node-scoped ownership extensions
+// (SessionStateClaimer / SessionStateReleaser).
 //
 // CompareAndSwapSessionLease uses the production equality predicate
 // (SessionID, NodeID, IncarnationID, LeaseVersion — see fakeLeaseEqual and
@@ -21,14 +23,23 @@ import (
 // claims have exactly one winner.
 // There is deliberately no unconditional Put: every lease write goes through
 // the CAS, like the production hot paths.
+//
+// The owner-session sets (one set per node incarnation, S1M-09) mirror the
+// Redis ml:cluster:owner:{node}:{inc}:sessions keys: every successful lease
+// ownership write (claim or CAS) joins the new owner's set and leaves the
+// old owner's set, so node-death cleanup can later traverse exactly the dead
+// incarnation's sessions (S1M-11). In-memory sets carry no TTL; the expiry
+// bookkeeping is Redis-side only.
 type Directory struct {
 	mu sync.Mutex
 
-	sessionLeases map[string]*cluster.ClusterSessionLease
-	sessionEpochs map[string]uint64
-	snapshots     map[string]*cluster.ClusterSessionSnapshot
-	nodeLeases    map[nodeIncarnation]*cluster.ClusterNodeLease
-	users         map[string]map[string]struct{}
+	sessionLeases  map[string]*cluster.ClusterSessionLease
+	sessionEpochs  map[string]uint64
+	snapshots      map[string]*cluster.ClusterSessionSnapshot
+	nodeLeases     map[nodeIncarnation]*cluster.ClusterNodeLease
+	users          map[string]map[string]struct{}
+	ownerSessions  map[nodeIncarnation]map[string]struct{}
+	sessionOffsets map[string]map[string]uint64
 
 	// deletedSessionLeases records every DeleteSessionLease call, in order,
 	// so tests can assert that a fenced node never unbound the new owner.
@@ -43,11 +54,13 @@ type nodeIncarnation struct {
 // NewDirectory returns an empty shared Directory.
 func NewDirectory() *Directory {
 	return &Directory{
-		sessionLeases: make(map[string]*cluster.ClusterSessionLease),
-		sessionEpochs: make(map[string]uint64),
-		snapshots:     make(map[string]*cluster.ClusterSessionSnapshot),
-		nodeLeases:    make(map[nodeIncarnation]*cluster.ClusterNodeLease),
-		users:         make(map[string]map[string]struct{}),
+		sessionLeases:  make(map[string]*cluster.ClusterSessionLease),
+		sessionEpochs:  make(map[string]uint64),
+		snapshots:      make(map[string]*cluster.ClusterSessionSnapshot),
+		nodeLeases:     make(map[nodeIncarnation]*cluster.ClusterNodeLease),
+		users:          make(map[string]map[string]struct{}),
+		ownerSessions:  make(map[nodeIncarnation]map[string]struct{}),
+		sessionOffsets: make(map[string]map[string]uint64),
 	}
 }
 
@@ -110,6 +123,10 @@ func (d *Directory) ListNodeLeases(context.Context) ([]*cluster.ClusterNodeLease
 // current record equals expected on the fencing fields (SessionID, NodeID,
 // IncarnationID, LeaseVersion). expected == nil matches an absent record
 // (first registration). A failed compare leaves the stored lease untouched.
+// On success the owner-session sets follow the lease ownership (S1M-09): the
+// session joins the desired owner's set and leaves the expected owner's set
+// (no leave when expected is nil — there is no previous owner set to leave),
+// mirroring the extended Redis CAS scripts.
 func (d *Directory) CompareAndSwapSessionLease(_ context.Context, expected, desired *cluster.ClusterSessionLease, _ time.Duration) (bool, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -117,6 +134,7 @@ func (d *Directory) CompareAndSwapSessionLease(_ context.Context, expected, desi
 	if !leaseEqual(current, expected) {
 		return false, nil
 	}
+	d.moveOwnerSessionLocked(expected, desired)
 	d.allocateEpochLocked(current, expected, desired)
 	copy := *desired
 	d.sessionLeases[desired.SessionID] = &copy
@@ -126,7 +144,10 @@ func (d *Directory) CompareAndSwapSessionLease(_ context.Context, expected, desi
 // CompareAndSwapSessionState implements the optional atomic lease+snapshot
 // write (SessionStateCompareAndSwapper, PR-KA-D10 §1.2): the four-field
 // compare, the lease swap and the snapshot store commit under the same lock,
-// so a failed compare leaves both records untouched.
+// so a failed compare leaves both records untouched. Owner-session set
+// bookkeeping is identical to CompareAndSwapSessionLease (S1M-09: both CAS
+// scripts are lease ownership write points and must move the owner sets in
+// lockstep).
 func (d *Directory) CompareAndSwapSessionState(_ context.Context, expected, desired *cluster.ClusterSessionLease, snapshot *cluster.ClusterSessionSnapshot, _, _ time.Duration) (bool, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -134,6 +155,7 @@ func (d *Directory) CompareAndSwapSessionState(_ context.Context, expected, desi
 	if !leaseEqual(current, expected) {
 		return false, nil
 	}
+	d.moveOwnerSessionLocked(expected, desired)
 	d.allocateEpochLocked(current, expected, desired)
 	leaseCopy := *desired
 	d.sessionLeases[desired.SessionID] = &leaseCopy
@@ -141,6 +163,58 @@ func (d *Directory) CompareAndSwapSessionState(_ context.Context, expected, desi
 		d.snapshots[snapshot.SessionID] = copySnapshot(snapshot)
 	}
 	return true, nil
+}
+
+// moveOwnerSessionLocked mirrors the owner-set section of the extended Redis
+// CAS scripts (S1M-09): on a won CAS the session joins the desired owner's
+// set, and when an expected owner is named its set loses the member (a
+// same-fence refresh removes and re-adds within the same set, which is
+// observably identical to the script's idempotent SADD-only path).
+func (d *Directory) moveOwnerSessionLocked(expected, desired *cluster.ClusterSessionLease) {
+	if expected != nil {
+		d.removeOwnerSessionLocked(nodeIncarnation{nodeID: expected.NodeID, incarnationID: expected.IncarnationID}, desired.SessionID)
+	}
+	d.addOwnerSessionLocked(nodeIncarnation{nodeID: desired.NodeID, incarnationID: desired.IncarnationID}, desired.SessionID)
+}
+
+// addOwnerSessionLocked joins sessionID to the owner's session set, creating
+// the set on first use (the Redis SADD equivalent).
+func (d *Directory) addOwnerSessionLocked(owner nodeIncarnation, sessionID string) {
+	sessions := d.ownerSessions[owner]
+	if sessions == nil {
+		sessions = make(map[string]struct{})
+		d.ownerSessions[owner] = sessions
+	}
+	sessions[sessionID] = struct{}{}
+}
+
+// removeOwnerSessionLocked drops sessionID from the owner's session set; an
+// empty set is deleted so the mirror never accumulates empty shells.
+func (d *Directory) removeOwnerSessionLocked(owner nodeIncarnation, sessionID string) {
+	sessions := d.ownerSessions[owner]
+	if sessions == nil {
+		return
+	}
+	delete(sessions, sessionID)
+	if len(sessions) == 0 {
+		delete(d.ownerSessions, owner)
+	}
+}
+
+// OwnerSessions returns the session IDs currently owned by
+// (nodeID, incarnationID), sorted for deterministic assertions. This is the
+// in-memory mirror of the ml:cluster:owner:{node}:{inc}:sessions set the
+// node-death cleanup will traverse (S1M-11).
+func (d *Directory) OwnerSessions(nodeID, incarnationID string) []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	sessions := d.ownerSessions[nodeIncarnation{nodeID: nodeID, incarnationID: incarnationID}]
+	result := make([]string, 0, len(sessions))
+	for sessionID := range sessions {
+		result = append(result, sessionID)
+	}
+	sort.Strings(result)
+	return result
 }
 
 // allocateEpochLocked mirrors the Redis directory's persistent epoch
@@ -253,6 +327,100 @@ func (d *Directory) DeleteSessionLeaseIfOwner(_ context.Context, sessionID, node
 	return true, nil
 }
 
+// ClaimSessionState implements SessionStateClaimer with the same three
+// branches as the Redis claimSessionStateScript (S1M-09, design §3.2 注册):
+// an absent lease is registered (epoch allocated, lease + snapshot written,
+// owner set joined, user index updated); a lease owned by this node
+// incarnation at exactly the locally adopted version is a same-fence re-entry
+// (snapshot refreshed, idempotent owner-set join); anything else refuses with
+// nothing written. The in-memory model has no TTLs, so the snapshot/owner-set
+// expiry arguments only mirror the Redis round trip's writes.
+func (d *Directory) ClaimSessionState(_ context.Context, lease *cluster.ClusterSessionLease, snapshot *cluster.ClusterSessionSnapshot, _ time.Duration) (bool, uint64, error) {
+	if lease == nil || lease.SessionID == "" {
+		return false, 0, nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	owner := nodeIncarnation{nodeID: lease.NodeID, incarnationID: lease.IncarnationID}
+	current := d.sessionLeases[lease.SessionID]
+	if current != nil {
+		// Re-entry only for the exact same fence at the locally adopted
+		// version; every other state refuses without touching a single key.
+		if current.NodeID != lease.NodeID ||
+			current.IncarnationID != lease.IncarnationID ||
+			current.LeaseVersion != lease.LeaseVersion {
+			return false, 0, nil
+		}
+		if snapshot != nil && snapshot.SessionID != "" {
+			d.snapshots[snapshot.SessionID] = copySnapshot(snapshot)
+		}
+		d.addOwnerSessionLocked(owner, lease.SessionID)
+		if lease.UserID != "" {
+			d.addUserSessionLocked(lease.Namespace, lease.UserID, lease.SessionID)
+		}
+		return true, current.LeaseVersion, nil
+	}
+
+	// Absent lease: allocate the epoch exactly like the Redis script — the
+	// counter is persistent, so released-then-reclaimed sessions never reuse
+	// a version (SessionLeaseVersionAllocator semantics).
+	d.allocateEpochLocked(nil, nil, lease)
+	leaseCopy := *lease
+	d.sessionLeases[lease.SessionID] = &leaseCopy
+	if snapshot != nil && snapshot.SessionID != "" {
+		d.snapshots[snapshot.SessionID] = copySnapshot(snapshot)
+	}
+	d.addOwnerSessionLocked(owner, lease.SessionID)
+	if lease.UserID != "" {
+		d.addUserSessionLocked(lease.Namespace, lease.UserID, lease.SessionID)
+	}
+	return true, lease.LeaseVersion, nil
+}
+
+// ReleaseSessionState implements SessionStateReleaser with the owner-exact
+// semantics of the Redis releaseSessionStateScript (S1M-09, design §3.2
+// 注销): a lease that is absent or still owned by expectedOwner releases
+// everything (lease, snapshot, offsets, owner-set member, user-index
+// member); a lease re-owned by a concurrent takeover is never touched. The
+// persistent epoch counter is deliberately not cleared, like its Redis
+// counterpart.
+func (d *Directory) ReleaseSessionState(_ context.Context, sessionID string, expectedOwner cluster.ClusterNodeProjection, namespace, userID string) (bool, error) {
+	if sessionID == "" || expectedOwner.NodeID == "" || expectedOwner.IncarnationID == "" {
+		return false, nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if lease := d.sessionLeases[sessionID]; lease != nil &&
+		(lease.NodeID != expectedOwner.NodeID || lease.IncarnationID != expectedOwner.IncarnationID) {
+		return false, nil
+	}
+	delete(d.sessionLeases, sessionID)
+	delete(d.snapshots, sessionID)
+	delete(d.sessionOffsets, sessionID)
+	d.removeOwnerSessionLocked(nodeIncarnation{nodeID: expectedOwner.NodeID, incarnationID: expectedOwner.IncarnationID}, sessionID)
+	if userID != "" {
+		d.removeUserSessionLocked(namespace, userID, sessionID)
+	}
+	d.deletedSessionLeases = append(d.deletedSessionLeases, sessionID)
+	return true, nil
+}
+
+// PutSessionOffset records the last delivered offset for one channel of a
+// session (the in-memory ml:cluster:session:offsets:{sid} HASH). The
+// production write face (detach write + interval flush) is S1M-13; this
+// seeding exists so release and future resume tests can exercise the
+// offsets lifecycle before that lands.
+func (d *Directory) PutSessionOffset(sessionID, channel string, offset uint64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	offsets := d.sessionOffsets[sessionID]
+	if offsets == nil {
+		offsets = make(map[string]uint64)
+		d.sessionOffsets[sessionID] = offsets
+	}
+	offsets[channel] = offset
+}
+
 // ListSessionLeases enumerates every stored session lease
 // (ClusterSessionLeaseLister).
 func (d *Directory) ListSessionLeases(context.Context) ([]*cluster.ClusterSessionLease, error) {
@@ -321,6 +489,13 @@ func (d *Directory) AddUserSession(_ context.Context, namespace, userID, session
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.addUserSessionLocked(namespace, userID, sessionID)
+	return nil
+}
+
+// addUserSessionLocked joins sessionID to the (namespace, userID) index set,
+// creating the set on first use.
+func (d *Directory) addUserSessionLocked(namespace, userID, sessionID string) {
 	key := userIndexKey(namespace, userID)
 	sessions := d.users[key]
 	if sessions == nil {
@@ -328,7 +503,6 @@ func (d *Directory) AddUserSession(_ context.Context, namespace, userID, session
 		d.users[key] = sessions
 	}
 	sessions[sessionID] = struct{}{}
-	return nil
 }
 
 // RemoveUserSession drops a session's membership from a (namespace, user)
@@ -379,4 +553,6 @@ var (
 	_ cluster.ClusterSessionLeaseLister     = (*Directory)(nil)
 	_ cluster.ClusterNodeLeaseLister        = (*Directory)(nil)
 	_ cluster.SessionLeaseVersionAllocator  = (*Directory)(nil)
+	_ cluster.SessionStateClaimer           = (*Directory)(nil)
+	_ cluster.SessionStateReleaser          = (*Directory)(nil)
 )

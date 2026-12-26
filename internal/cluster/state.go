@@ -94,6 +94,13 @@ type ClusterCommandHandler func(ctx context.Context, cmd *ClusterCommand) (*Clus
 // nor snapshot. Wiring is by type assertion (the NodeEpochAllocator
 // precedent): directories without the extension fall back to the two-step
 // path in compareAndSwapSessionState.
+//
+// S1M-09 (node-scoped ownership): the leaseTTL parameter is ignored by the
+// Redis implementation from this milestone on — session leases are written
+// without a TTL (PX removed; the same applies to CompareAndSwapSessionLease)
+// because liveness derives from the owning node incarnation, not from the
+// lease itself. The parameter stays in the signature until the S1M-10
+// caller cutover cleans it up.
 type SessionStateCompareAndSwapper interface {
 	CompareAndSwapSessionState(ctx context.Context, expected, desired *ClusterSessionLease, snapshot *ClusterSessionSnapshot, leaseTTL, snapshotTTL time.Duration) (bool, error)
 }

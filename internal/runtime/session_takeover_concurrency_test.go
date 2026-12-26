@@ -369,7 +369,7 @@ func runPublishRace(t *testing.T, nodes *takeoverRaceNodes, transient bool) publ
 	defer func() { _ = oldClose() }()
 	subscribeRaceClient(t, ctx, oldClient, channel)
 
-	pubsub := nodes.redis.Subscribe(ctx, "ml2:pubsub:"+channel)
+	pubsub := nodes.redis.Subscribe(ctx, "ml:pubsub:"+channel)
 	pubsubMessages := pubsub.Channel()
 	defer func() { _ = pubsub.Close() }()
 
@@ -404,10 +404,10 @@ func runPublishRace(t *testing.T, nodes *takeoverRaceNodes, transient bool) publ
 	}
 	newOwnerSeen := waitTransportPublication(t, newTransport, marker, 100*time.Millisecond)
 
-	streamKey := "ml2:stream:" + channel
+	streamKey := "ml:stream:" + channel
 	streamLength, err := nodes.redis.XLen(ctx, streamKey).Result()
 	require.NoError(t, err)
-	seqValue, err := nodes.redis.Get(ctx, "ml2:stream:seq:"+channel).Int64()
+	seqValue, err := nodes.redis.Get(ctx, "ml:stream:seq:"+channel).Int64()
 	if errors.Is(err, redis.Nil) {
 		seqValue = 0
 	} else {

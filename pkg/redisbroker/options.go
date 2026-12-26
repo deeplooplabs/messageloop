@@ -6,29 +6,45 @@ import (
 	"github.com/deeplooplabs/messageloop/internal/config"
 )
 
+// Every MessageLoop key lives under the ml: prefix (S1M-09, maintainer
+// ruling 2026-12-26: the protocol generation stays out of key names — design
+// §4). The retired ml2: generation is never read or written by this code.
+//
+// Upgrade / rollback window (design §5.3, ruling kept verbatim): keys are NOT
+// migrated automatically. ml2:* keys with a TTL expire on their own; new
+// code never probes for the old keys. The one exception is the TTL-less
+// broker epoch key: an upgrade MUST run the single command
+//
+//	RENAME ml2:broker:epoch ml:broker:epoch
+//
+// (and a rollback the reverse) — otherwise the first connection after the
+// cutover sees a fresh epoch and every recover subscription replays from the
+// history start (a self-inflicted replay storm). The TTL-less
+// session_epoch counters of the old generation are harmless orphans; clean
+// them up afterwards.
 const (
-	defaultStreamPrefix                   = "ml2:stream:"
-	defaultPubSubPrefix                   = "ml2:pubsub:"
-	defaultPresencePrefix                 = "ml2:presence:"
-	defaultClusterPrefix                  = "ml2:cluster:"
-	defaultClusterNodePrefix              = "ml2:cluster:node:"
-	defaultClusterSessionLeasePrefix      = "ml2:cluster:session:lease:"
-	defaultClusterSessionSnapshotPrefix   = "ml2:cluster:session:snapshot:"
-	defaultClusterChannelPrefix           = "ml2:cluster:channel:"
-	defaultEpochKey                       = "ml2:broker:epoch"
+	defaultStreamPrefix                   = "ml:stream:"
+	defaultPubSubPrefix                   = "ml:pubsub:"
+	defaultPresencePrefix                 = "ml:presence:"
+	defaultClusterPrefix                  = "ml:cluster:"
+	defaultClusterNodePrefix              = "ml:cluster:node:"
+	defaultClusterSessionLeasePrefix      = "ml:cluster:session:lease:"
+	defaultClusterSessionSnapshotPrefix   = "ml:cluster:session:snapshot:"
+	defaultClusterChannelPrefix           = "ml:cluster:channel:"
+	defaultEpochKey                       = "ml:broker:epoch"
 	clusterKeyTag                         = "{messageloop}"
-	clusterModeStreamPrefix               = "ml2:" + clusterKeyTag + ":stream:"
-	clusterModePubSubPrefix               = "ml2:" + clusterKeyTag + ":pubsub:"
-	clusterModePresencePrefix             = "ml2:" + clusterKeyTag + ":presence:"
-	clusterModePrefix                     = "ml2:" + clusterKeyTag + ":cluster:"
-	clusterModeNodePrefix                 = "ml2:" + clusterKeyTag + ":cluster:node:"
-	clusterModeSessionLeasePrefix         = "ml2:" + clusterKeyTag + ":cluster:session:lease:"
-	clusterModeSessionSnapshotPrefix      = "ml2:" + clusterKeyTag + ":cluster:session:snapshot:"
-	clusterModeChannelPrefix              = "ml2:" + clusterKeyTag + ":cluster:channel:"
-	clusterModeEpochKey                   = "ml2:" + clusterKeyTag + ":broker:epoch"
-	clusterModeCommandStreamDefaultPrefix = "ml2:" + clusterKeyTag + ":cluster:cmd:stream:"
-	clusterModeCommandReplyDefaultPrefix  = "ml2:" + clusterKeyTag + ":cluster:cmd:reply:"
-	clusterModeCommandStateDefaultPrefix  = "ml2:" + clusterKeyTag + ":cluster:cmd:state:"
+	clusterModeStreamPrefix               = "ml:" + clusterKeyTag + ":stream:"
+	clusterModePubSubPrefix               = "ml:" + clusterKeyTag + ":pubsub:"
+	clusterModePresencePrefix             = "ml:" + clusterKeyTag + ":presence:"
+	clusterModePrefix                     = "ml:" + clusterKeyTag + ":cluster:"
+	clusterModeNodePrefix                 = "ml:" + clusterKeyTag + ":cluster:node:"
+	clusterModeSessionLeasePrefix         = "ml:" + clusterKeyTag + ":cluster:session:lease:"
+	clusterModeSessionSnapshotPrefix      = "ml:" + clusterKeyTag + ":cluster:session:snapshot:"
+	clusterModeChannelPrefix              = "ml:" + clusterKeyTag + ":cluster:channel:"
+	clusterModeEpochKey                   = "ml:" + clusterKeyTag + ":broker:epoch"
+	clusterModeCommandStreamDefaultPrefix = "ml:" + clusterKeyTag + ":cluster:cmd:stream:"
+	clusterModeCommandReplyDefaultPrefix  = "ml:" + clusterKeyTag + ":cluster:cmd:reply:"
+	clusterModeCommandStateDefaultPrefix  = "ml:" + clusterKeyTag + ":cluster:cmd:state:"
 	defaultStreamMaxLength                = 10000
 	defaultHistoryTTL                     = 24 * time.Hour
 	defaultPresenceTTL                    = 60 * time.Second

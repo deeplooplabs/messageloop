@@ -406,11 +406,12 @@ func TestClusterRedis_CompareAndSwapSessionState_Atomic(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, storedSnapshot, "the snapshot lands with the winning CAS")
 
-	// TTLs are unchanged: the lease TTL the caller passed, and 24h snapshot.
+	// S1M-09: the lease is written WITHOUT a PX (liveness derives from the
+	// owning node incarnation; the leaseTTL argument is ignored), while the
+	// snapshot keeps its 24h TTL.
 	leaseTTL, err := redisClient.PTTL(ctx, leaseKey).Result()
 	require.NoError(t, err)
-	require.Greater(t, leaseTTL, 9*time.Minute)
-	require.LessOrEqual(t, leaseTTL, 10*time.Minute)
+	require.Equal(t, time.Duration(-1), leaseTTL, "session leases are TTL-less since S1M-09")
 	snapshotTTL, err := redisClient.PTTL(ctx, snapshotKey).Result()
 	require.NoError(t, err)
 	require.Greater(t, snapshotTTL, 23*time.Hour)

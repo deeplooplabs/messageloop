@@ -139,6 +139,39 @@ type ClusterSessionLeaseLister interface {
 	ListSessionLeases(ctx context.Context) ([]*ClusterSessionLease, error)
 }
 
+// SessionStateClaimer is the optional SessionDirectory extension for the
+// node-scoped ownership model (S1M-09, design §3.2 注册): one round trip
+// registers or re-enters a session's whole cluster state (lease without TTL,
+// snapshot, owner-set join, user-index entry).
+//
+// It is an optional interface wired by type assertion (the
+// SessionStateCompareAndSwapper / SessionLeaseBatchGetter precedent): the
+// test fakes in this repository do not implement it, and callers keep the
+// legacy two-step path until the S1M-10 cutover.
+type SessionStateClaimer interface {
+	// ClaimSessionState registers or re-enters a session's cluster state in one
+	// round trip (§3.2 注册): absent lease → allocate epoch, write lease (no TTL) +
+	// snapshot, join the owner set; same-fence re-entry → refresh snapshot,
+	// idempotent SADD; any other owner → claim refused, nothing written.
+	// leaseVersion carries the adopted epoch either way.
+	ClaimSessionState(ctx context.Context, lease *ClusterSessionLease, snapshot *ClusterSessionSnapshot, snapshotTTL time.Duration) (claimed bool, leaseVersion uint64, err error)
+}
+
+// SessionStateReleaser is the optional SessionDirectory extension for the
+// node-scoped ownership model (S1M-09, design §3.2 注销): one round trip
+// performs the owner-exact cleanup of a session's whole cluster state.
+// Wired by type assertion like SessionStateClaimer; the S1M-10 cutover moves
+// the close path onto it.
+type SessionStateReleaser interface {
+	// ReleaseSessionState performs the owner-exact cleanup of one session's
+	// cluster state in one round trip (§3.2 注销): lease absent or owned by
+	// expectedOwner → delete lease, snapshot and offsets, SREM owner set and user
+	// set; any other owner → released=false, nothing written.
+	// namespace/userID key the user-set entry; empty userID keys the owner set
+	// key itself (SREM idempotent, the entry must go anyway).
+	ReleaseSessionState(ctx context.Context, sessionID string, expectedOwner ClusterNodeProjection, namespace, userID string) (released bool, err error)
+}
+
 // SessionLeaseBatchGetter is the optional bulk-read extension of
 // SessionDirectory (S1M-03): a backend with a multi-key read (Redis MGET)
 // implements it so a user-index expansion resolves N leases in one round

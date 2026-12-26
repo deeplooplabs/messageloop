@@ -174,8 +174,8 @@ func TestSessionPublishFencing_NewOwnerAndServerPublishContinue(t *testing.T) {
 	defer cancel()
 
 	channel := takeoverRaceNamespace + ":owner-continue-" + uuid.NewString()
-	streamKey := "ml2:stream:" + channel
-	pubsub := nodes.redis.Subscribe(ctx, "ml2:pubsub:"+channel)
+	streamKey := "ml:stream:" + channel
+	pubsub := nodes.redis.Subscribe(ctx, "ml:pubsub:"+channel)
 	pubsubMessages := pubsub.Channel()
 	defer func() { _ = pubsub.Close() }()
 

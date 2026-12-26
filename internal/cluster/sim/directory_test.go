@@ -341,3 +341,224 @@ func TestDirectory_GetSessionLeasesPositional(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, empty)
 }
+
+// --- S1M-09: node-scoped ownership (claim / CAS owner sets / release) ---
+
+// TestDirectory_ClaimSessionState_Branches mirrors the claim predicate matrix
+// (design §7): absent lease registers with a fresh epoch; same-fence re-entry
+// at the adopted version refreshes state idempotently; every other state —
+// version mismatch, another node, another incarnation of the same node —
+// refuses without writing anything.
+func TestDirectory_ClaimSessionState_Branches(t *testing.T) {
+	ctx := context.Background()
+	snapshot := func(body string) *cluster.ClusterSessionSnapshot {
+		return &cluster.ClusterSessionSnapshot{SessionID: "sess-1", Protocol: body}
+	}
+
+	// Branch 1: absent lease registers and joins the owner set.
+	dir := NewDirectory()
+	lease := testLease("sess-1", "node-a", "inc-a", 1)
+	lease.UserID = "user-1"
+	claimed, version, err := dir.ClaimSessionState(ctx, lease, snapshot("first"), time.Hour)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	require.Equal(t, uint64(1), version, "a fresh epoch counter issues 1")
+	require.Equal(t, uint64(1), lease.LeaseVersion, "the caller's lease adopts the allocated epoch")
+	require.Equal(t, []string{"sess-1"}, dir.OwnerSessions("node-a", "inc-a"))
+
+	stored, err := dir.GetSessionSnapshot(ctx, "sess-1")
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	require.Equal(t, "first", stored.Protocol)
+
+	ids, err := dir.ListUserSessions(ctx, "", "user-1")
+	require.NoError(t, err)
+	require.Contains(t, ids, "sess-1", "a claim with a user joins the user index")
+
+	// Branch 2: same-fence re-entry at the adopted version refreshes the
+	// snapshot and is idempotent; the epoch counter does not move.
+	reEntry := testLease("sess-1", "node-a", "inc-a", 1)
+	reEntry.UserID = "user-1"
+	claimed, version, err = dir.ClaimSessionState(ctx, reEntry, snapshot("second"), time.Hour)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	require.Equal(t, uint64(1), version, "re-entry keeps the adopted version")
+	require.Equal(t, []string{"sess-1"}, dir.OwnerSessions("node-a", "inc-a"), "SADD is idempotent")
+	stored, err = dir.GetSessionSnapshot(ctx, "sess-1")
+	require.NoError(t, err)
+	require.Equal(t, "second", stored.Protocol, "re-entry refreshes the snapshot")
+
+	// Branch 3a: version mismatch refuses and writes nothing.
+	stale := testLease("sess-1", "node-a", "inc-a", 2)
+	claimed, version, err = dir.ClaimSessionState(ctx, stale, snapshot("stale"), time.Hour)
+	require.NoError(t, err)
+	require.False(t, claimed)
+	require.Equal(t, uint64(0), version)
+	stored, err = dir.GetSessionSnapshot(ctx, "sess-1")
+	require.NoError(t, err)
+	require.Equal(t, "second", stored.Protocol, "a refused claim must not touch the snapshot")
+	require.Equal(t, []string{"sess-1"}, dir.OwnerSessions("node-a", "inc-a"))
+
+	// Branch 3b: another node's lease refuses.
+	otherNode := testLease("sess-1", "node-b", "inc-b", 1)
+	claimed, _, err = dir.ClaimSessionState(ctx, otherNode, snapshot("node-b"), time.Hour)
+	require.NoError(t, err)
+	require.False(t, claimed)
+	require.Empty(t, dir.OwnerSessions("node-b", "inc-b"), "a refused claim must not join the other set")
+
+	// Branch 3c: another incarnation of the same node refuses too.
+	otherIncarnation := testLease("sess-1", "node-a", "inc-b", 1)
+	claimed, _, err = dir.ClaimSessionState(ctx, otherIncarnation, snapshot("inc-b"), time.Hour)
+	require.NoError(t, err)
+	require.False(t, claimed)
+	require.Empty(t, dir.OwnerSessions("node-a", "inc-b"))
+
+	// The lease is untouched by every refused claim.
+	current, err := dir.GetSessionLease(ctx, "sess-1")
+	require.NoError(t, err)
+	require.Equal(t, "node-a", current.NodeID)
+	require.Equal(t, "inc-a", current.IncarnationID)
+	require.Equal(t, uint64(1), current.LeaseVersion)
+
+	// Re-claim after release allocates a never-reused epoch.
+	released, err := dir.ReleaseSessionState(ctx, "sess-1",
+		cluster.ClusterNodeProjection{NodeID: "node-a", IncarnationID: "inc-a"}, "", "user-1")
+	require.NoError(t, err)
+	require.True(t, released)
+	fresh := testLease("sess-1", "node-a", "inc-a", 1)
+	claimed, version, err = dir.ClaimSessionState(ctx, fresh, snapshot("again"), time.Hour)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	require.Equal(t, uint64(2), version, "the persistent counter never reuses an epoch")
+}
+
+// TestDirectory_ReleaseSessionState_States mirrors the release predicate
+// matrix (design §7): an owner match or an absent lease releases everything;
+// an owner mismatch releases nothing; the epoch counter survives every path.
+func TestDirectory_ReleaseSessionState_States(t *testing.T) {
+	ctx := context.Background()
+	build := func() *Directory {
+		dir := NewDirectory()
+		lease := testLease("sess-1", "node-a", "inc-a", 1)
+		lease.UserID = "user-1"
+		lease.Namespace = "dev"
+		_, _, err := dir.ClaimSessionState(ctx, lease,
+			&cluster.ClusterSessionSnapshot{SessionID: "sess-1"}, time.Hour)
+		require.NoError(t, err)
+		dir.PutSessionOffset("sess-1", "chat.1", 42)
+		return dir
+	}
+	owner := cluster.ClusterNodeProjection{NodeID: "node-a", IncarnationID: "inc-a"}
+
+	// Owner match: the whole state is released, the epoch counter stays.
+	dir := build()
+	released, err := dir.ReleaseSessionState(ctx, "sess-1", owner, "dev", "user-1")
+	require.NoError(t, err)
+	require.True(t, released)
+	lease, err := dir.GetSessionLease(ctx, "sess-1")
+	require.NoError(t, err)
+	require.Nil(t, lease)
+	snapshot, err := dir.GetSessionSnapshot(ctx, "sess-1")
+	require.NoError(t, err)
+	require.Nil(t, snapshot)
+	require.Empty(t, dir.OwnerSessions("node-a", "inc-a"), "the owner set member must go")
+	ids, err := dir.ListUserSessions(ctx, "dev", "user-1")
+	require.NoError(t, err)
+	require.NotContains(t, ids, "sess-1", "the user index member must go")
+	require.Empty(t, dir.sessionOffsets["sess-1"], "the offsets record must go")
+
+	// Owner mismatch: nothing is released — a concurrent takeover's lease
+	// must never be deleted by the old owner.
+	dir = build()
+	released, err = dir.ReleaseSessionState(ctx, "sess-1",
+		cluster.ClusterNodeProjection{NodeID: "node-b", IncarnationID: "inc-b"}, "dev", "user-1")
+	require.NoError(t, err)
+	require.False(t, released)
+	lease, err = dir.GetSessionLease(ctx, "sess-1")
+	require.NoError(t, err)
+	require.NotNil(t, lease, "the new owner's lease must survive")
+	require.Equal(t, []string{"sess-1"}, dir.OwnerSessions("node-a", "inc-a"))
+	ids, err = dir.ListUserSessions(ctx, "dev", "user-1")
+	require.NoError(t, err)
+	require.Contains(t, ids, "sess-1")
+	require.Len(t, dir.sessionOffsets["sess-1"], 1, "offsets must survive a refused release")
+
+	// Absent lease: release is idempotent and still reports success.
+	released, err = dir.ReleaseSessionState(ctx, "sess-unknown", owner, "dev", "user-1")
+	require.NoError(t, err)
+	require.True(t, released)
+
+	// An empty user ID releases the owner-set member only (the user-set
+	// SREM degenerates onto the owner set key, SREM being idempotent).
+	dir = build()
+	released, err = dir.ReleaseSessionState(ctx, "sess-1", owner, "", "")
+	require.NoError(t, err)
+	require.True(t, released)
+	require.Empty(t, dir.OwnerSessions("node-a", "inc-a"))
+
+	// Degenerate input: an empty owner projection releases nothing.
+	dir = build()
+	released, err = dir.ReleaseSessionState(ctx, "sess-1",
+		cluster.ClusterNodeProjection{}, "dev", "user-1")
+	require.NoError(t, err)
+	require.False(t, released)
+}
+
+// TestDirectory_CASMovesOwnerSets pins the S1M-09 owner-set bookkeeping on
+// both CAS paths: a won ownership transfer moves the session from the
+// expected owner's set to the desired owner's set, a failed CAS moves
+// nothing, and a same-fence refresh keeps the membership.
+func TestDirectory_CASMovesOwnerSets(t *testing.T) {
+	ctx := context.Background()
+	snapshot := &cluster.ClusterSessionSnapshot{SessionID: "sess-1"}
+
+	// Lease-only CAS (the takeover path).
+	dir := NewDirectory()
+	first := testLease("sess-1", "node-a", "inc-a", 1)
+	_, err := dir.CompareAndSwapSessionLease(ctx, nil, first, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, []string{"sess-1"}, dir.OwnerSessions("node-a", "inc-a"),
+		"a CAS(nil) first registration joins the owner set")
+
+	current, err := dir.GetSessionLease(ctx, "sess-1")
+	require.NoError(t, err)
+	takeover := testLease("sess-1", "node-b", "inc-b", current.LeaseVersion)
+	ok, err := dir.CompareAndSwapSessionLease(ctx, current, takeover, time.Minute)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Empty(t, dir.OwnerSessions("node-a", "inc-a"), "the old owner set must lose the member")
+	require.Equal(t, []string{"sess-1"}, dir.OwnerSessions("node-b", "inc-b"), "the new owner set must gain the member")
+
+	// A failed CAS must not move anything: the current lease is at version 2
+	// after the takeover, so an expected version of 1 is stale.
+	stale, err := dir.GetSessionLease(ctx, "sess-1")
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), stale.LeaseVersion)
+	staleExpected := testLease("sess-1", "node-b", "inc-b", 1)
+	ok, err = dir.CompareAndSwapSessionLease(ctx, staleExpected,
+		testLease("sess-1", "node-c", "inc-c", staleExpected.LeaseVersion), time.Minute)
+	require.NoError(t, err)
+	require.False(t, ok, "a stale expected version must lose")
+	require.Empty(t, dir.OwnerSessions("node-c", "inc-c"))
+	require.Equal(t, []string{"sess-1"}, dir.OwnerSessions("node-b", "inc-b"))
+
+	// Lease+snapshot CAS (the subscribe saga path): same-fence refresh keeps
+	// the membership; the atomic transfer moves it like the lease-only CAS.
+	lease, err := dir.GetSessionLease(ctx, "sess-1")
+	require.NoError(t, err)
+	ok, err = dir.CompareAndSwapSessionState(ctx, lease,
+		testLease("sess-1", "node-b", "inc-b", lease.LeaseVersion), snapshot, time.Minute, time.Hour)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, []string{"sess-1"}, dir.OwnerSessions("node-b", "inc-b"),
+		"a same-fence refresh is idempotent")
+
+	lease, err = dir.GetSessionLease(ctx, "sess-1")
+	require.NoError(t, err)
+	ok, err = dir.CompareAndSwapSessionState(ctx, lease,
+		testLease("sess-1", "node-c", "inc-c", lease.LeaseVersion), snapshot, time.Minute, time.Hour)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Empty(t, dir.OwnerSessions("node-b", "inc-b"))
+	require.Equal(t, []string{"sess-1"}, dir.OwnerSessions("node-c", "inc-c"))
+}
