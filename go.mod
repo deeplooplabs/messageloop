@@ -4,8 +4,11 @@ go 1.26.5
 
 replace github.com/deeplooplabs/messageloop/protocol => ./protocol
 
+replace github.com/deeplooplabs/messageloop/sdks/go => ./sdks/go
+
 require (
 	github.com/deeplooplabs/messageloop/protocol v1.0.0-rc.3
+	github.com/deeplooplabs/messageloop/sdks/go v0.0.0-00010101000000-000000000000
 	github.com/gobwas/glob v1.1.0
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.3
