@@ -205,6 +205,10 @@
           "items": {
             "type": "string"
           }
+        },
+        "cellId": {
+          "type": "string",
+          "title": "resume 时回带被恢复会话的 Connected.cell_id；新连接不带（设计 §3.6 Cell）"
         }
       }
     },
@@ -235,6 +239,10 @@
           "items": {
             "type": "string"
           }
+        },
+        "cellId": {
+          "type": "string",
+          "title": "本会话归属 Cell 的标识，客户端 resume 时回带到 Connect.cell_id（设计 §3.6 Cell）"
         }
       }
     },
@@ -383,6 +391,14 @@
         },
         "gapNotice": {
           "$ref": "#/definitions/v2GapNotice"
+        },
+        "redirect": {
+          "$ref": "#/definitions/v2Redirect",
+          "title": "排空 / 跨 Cell / 限流时的迁移指引，随后以 3515/3516 断连"
+        },
+        "presenceBatch": {
+          "$ref": "#/definitions/v2PresenceBatch",
+          "title": "presence 攒批合帧"
         }
       },
       "title": "服务端 -\u003e 客户端"
@@ -428,6 +444,19 @@
         }
       },
       "title": "流内位置：epoch + 偏移。offset 缺省 = unset（无历史 / transient）；\n禁止用 0 表示 unset 或「从头」。"
+    },
+    "v2PresenceBatch": {
+      "type": "object",
+      "properties": {
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v2PresenceEvent"
+          }
+        }
+      },
+      "title": "PresenceBatch：同一频道攒批窗口内的 join/leave 合帧（设计 §3.4）。\n批内按事件 gen 序；事件本身仍是逐条 transient（gen、快照自愈语义不变），\n只是合帧。本 PR 不加发送点（S1M-22 落地）。"
     },
     "v2PresenceEvent": {
       "type": "object",
@@ -528,6 +557,36 @@
         "RECOVER_STATE_FAILED"
       ],
       "default": "RECOVER_STATE_UNSPECIFIED"
+    },
+    "v2Redirect": {
+      "type": "object",
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "title": "建议重连的传输地址"
+        },
+        "retryAfterMs": {
+          "type": "integer",
+          "format": "int64",
+          "title": "重连前需等待的毫秒数"
+        },
+        "reason": {
+          "$ref": "#/definitions/v2RedirectReason"
+        }
+      },
+      "title": "Redirect：连接迁移指引，随后以断连码 3515/3516 关闭。发送次序固定：\n先发本信封，再发携带断连码的 Error 信封并关闭传输；客户端可重连，\n且必须遵循 retry_after_ms。本 PR 不加发送点（S1M-15/19 落地）。"
+    },
+    "v2RedirectReason": {
+      "type": "string",
+      "enum": [
+        "REDIRECT_REASON_UNSPECIFIED",
+        "REDIRECT_REASON_DRAIN",
+        "REDIRECT_REASON_WRONG_CELL",
+        "REDIRECT_REASON_SERVER_BUSY"
+      ],
+      "default": "REDIRECT_REASON_UNSPECIFIED",
+      "description": "- REDIRECT_REASON_DRAIN: 节点排空（设计 §3.3；发送点 S1M-15/19）\n - REDIRECT_REASON_WRONG_CELL: 命名空间归属其他 Cell（设计 §3.6；发送点 S1M-15/19）\n - REDIRECT_REASON_SERVER_BUSY: 准入控制拒绝，对应断连码 3515",
+      "title": "RedirectReason：服务端要求客户端迁移连接的原因。"
     },
     "v2RpcReply": {
       "type": "object",

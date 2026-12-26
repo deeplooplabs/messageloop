@@ -37,6 +37,8 @@ var (
 	DisconnectSlowConsumer          = protocol.DisconnectSlowConsumer
 	DisconnectInternal              = protocol.DisconnectInternal
 	DisconnectUnsupportedVersion    = protocol.DisconnectUnsupportedVersion
+	DisconnectServerBusy            = protocol.DisconnectServerBusy
+	DisconnectServerDraining        = protocol.DisconnectServerDraining
 )
 
 // --- internal/channel ---

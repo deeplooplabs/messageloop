@@ -1,5 +1,5 @@
 // Package protocol holds the leaf protocol contracts (the Disconnect type
-// and its 3000-3514 code table, plus the protocol-generation gate) sunk from
+// and its 3000-3516 code table, plus the protocol-generation gate) sunk from
 // the root package in PR-KA-D11 (KD-K26 phase one; target layout:
 // docs/v2/kernel-architecture.md :173-191).
 package protocol
@@ -121,5 +121,20 @@ var (
 	DisconnectUnsupportedVersion = Disconnect{
 		Code:   3514,
 		Reason: "unsupported version",
+	}
+	// DisconnectServerBusy is issued when admission control rejects the connect.
+	// The client may reconnect; when a Redirect envelope precedes this
+	// disconnect, it must follow that Redirect's retry_after_ms.
+	DisconnectServerBusy = Disconnect{
+		Code:   3515,
+		Reason: "server busy",
+	}
+	// DisconnectServerDraining is issued when the server drains for shutdown or
+	// when the session's namespace belongs to another cell. The client may
+	// reconnect; when a Redirect envelope precedes this disconnect, it must
+	// follow that Redirect's retry_after_ms.
+	DisconnectServerDraining = Disconnect{
+		Code:   3516,
+		Reason: "server draining",
 	}
 )

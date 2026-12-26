@@ -14,7 +14,7 @@ import type { Message as Message$1 } from "@bufbuild/protobuf";
  * Describes the file messageloop/client/v2/service.proto.
  */
 export const file_messageloop_client_v2_service: GenFile = /*@__PURE__*/
-  fileDesc("CiNtZXNzYWdlbG9vcC9jbGllbnQvdjIvc2VydmljZS5wcm90bxIVbWVzc2FnZWxvb3AuY2xpZW50LnYyIpgFCg5JbmJvdW5kTWVzc2FnZRIKCgJpZBgBIAEoCRIMCgR0aW1lGAIgASgEEjEKB2Nvbm5lY3QYAyABKAsyHi5tZXNzYWdlbG9vcC5jbGllbnQudjIuQ29ubmVjdEgAEjUKCXN1YnNjcmliZRgEIAEoCzIgLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdWJzY3JpYmVIABI5Cgt1bnN1YnNjcmliZRgFIAEoCzIiLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5VbnN1YnNjcmliZUgAEjEKB3B1Ymxpc2gYBiABKAsyHi5tZXNzYWdlbG9vcC5jbGllbnQudjIuUHVibGlzaEgAEjgKC3JwY19yZXF1ZXN0GAcgASgLMiEubWVzc2FnZWxvb3AuY2xpZW50LnYyLlJwY1JlcXVlc3RIABI4CgtzdWJfcmVmcmVzaBgIIAEoCzIhLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdWJSZWZyZXNoSAASPgoOc3VydmV5X3JlcXVlc3QYCSABKAsyJC5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3VydmV5UmVxdWVzdEgAEjoKDHN1cnZleV9yZXBseRgKIAEoCzIiLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdXJ2ZXlSZXBseUgAEisKBHBpbmcYCyABKAsyGy5tZXNzYWdlbG9vcC5jbGllbnQudjIuUGluZ0gAEisKBHBvbmcYDCABKAsyGy5tZXNzYWdlbG9vcC5jbGllbnQudjIuUG9uZ0gAEj4KDnByZXNlbmNlX3F1ZXJ5GA0gASgLMiQubWVzc2FnZWxvb3AuY2xpZW50LnYyLlByZXNlbmNlUXVlcnlIAEIKCghlbnZlbG9wZSKWCAoPT3V0Ym91bmRNZXNzYWdlEgoKAmlkGAEgASgJEgwKBHRpbWUYAiABKAQSLQoFZXJyb3IYAyABKAsyHC5tZXNzYWdlbG9vcC5zaGFyZWQudjIuRXJyb3JIABI1Cgljb25uZWN0ZWQYBCABKAsyIC5tZXNzYWdlbG9vcC5jbGllbnQudjIuQ29ubmVjdGVkSAASPAoNc3Vic2NyaWJlX2FjaxgFIAEoCzIjLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdWJzY3JpYmVBY2tIABJACg91bnN1YnNjcmliZV9hY2sYBiABKAsyJS5tZXNzYWdlbG9vcC5jbGllbnQudjIuVW5zdWJzY3JpYmVBY2tIABI4CgtwdWJsaXNoX2FjaxgHIAEoCzIhLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5QdWJsaXNoQWNrSAASOQoLcHVibGljYXRpb24YCCABKAsyIi5tZXNzYWdlbG9vcC5jbGllbnQudjIuUHVibGljYXRpb25IABJCChByZWNvdmVyX2NvbXBsZXRlGAkgASgLMiYubWVzc2FnZWxvb3AuY2xpZW50LnYyLlJlY292ZXJDb21wbGV0ZUgAEjQKCXJwY19yZXBseRgKIAEoCzIfLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5ScGNSZXBseUgAEj8KD3N1Yl9yZWZyZXNoX2FjaxgLIAEoCzIkLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdWJSZWZyZXNoQWNrSAASPgoOc3VydmV5X3JlcXVlc3QYDCABKAsyJC5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3VydmV5UmVxdWVzdEgAEjoKDHN1cnZleV9yZXBseRgNIAEoCzIiLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdXJ2ZXlSZXBseUgAEjwKDXN1cnZleV9yZXN1bHQYDiABKAsyIy5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3VydmV5UmVzdWx0SAASOwoIcHJlc2VuY2UYDyABKAsyJy5tZXNzYWdlbG9vcC5jbGllbnQudjIuUHJlc2VuY2VTbmFwc2hvdEgAEj4KDnByZXNlbmNlX2V2ZW50GBAgASgLMiQubWVzc2FnZWxvb3AuY2xpZW50LnYyLlByZXNlbmNlRXZlbnRIABIrCgRwaW5nGBEgASgLMhsubWVzc2FnZWxvb3AuY2xpZW50LnYyLlBpbmdIABIrCgRwb25nGBIgASgLMhsubWVzc2FnZWxvb3AuY2xpZW50LnYyLlBvbmdIABI2CgpnYXBfbm90aWNlGBMgASgLMiAubWVzc2FnZWxvb3AuY2xpZW50LnYyLkdhcE5vdGljZUgAQgoKCGVudmVsb3BlIq8BCgdDb25uZWN0EhEKCWNsaWVudF9pZBgBIAEoCRITCgtjbGllbnRfdHlwZRgCIAEoCRINCgV0b2tlbhgDIAEoCRIPCgd2ZXJzaW9uGAQgASgJEjoKDXN1YnNjcmlwdGlvbnMYBSADKAsyIy5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3Vic2NyaXB0aW9uEhIKCnNlc3Npb25faWQYBiABKAkSDAoEY2FwcxgHIAMoCSKZAQoJQ29ubmVjdGVkEhIKCnNlc3Npb25faWQYASABKAkSOgoNc3Vic2NyaXB0aW9ucxgCIAMoCzIjLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdWJzY3JpcHRpb24SDwoHcmVzdW1lZBgDIAEoCBIUCgxzdHJlYW1fZXBvY2gYBCABKAkSFQoNYWNjZXB0ZWRfY2FwcxgFIAMoCSKSAQoMU3Vic2NyaXB0aW9uEg8KB2NoYW5uZWwYASABKAkSEQoJZXBoZW1lcmFsGAIgASgIEg0KBXRva2VuGAMgASgJEg8KB3JlY292ZXIYBCABKAgSLwoGY3Vyc29yGAUgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBvc2l0aW9uEg0KBWZyZXNoGAYgASgIIkcKCVN1YnNjcmliZRI6Cg1zdWJzY3JpcHRpb25zGAEgAygLMiMubWVzc2FnZWxvb3AuY2xpZW50LnYyLlN1YnNjcmlwdGlvbiL+AQoMU3Vic2NyaWJlQWNrEjoKDXN1YnNjcmlwdGlvbnMYASADKAsyIy5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3Vic2NyaXB0aW9uEjQKB3JlY292ZXIYAiABKA4yIy5tZXNzYWdlbG9vcC5jbGllbnQudjIuUmVjb3ZlclN0YXRlEhQKDHN0cmVhbV9lcG9jaBgDIAEoCRI5CghwcmVzZW5jZRgEIAMoCzInLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5QcmVzZW5jZVNuYXBzaG90EisKBWVycm9yGAUgASgLMhwubWVzc2FnZWxvb3Auc2hhcmVkLnYyLkVycm9yIkkKC1Vuc3Vic2NyaWJlEjoKDXN1YnNjcmlwdGlvbnMYASADKAsyIy5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3Vic2NyaXB0aW9uIkwKDlVuc3Vic2NyaWJlQWNrEjoKDXN1YnNjcmlwdGlvbnMYASADKAsyIy5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3Vic2NyaXB0aW9uItgBCg9SZWNvdmVyQ29tcGxldGUSDwoHY2hhbm5lbBgBIAEoCRIxCghwb3NpdGlvbhgCIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5Qb3NpdGlvbhIRCgl0cnVuY2F0ZWQYAyABKAgSCwoDZ2FwGAQgASgIEjQKCmdhcF9yZWFzb24YBSABKA4yIC5tZXNzYWdlbG9vcC5zaGFyZWQudjIuR2FwUmVhc29uEisKBWVycm9yGAYgASgLMhwubWVzc2FnZWxvb3Auc2hhcmVkLnYyLkVycm9yIoUBCglHYXBOb3RpY2USDwoHY2hhbm5lbBgBIAEoCRIxCghwb3NpdGlvbhgCIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5Qb3NpdGlvbhI0CgpnYXBfcmVhc29uGAMgASgOMiAubWVzc2FnZWxvb3Auc2hhcmVkLnYyLkdhcFJlYXNvbiK5AQoHUHVibGlzaBIPCgdjaGFubmVsGAEgASgJEi8KB3BheWxvYWQYAiABKAsyHi5tZXNzYWdlbG9vcC5zaGFyZWQudjIuUGF5bG9hZBIxCghtZXRhZGF0YRgDIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5NZXRhZGF0YRINCgV0b2tlbhgEIAEoCRIRCgl0cmFuc2llbnQYBSABKAgSFwoPaWRlbXBvdGVuY3lfa2V5GAYgASgJIksKClB1Ymxpc2hBY2sSCgoCaWQYASABKAkSMQoIcG9zaXRpb24YAiABKAsyHy5tZXNzYWdlbG9vcC5zaGFyZWQudjIuUG9zaXRpb24izQEKB01lc3NhZ2USCgoCaWQYASABKAkSDwoHY2hhbm5lbBgCIAEoCRIxCghwb3NpdGlvbhgDIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5Qb3NpdGlvbhIvCgdwYXlsb2FkGAQgASgLMh4ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBheWxvYWQSMQoIbWV0YWRhdGEYBSABKAsyHy5tZXNzYWdlbG9vcC5zaGFyZWQudjIuTWV0YWRhdGESDgoGcmVwbGF5GAYgASgIIj8KC1B1YmxpY2F0aW9uEjAKCG1lc3NhZ2VzGAEgAygLMh4ubWVzc2FnZWxvb3AuY2xpZW50LnYyLk1lc3NhZ2UikQEKClJwY1JlcXVlc3QSDwoHY2hhbm5lbBgBIAEoCRIOCgZtZXRob2QYAiABKAkSLwoHcGF5bG9hZBgDIAEoCzIeLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5QYXlsb2FkEjEKCG1ldGFkYXRhGAQgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLk1ldGFkYXRhIq8BCghScGNSZXBseRISCgpyZXF1ZXN0X2lkGAEgASgJEi8KB3BheWxvYWQYAiABKAsyHi5tZXNzYWdlbG9vcC5zaGFyZWQudjIuUGF5bG9hZBIxCghtZXRhZGF0YRgDIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5NZXRhZGF0YRIrCgVlcnJvchgEIAEoCzIcLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5FcnJvciIeCgpTdWJSZWZyZXNoEhAKCGNoYW5uZWxzGAEgAygJIg8KDVN1YlJlZnJlc2hBY2sirAEKDVN1cnZleVJlcXVlc3QSEgoKcmVxdWVzdF9pZBgBIAEoCRIvCgdwYXlsb2FkGAIgASgLMh4ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBheWxvYWQSMQoIbWV0YWRhdGEYAyABKAsyHy5tZXNzYWdlbG9vcC5zaGFyZWQudjIuTWV0YWRhdGESDwoHY2hhbm5lbBgEIAEoCRISCgp0aW1lb3V0X21zGAUgASgFIrIBCgtTdXJ2ZXlSZXBseRISCgpyZXF1ZXN0X2lkGAEgASgJEi8KB3BheWxvYWQYAiABKAsyHi5tZXNzYWdlbG9vcC5zaGFyZWQudjIuUGF5bG9hZBIxCghtZXRhZGF0YRgDIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5NZXRhZGF0YRIrCgVlcnJvchgEIAEoCzIcLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5FcnJvciKWAQoMU3VydmV5UmVzdWx0EhIKCnJlcXVlc3RfaWQYASABKAkSDwoHY2hhbm5lbBgCIAEoCRI0CgdhbnN3ZXJzGAMgAygLMiMubWVzc2FnZWxvb3AuY2xpZW50LnYyLlN1cnZleUFuc3dlchIrCgVlcnJvchgEIAEoCzIcLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5FcnJvciKzAQoMU3VydmV5QW5zd2VyEhIKCnNlc3Npb25faWQYASABKAkSLwoHcGF5bG9hZBgCIAEoCzIeLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5QYXlsb2FkEjEKCG1ldGFkYXRhGAMgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLk1ldGFkYXRhEisKBWVycm9yGAQgASgLMhwubWVzc2FnZWxvb3Auc2hhcmVkLnYyLkVycm9yIiAKDVByZXNlbmNlUXVlcnkSDwoHY2hhbm5lbBgBIAEoCSJcCgxQcmVzZW5jZUluZm8SEgoKc2Vzc2lvbl9pZBgBIAEoCRIPCgd1c2VyX2lkGAIgASgJEhEKCWNsaWVudF9pZBgDIAEoCRIUCgxjb25uZWN0ZWRfYXQYBCABKAMifwoQUHJlc2VuY2VTbmFwc2hvdBIPCgdjaGFubmVsGAEgASgJEjQKB2NsaWVudHMYAiADKAsyIy5tZXNzYWdlbG9vcC5jbGllbnQudjIuUHJlc2VuY2VJbmZvEhEKCXRydW5jYXRlZBgDIAEoCBIRCglvY2N1cGFuY3kYBCABKAUicAoNUHJlc2VuY2VFdmVudBIPCgdjaGFubmVsGAEgASgJEg4KBmFjdGlvbhgCIAEoCRIxCgRpbmZvGAMgASgLMiMubWVzc2FnZWxvb3AuY2xpZW50LnYyLlByZXNlbmNlSW5mbxILCgNnZW4YBCABKAQiBgoEUGluZyIGCgRQb25nKpUBCgxSZWNvdmVyU3RhdGUSHQoZUkVDT1ZFUl9TVEFURV9VTlNQRUNJRklFRBAAEhYKElJFQ09WRVJfU1RBVEVfTk9ORRABEhkKFVJFQ09WRVJfU1RBVEVfUEVORElORxACEhkKFVJFQ09WRVJfU1RBVEVfU0tJUFBFRBADEhgKFFJFQ09WRVJfU1RBVEVfRkFJTEVEEAQydgoSTWVzc2FnZUxvb3BTZXJ2aWNlEmAKC01lc3NhZ2VMb29wEiUubWVzc2FnZWxvb3AuY2xpZW50LnYyLkluYm91bmRNZXNzYWdlGiYubWVzc2FnZWxvb3AuY2xpZW50LnYyLk91dGJvdW5kTWVzc2FnZSgBMAFCVlpUZ2l0aHViLmNvbS9kZWVwbG9vcGxhYnMvbWVzc2FnZWxvb3AvcHJvdG9jb2wvZ2VucHJvdG8vbWVzc2FnZWxvb3AvY2xpZW50L3YyO2NsaWVudHYyYgZwcm90bzM", [file_messageloop_shared_v2_errors, file_messageloop_shared_v2_types]);
+  fileDesc("CiNtZXNzYWdlbG9vcC9jbGllbnQvdjIvc2VydmljZS5wcm90bxIVbWVzc2FnZWxvb3AuY2xpZW50LnYyIpgFCg5JbmJvdW5kTWVzc2FnZRIKCgJpZBgBIAEoCRIMCgR0aW1lGAIgASgEEjEKB2Nvbm5lY3QYAyABKAsyHi5tZXNzYWdlbG9vcC5jbGllbnQudjIuQ29ubmVjdEgAEjUKCXN1YnNjcmliZRgEIAEoCzIgLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdWJzY3JpYmVIABI5Cgt1bnN1YnNjcmliZRgFIAEoCzIiLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5VbnN1YnNjcmliZUgAEjEKB3B1Ymxpc2gYBiABKAsyHi5tZXNzYWdlbG9vcC5jbGllbnQudjIuUHVibGlzaEgAEjgKC3JwY19yZXF1ZXN0GAcgASgLMiEubWVzc2FnZWxvb3AuY2xpZW50LnYyLlJwY1JlcXVlc3RIABI4CgtzdWJfcmVmcmVzaBgIIAEoCzIhLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdWJSZWZyZXNoSAASPgoOc3VydmV5X3JlcXVlc3QYCSABKAsyJC5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3VydmV5UmVxdWVzdEgAEjoKDHN1cnZleV9yZXBseRgKIAEoCzIiLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdXJ2ZXlSZXBseUgAEisKBHBpbmcYCyABKAsyGy5tZXNzYWdlbG9vcC5jbGllbnQudjIuUGluZ0gAEisKBHBvbmcYDCABKAsyGy5tZXNzYWdlbG9vcC5jbGllbnQudjIuUG9uZ0gAEj4KDnByZXNlbmNlX3F1ZXJ5GA0gASgLMiQubWVzc2FnZWxvb3AuY2xpZW50LnYyLlByZXNlbmNlUXVlcnlIAEIKCghlbnZlbG9wZSKLCQoPT3V0Ym91bmRNZXNzYWdlEgoKAmlkGAEgASgJEgwKBHRpbWUYAiABKAQSLQoFZXJyb3IYAyABKAsyHC5tZXNzYWdlbG9vcC5zaGFyZWQudjIuRXJyb3JIABI1Cgljb25uZWN0ZWQYBCABKAsyIC5tZXNzYWdlbG9vcC5jbGllbnQudjIuQ29ubmVjdGVkSAASPAoNc3Vic2NyaWJlX2FjaxgFIAEoCzIjLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdWJzY3JpYmVBY2tIABJACg91bnN1YnNjcmliZV9hY2sYBiABKAsyJS5tZXNzYWdlbG9vcC5jbGllbnQudjIuVW5zdWJzY3JpYmVBY2tIABI4CgtwdWJsaXNoX2FjaxgHIAEoCzIhLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5QdWJsaXNoQWNrSAASOQoLcHVibGljYXRpb24YCCABKAsyIi5tZXNzYWdlbG9vcC5jbGllbnQudjIuUHVibGljYXRpb25IABJCChByZWNvdmVyX2NvbXBsZXRlGAkgASgLMiYubWVzc2FnZWxvb3AuY2xpZW50LnYyLlJlY292ZXJDb21wbGV0ZUgAEjQKCXJwY19yZXBseRgKIAEoCzIfLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5ScGNSZXBseUgAEj8KD3N1Yl9yZWZyZXNoX2FjaxgLIAEoCzIkLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdWJSZWZyZXNoQWNrSAASPgoOc3VydmV5X3JlcXVlc3QYDCABKAsyJC5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3VydmV5UmVxdWVzdEgAEjoKDHN1cnZleV9yZXBseRgNIAEoCzIiLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdXJ2ZXlSZXBseUgAEjwKDXN1cnZleV9yZXN1bHQYDiABKAsyIy5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3VydmV5UmVzdWx0SAASOwoIcHJlc2VuY2UYDyABKAsyJy5tZXNzYWdlbG9vcC5jbGllbnQudjIuUHJlc2VuY2VTbmFwc2hvdEgAEj4KDnByZXNlbmNlX2V2ZW50GBAgASgLMiQubWVzc2FnZWxvb3AuY2xpZW50LnYyLlByZXNlbmNlRXZlbnRIABIrCgRwaW5nGBEgASgLMhsubWVzc2FnZWxvb3AuY2xpZW50LnYyLlBpbmdIABIrCgRwb25nGBIgASgLMhsubWVzc2FnZWxvb3AuY2xpZW50LnYyLlBvbmdIABI2CgpnYXBfbm90aWNlGBMgASgLMiAubWVzc2FnZWxvb3AuY2xpZW50LnYyLkdhcE5vdGljZUgAEjMKCHJlZGlyZWN0GBQgASgLMh8ubWVzc2FnZWxvb3AuY2xpZW50LnYyLlJlZGlyZWN0SAASPgoOcHJlc2VuY2VfYmF0Y2gYFSABKAsyJC5tZXNzYWdlbG9vcC5jbGllbnQudjIuUHJlc2VuY2VCYXRjaEgAQgoKCGVudmVsb3BlIsABCgdDb25uZWN0EhEKCWNsaWVudF9pZBgBIAEoCRITCgtjbGllbnRfdHlwZRgCIAEoCRINCgV0b2tlbhgDIAEoCRIPCgd2ZXJzaW9uGAQgASgJEjoKDXN1YnNjcmlwdGlvbnMYBSADKAsyIy5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3Vic2NyaXB0aW9uEhIKCnNlc3Npb25faWQYBiABKAkSDAoEY2FwcxgHIAMoCRIPCgdjZWxsX2lkGAggASgJIqoBCglDb25uZWN0ZWQSEgoKc2Vzc2lvbl9pZBgBIAEoCRI6Cg1zdWJzY3JpcHRpb25zGAIgAygLMiMubWVzc2FnZWxvb3AuY2xpZW50LnYyLlN1YnNjcmlwdGlvbhIPCgdyZXN1bWVkGAMgASgIEhQKDHN0cmVhbV9lcG9jaBgEIAEoCRIVCg1hY2NlcHRlZF9jYXBzGAUgAygJEg8KB2NlbGxfaWQYBiABKAkikgEKDFN1YnNjcmlwdGlvbhIPCgdjaGFubmVsGAEgASgJEhEKCWVwaGVtZXJhbBgCIAEoCBINCgV0b2tlbhgDIAEoCRIPCgdyZWNvdmVyGAQgASgIEi8KBmN1cnNvchgFIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5Qb3NpdGlvbhINCgVmcmVzaBgGIAEoCCJHCglTdWJzY3JpYmUSOgoNc3Vic2NyaXB0aW9ucxgBIAMoCzIjLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdWJzY3JpcHRpb24i/gEKDFN1YnNjcmliZUFjaxI6Cg1zdWJzY3JpcHRpb25zGAEgAygLMiMubWVzc2FnZWxvb3AuY2xpZW50LnYyLlN1YnNjcmlwdGlvbhI0CgdyZWNvdmVyGAIgASgOMiMubWVzc2FnZWxvb3AuY2xpZW50LnYyLlJlY292ZXJTdGF0ZRIUCgxzdHJlYW1fZXBvY2gYAyABKAkSOQoIcHJlc2VuY2UYBCADKAsyJy5tZXNzYWdlbG9vcC5jbGllbnQudjIuUHJlc2VuY2VTbmFwc2hvdBIrCgVlcnJvchgFIAEoCzIcLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5FcnJvciJJCgtVbnN1YnNjcmliZRI6Cg1zdWJzY3JpcHRpb25zGAEgAygLMiMubWVzc2FnZWxvb3AuY2xpZW50LnYyLlN1YnNjcmlwdGlvbiJMCg5VbnN1YnNjcmliZUFjaxI6Cg1zdWJzY3JpcHRpb25zGAEgAygLMiMubWVzc2FnZWxvb3AuY2xpZW50LnYyLlN1YnNjcmlwdGlvbiLYAQoPUmVjb3ZlckNvbXBsZXRlEg8KB2NoYW5uZWwYASABKAkSMQoIcG9zaXRpb24YAiABKAsyHy5tZXNzYWdlbG9vcC5zaGFyZWQudjIuUG9zaXRpb24SEQoJdHJ1bmNhdGVkGAMgASgIEgsKA2dhcBgEIAEoCBI0CgpnYXBfcmVhc29uGAUgASgOMiAubWVzc2FnZWxvb3Auc2hhcmVkLnYyLkdhcFJlYXNvbhIrCgVlcnJvchgGIAEoCzIcLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5FcnJvciKFAQoJR2FwTm90aWNlEg8KB2NoYW5uZWwYASABKAkSMQoIcG9zaXRpb24YAiABKAsyHy5tZXNzYWdlbG9vcC5zaGFyZWQudjIuUG9zaXRpb24SNAoKZ2FwX3JlYXNvbhgDIAEoDjIgLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5HYXBSZWFzb24iawoIUmVkaXJlY3QSEAoIZW5kcG9pbnQYASABKAkSFgoOcmV0cnlfYWZ0ZXJfbXMYAiABKA0SNQoGcmVhc29uGAMgASgOMiUubWVzc2FnZWxvb3AuY2xpZW50LnYyLlJlZGlyZWN0UmVhc29uIrkBCgdQdWJsaXNoEg8KB2NoYW5uZWwYASABKAkSLwoHcGF5bG9hZBgCIAEoCzIeLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5QYXlsb2FkEjEKCG1ldGFkYXRhGAMgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLk1ldGFkYXRhEg0KBXRva2VuGAQgASgJEhEKCXRyYW5zaWVudBgFIAEoCBIXCg9pZGVtcG90ZW5jeV9rZXkYBiABKAkiSwoKUHVibGlzaEFjaxIKCgJpZBgBIAEoCRIxCghwb3NpdGlvbhgCIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5Qb3NpdGlvbiLNAQoHTWVzc2FnZRIKCgJpZBgBIAEoCRIPCgdjaGFubmVsGAIgASgJEjEKCHBvc2l0aW9uGAMgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBvc2l0aW9uEi8KB3BheWxvYWQYBCABKAsyHi5tZXNzYWdlbG9vcC5zaGFyZWQudjIuUGF5bG9hZBIxCghtZXRhZGF0YRgFIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5NZXRhZGF0YRIOCgZyZXBsYXkYBiABKAgiPwoLUHVibGljYXRpb24SMAoIbWVzc2FnZXMYASADKAsyHi5tZXNzYWdlbG9vcC5jbGllbnQudjIuTWVzc2FnZSKRAQoKUnBjUmVxdWVzdBIPCgdjaGFubmVsGAEgASgJEg4KBm1ldGhvZBgCIAEoCRIvCgdwYXlsb2FkGAMgASgLMh4ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBheWxvYWQSMQoIbWV0YWRhdGEYBCABKAsyHy5tZXNzYWdlbG9vcC5zaGFyZWQudjIuTWV0YWRhdGEirwEKCFJwY1JlcGx5EhIKCnJlcXVlc3RfaWQYASABKAkSLwoHcGF5bG9hZBgCIAEoCzIeLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5QYXlsb2FkEjEKCG1ldGFkYXRhGAMgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLk1ldGFkYXRhEisKBWVycm9yGAQgASgLMhwubWVzc2FnZWxvb3Auc2hhcmVkLnYyLkVycm9yIh4KClN1YlJlZnJlc2gSEAoIY2hhbm5lbHMYASADKAkiDwoNU3ViUmVmcmVzaEFjayKsAQoNU3VydmV5UmVxdWVzdBISCgpyZXF1ZXN0X2lkGAEgASgJEi8KB3BheWxvYWQYAiABKAsyHi5tZXNzYWdlbG9vcC5zaGFyZWQudjIuUGF5bG9hZBIxCghtZXRhZGF0YRgDIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5NZXRhZGF0YRIPCgdjaGFubmVsGAQgASgJEhIKCnRpbWVvdXRfbXMYBSABKAUisgEKC1N1cnZleVJlcGx5EhIKCnJlcXVlc3RfaWQYASABKAkSLwoHcGF5bG9hZBgCIAEoCzIeLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5QYXlsb2FkEjEKCG1ldGFkYXRhGAMgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLk1ldGFkYXRhEisKBWVycm9yGAQgASgLMhwubWVzc2FnZWxvb3Auc2hhcmVkLnYyLkVycm9yIpYBCgxTdXJ2ZXlSZXN1bHQSEgoKcmVxdWVzdF9pZBgBIAEoCRIPCgdjaGFubmVsGAIgASgJEjQKB2Fuc3dlcnMYAyADKAsyIy5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3VydmV5QW5zd2VyEisKBWVycm9yGAQgASgLMhwubWVzc2FnZWxvb3Auc2hhcmVkLnYyLkVycm9yIrMBCgxTdXJ2ZXlBbnN3ZXISEgoKc2Vzc2lvbl9pZBgBIAEoCRIvCgdwYXlsb2FkGAIgASgLMh4ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBheWxvYWQSMQoIbWV0YWRhdGEYAyABKAsyHy5tZXNzYWdlbG9vcC5zaGFyZWQudjIuTWV0YWRhdGESKwoFZXJyb3IYBCABKAsyHC5tZXNzYWdlbG9vcC5zaGFyZWQudjIuRXJyb3IiIAoNUHJlc2VuY2VRdWVyeRIPCgdjaGFubmVsGAEgASgJIlwKDFByZXNlbmNlSW5mbxISCgpzZXNzaW9uX2lkGAEgASgJEg8KB3VzZXJfaWQYAiABKAkSEQoJY2xpZW50X2lkGAMgASgJEhQKDGNvbm5lY3RlZF9hdBgEIAEoAyJ/ChBQcmVzZW5jZVNuYXBzaG90Eg8KB2NoYW5uZWwYASABKAkSNAoHY2xpZW50cxgCIAMoCzIjLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5QcmVzZW5jZUluZm8SEQoJdHJ1bmNhdGVkGAMgASgIEhEKCW9jY3VwYW5jeRgEIAEoBSJwCg1QcmVzZW5jZUV2ZW50Eg8KB2NoYW5uZWwYASABKAkSDgoGYWN0aW9uGAIgASgJEjEKBGluZm8YAyABKAsyIy5tZXNzYWdlbG9vcC5jbGllbnQudjIuUHJlc2VuY2VJbmZvEgsKA2dlbhgEIAEoBCJFCg1QcmVzZW5jZUJhdGNoEjQKBmV2ZW50cxgBIAMoCzIkLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5QcmVzZW5jZUV2ZW50IgYKBFBpbmciBgoEUG9uZyqVAQoMUmVjb3ZlclN0YXRlEh0KGVJFQ09WRVJfU1RBVEVfVU5TUEVDSUZJRUQQABIWChJSRUNPVkVSX1NUQVRFX05PTkUQARIZChVSRUNPVkVSX1NUQVRFX1BFTkRJTkcQAhIZChVSRUNPVkVSX1NUQVRFX1NLSVBQRUQQAxIYChRSRUNPVkVSX1NUQVRFX0ZBSUxFRBAEKo0BCg5SZWRpcmVjdFJlYXNvbhIfChtSRURJUkVDVF9SRUFTT05fVU5TUEVDSUZJRUQQABIZChVSRURJUkVDVF9SRUFTT05fRFJBSU4QARIeChpSRURJUkVDVF9SRUFTT05fV1JPTkdfQ0VMTBACEh8KG1JFRElSRUNUX1JFQVNPTl9TRVJWRVJfQlVTWRADMnYKEk1lc3NhZ2VMb29wU2VydmljZRJgCgtNZXNzYWdlTG9vcBIlLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5JbmJvdW5kTWVzc2FnZRomLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5PdXRib3VuZE1lc3NhZ2UoATABQlZaVGdpdGh1Yi5jb20vZGVlcGxvb3BsYWJzL21lc3NhZ2Vsb29wL3Byb3RvY29sL2dlbnByb3RvL21lc3NhZ2Vsb29wL2NsaWVudC92MjtjbGllbnR2MmIGcHJvdG8z", [file_messageloop_shared_v2_errors, file_messageloop_shared_v2_types]);
 
 /**
  * 客户端 -> 服务端
@@ -232,6 +232,22 @@ export type OutboundMessage = Message$1<"messageloop.client.v2.OutboundMessage">
      */
     value: GapNotice;
     case: "gapNotice";
+  } | {
+    /**
+     * 排空 / 跨 Cell / 限流时的迁移指引，随后以 3515/3516 断连
+     *
+     * @generated from field: messageloop.client.v2.Redirect redirect = 20;
+     */
+    value: Redirect;
+    case: "redirect";
+  } | {
+    /**
+     * presence 攒批合帧
+     *
+     * @generated from field: messageloop.client.v2.PresenceBatch presence_batch = 21;
+     */
+    value: PresenceBatch;
+    case: "presenceBatch";
   } | { case: undefined; value?: undefined };
 };
 
@@ -282,6 +298,13 @@ export type Connect = Message$1<"messageloop.client.v2.Connect"> & {
    * @generated from field: repeated string caps = 7;
    */
   caps: string[];
+
+  /**
+   * resume 时回带被恢复会话的 Connected.cell_id；新连接不带（设计 §3.6 Cell）
+   *
+   * @generated from field: string cell_id = 8;
+   */
+  cellId: string;
 };
 
 /**
@@ -325,6 +348,13 @@ export type Connected = Message$1<"messageloop.client.v2.Connected"> & {
    * @generated from field: repeated string accepted_caps = 5;
    */
   acceptedCaps: string[];
+
+  /**
+   * 本会话归属 Cell 的标识，客户端 resume 时回带到 Connect.cell_id（设计 §3.6 Cell）
+   *
+   * @generated from field: string cell_id = 6;
+   */
+  cellId: string;
 };
 
 /**
@@ -551,6 +581,41 @@ export const GapNoticeSchema: GenMessage<GapNotice> = /*@__PURE__*/
   messageDesc(file_messageloop_client_v2_service, 10);
 
 /**
+ * Redirect：连接迁移指引，随后以断连码 3515/3516 关闭。发送次序固定：
+ * 先发本信封，再发携带断连码的 Error 信封并关闭传输；客户端可重连，
+ * 且必须遵循 retry_after_ms。本 PR 不加发送点（S1M-15/19 落地）。
+ *
+ * @generated from message messageloop.client.v2.Redirect
+ */
+export type Redirect = Message$1<"messageloop.client.v2.Redirect"> & {
+  /**
+   * 建议重连的传输地址
+   *
+   * @generated from field: string endpoint = 1;
+   */
+  endpoint: string;
+
+  /**
+   * 重连前需等待的毫秒数
+   *
+   * @generated from field: uint32 retry_after_ms = 2;
+   */
+  retryAfterMs: number;
+
+  /**
+   * @generated from field: messageloop.client.v2.RedirectReason reason = 3;
+   */
+  reason: RedirectReason;
+};
+
+/**
+ * Describes the message messageloop.client.v2.Redirect.
+ * Use `create(RedirectSchema)` to create a new message.
+ */
+export const RedirectSchema: GenMessage<Redirect> = /*@__PURE__*/
+  messageDesc(file_messageloop_client_v2_service, 11);
+
+/**
  * @generated from message messageloop.client.v2.Publish
  */
 export type Publish = Message$1<"messageloop.client.v2.Publish"> & {
@@ -590,7 +655,7 @@ export type Publish = Message$1<"messageloop.client.v2.Publish"> & {
  * Use `create(PublishSchema)` to create a new message.
  */
 export const PublishSchema: GenMessage<Publish> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 11);
+  messageDesc(file_messageloop_client_v2_service, 12);
 
 /**
  * @generated from message messageloop.client.v2.PublishAck
@@ -616,7 +681,7 @@ export type PublishAck = Message$1<"messageloop.client.v2.PublishAck"> & {
  * Use `create(PublishAckSchema)` to create a new message.
  */
 export const PublishAckSchema: GenMessage<PublishAck> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 12);
+  messageDesc(file_messageloop_client_v2_service, 13);
 
 /**
  * @generated from message messageloop.client.v2.Message
@@ -660,7 +725,7 @@ export type Message = Message$1<"messageloop.client.v2.Message"> & {
  * Use `create(MessageSchema)` to create a new message.
  */
 export const MessageSchema: GenMessage<Message> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 13);
+  messageDesc(file_messageloop_client_v2_service, 14);
 
 /**
  * @generated from message messageloop.client.v2.Publication
@@ -677,7 +742,7 @@ export type Publication = Message$1<"messageloop.client.v2.Publication"> & {
  * Use `create(PublicationSchema)` to create a new message.
  */
 export const PublicationSchema: GenMessage<Publication> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 14);
+  messageDesc(file_messageloop_client_v2_service, 15);
 
 /**
  * @generated from message messageloop.client.v2.RpcRequest
@@ -709,7 +774,7 @@ export type RpcRequest = Message$1<"messageloop.client.v2.RpcRequest"> & {
  * Use `create(RpcRequestSchema)` to create a new message.
  */
 export const RpcRequestSchema: GenMessage<RpcRequest> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 15);
+  messageDesc(file_messageloop_client_v2_service, 16);
 
 /**
  * @generated from message messageloop.client.v2.RpcReply
@@ -741,7 +806,7 @@ export type RpcReply = Message$1<"messageloop.client.v2.RpcReply"> & {
  * Use `create(RpcReplySchema)` to create a new message.
  */
 export const RpcReplySchema: GenMessage<RpcReply> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 16);
+  messageDesc(file_messageloop_client_v2_service, 17);
 
 /**
  * @generated from message messageloop.client.v2.SubRefresh
@@ -758,7 +823,7 @@ export type SubRefresh = Message$1<"messageloop.client.v2.SubRefresh"> & {
  * Use `create(SubRefreshSchema)` to create a new message.
  */
 export const SubRefreshSchema: GenMessage<SubRefresh> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 17);
+  messageDesc(file_messageloop_client_v2_service, 18);
 
 /**
  * @generated from message messageloop.client.v2.SubRefreshAck
@@ -771,7 +836,7 @@ export type SubRefreshAck = Message$1<"messageloop.client.v2.SubRefreshAck"> & {
  * Use `create(SubRefreshAckSchema)` to create a new message.
  */
 export const SubRefreshAckSchema: GenMessage<SubRefreshAck> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 18);
+  messageDesc(file_messageloop_client_v2_service, 19);
 
 /**
  * @generated from message messageloop.client.v2.SurveyRequest
@@ -808,7 +873,7 @@ export type SurveyRequest = Message$1<"messageloop.client.v2.SurveyRequest"> & {
  * Use `create(SurveyRequestSchema)` to create a new message.
  */
 export const SurveyRequestSchema: GenMessage<SurveyRequest> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 19);
+  messageDesc(file_messageloop_client_v2_service, 20);
 
 /**
  * @generated from message messageloop.client.v2.SurveyReply
@@ -840,7 +905,7 @@ export type SurveyReply = Message$1<"messageloop.client.v2.SurveyReply"> & {
  * Use `create(SurveyReplySchema)` to create a new message.
  */
 export const SurveyReplySchema: GenMessage<SurveyReply> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 20);
+  messageDesc(file_messageloop_client_v2_service, 21);
 
 /**
  * 客户端 Survey 汇总。与 server.v2.SurveyResult 同名不同包。
@@ -874,7 +939,7 @@ export type SurveyResult = Message$1<"messageloop.client.v2.SurveyResult"> & {
  * Use `create(SurveyResultSchema)` to create a new message.
  */
 export const SurveyResultSchema: GenMessage<SurveyResult> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 21);
+  messageDesc(file_messageloop_client_v2_service, 22);
 
 /**
  * @generated from message messageloop.client.v2.SurveyAnswer
@@ -906,7 +971,7 @@ export type SurveyAnswer = Message$1<"messageloop.client.v2.SurveyAnswer"> & {
  * Use `create(SurveyAnswerSchema)` to create a new message.
  */
 export const SurveyAnswerSchema: GenMessage<SurveyAnswer> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 22);
+  messageDesc(file_messageloop_client_v2_service, 23);
 
 /**
  * @generated from message messageloop.client.v2.PresenceQuery
@@ -925,7 +990,7 @@ export type PresenceQuery = Message$1<"messageloop.client.v2.PresenceQuery"> & {
  * Use `create(PresenceQuerySchema)` to create a new message.
  */
 export const PresenceQuerySchema: GenMessage<PresenceQuery> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 23);
+  messageDesc(file_messageloop_client_v2_service, 24);
 
 /**
  * @generated from message messageloop.client.v2.PresenceInfo
@@ -959,7 +1024,7 @@ export type PresenceInfo = Message$1<"messageloop.client.v2.PresenceInfo"> & {
  * Use `create(PresenceInfoSchema)` to create a new message.
  */
 export const PresenceInfoSchema: GenMessage<PresenceInfo> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 24);
+  messageDesc(file_messageloop_client_v2_service, 25);
 
 /**
  * @generated from message messageloop.client.v2.PresenceSnapshot
@@ -991,7 +1056,7 @@ export type PresenceSnapshot = Message$1<"messageloop.client.v2.PresenceSnapshot
  * Use `create(PresenceSnapshotSchema)` to create a new message.
  */
 export const PresenceSnapshotSchema: GenMessage<PresenceSnapshot> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 25);
+  messageDesc(file_messageloop_client_v2_service, 26);
 
 /**
  * @generated from message messageloop.client.v2.PresenceEvent
@@ -1029,7 +1094,28 @@ export type PresenceEvent = Message$1<"messageloop.client.v2.PresenceEvent"> & {
  * Use `create(PresenceEventSchema)` to create a new message.
  */
 export const PresenceEventSchema: GenMessage<PresenceEvent> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 26);
+  messageDesc(file_messageloop_client_v2_service, 27);
+
+/**
+ * PresenceBatch：同一频道攒批窗口内的 join/leave 合帧（设计 §3.4）。
+ * 批内按事件 gen 序；事件本身仍是逐条 transient（gen、快照自愈语义不变），
+ * 只是合帧。本 PR 不加发送点（S1M-22 落地）。
+ *
+ * @generated from message messageloop.client.v2.PresenceBatch
+ */
+export type PresenceBatch = Message$1<"messageloop.client.v2.PresenceBatch"> & {
+  /**
+   * @generated from field: repeated messageloop.client.v2.PresenceEvent events = 1;
+   */
+  events: PresenceEvent[];
+};
+
+/**
+ * Describes the message messageloop.client.v2.PresenceBatch.
+ * Use `create(PresenceBatchSchema)` to create a new message.
+ */
+export const PresenceBatchSchema: GenMessage<PresenceBatch> = /*@__PURE__*/
+  messageDesc(file_messageloop_client_v2_service, 28);
 
 /**
  * @generated from message messageloop.client.v2.Ping
@@ -1042,7 +1128,7 @@ export type Ping = Message$1<"messageloop.client.v2.Ping"> & {
  * Use `create(PingSchema)` to create a new message.
  */
 export const PingSchema: GenMessage<Ping> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 27);
+  messageDesc(file_messageloop_client_v2_service, 29);
 
 /**
  * @generated from message messageloop.client.v2.Pong
@@ -1055,7 +1141,7 @@ export type Pong = Message$1<"messageloop.client.v2.Pong"> & {
  * Use `create(PongSchema)` to create a new message.
  */
 export const PongSchema: GenMessage<Pong> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 28);
+  messageDesc(file_messageloop_client_v2_service, 30);
 
 /**
  * @generated from enum messageloop.client.v2.RecoverState
@@ -1092,6 +1178,45 @@ export enum RecoverState {
  */
 export const RecoverStateSchema: GenEnum<RecoverState> = /*@__PURE__*/
   enumDesc(file_messageloop_client_v2_service, 0);
+
+/**
+ * RedirectReason：服务端要求客户端迁移连接的原因。
+ *
+ * @generated from enum messageloop.client.v2.RedirectReason
+ */
+export enum RedirectReason {
+  /**
+   * @generated from enum value: REDIRECT_REASON_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * 节点排空（设计 §3.3；发送点 S1M-15/19）
+   *
+   * @generated from enum value: REDIRECT_REASON_DRAIN = 1;
+   */
+  DRAIN = 1,
+
+  /**
+   * 命名空间归属其他 Cell（设计 §3.6；发送点 S1M-15/19）
+   *
+   * @generated from enum value: REDIRECT_REASON_WRONG_CELL = 2;
+   */
+  WRONG_CELL = 2,
+
+  /**
+   * 准入控制拒绝，对应断连码 3515
+   *
+   * @generated from enum value: REDIRECT_REASON_SERVER_BUSY = 3;
+   */
+  SERVER_BUSY = 3,
+}
+
+/**
+ * Describes the enum messageloop.client.v2.RedirectReason.
+ */
+export const RedirectReasonSchema: GenEnum<RedirectReason> = /*@__PURE__*/
+  enumDesc(file_messageloop_client_v2_service, 1);
 
 /**
  * @generated from service messageloop.client.v2.MessageLoopService

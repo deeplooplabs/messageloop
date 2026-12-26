@@ -555,6 +555,8 @@ When the server closes a connection, it sends a disconnect with a numeric code. 
 | 3512 | SlowConsumer | Yes | Client cannot consume messages fast enough |
 | 3513 | Internal | Yes | Connect path internal error (e.g. cluster state sync failed), connection forced closed (`disconnectOnConnectError`, `client.go`) |
 | 3514 | UnsupportedVersion | No | Connect `version` generation not supported by this server (only generation 2 is accepted); upgrade the SDK before reconnecting |
+| 3515 | ServerBusy | Yes | Admission control rejected the connect; follow the Redirect retry_after_ms |
+| 3516 | ServerDraining | Yes | Server draining for shutdown or wrong cell; follow retry_after_ms |
 
 ## Channel Naming
 
