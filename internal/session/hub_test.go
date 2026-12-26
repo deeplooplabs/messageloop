@@ -124,8 +124,11 @@ func TestNewHub(t *testing.T) {
 	if len(h.subShards) != numHubShards {
 		t.Errorf("len(subShards) = %d, want %d", len(h.subShards), numHubShards)
 	}
-	if h.sessions == nil {
-		t.Error("sessions map should be initialized")
+	// S1M-04: the sessions map lives on the 64 session-index shards.
+	for _, shard := range h.sessionShards {
+		if shard == nil || shard.sessions == nil {
+			t.Error("each session shard should hold an initialized sessions map")
+		}
 	}
 }
 
@@ -348,27 +351,28 @@ func TestHub_Add(t *testing.T) {
 	client := newTestClient(t, "session-1", "user-1")
 
 	_ = h.Add(client)
-	h.mu.RLock()
-	if len(h.sessions) != 1 {
-		h.mu.RUnlock()
-		t.Errorf("len(sessions) = %d, want 1", len(h.sessions))
+	shard := h.sessionShards[index("session-1", numHubShards)]
+	shard.mu.RLock()
+	if len(shard.sessions) != 1 {
+		shard.mu.RUnlock()
+		t.Errorf("len(sessions) = %d, want 1", len(shard.sessions))
 	}
-	if _, ok := h.sessions["session-1"]; !ok {
-		h.mu.RUnlock()
+	if _, ok := shard.sessions["session-1"]; !ok {
+		shard.mu.RUnlock()
 		t.Error("session-1 should be in sessions map")
 	}
-	h.mu.RUnlock()
+	shard.mu.RUnlock()
 
 	// Check connShard
 	shardIdx := index(userKey("", "user-1"), numHubShards)
-	shard := h.connShards[shardIdx]
-	shard.mu.RLock()
-	if len(shard.clients) != 1 {
-		shard.mu.RUnlock()
-		t.Errorf("len(connShard.clients) = %d, want 1", len(shard.clients))
+	connShard := h.connShards[shardIdx]
+	connShard.mu.RLock()
+	if len(connShard.clients) != 1 {
+		connShard.mu.RUnlock()
+		t.Errorf("len(connShard.clients) = %d, want 1", len(connShard.clients))
 		return
 	}
-	shard.mu.RUnlock()
+	connShard.mu.RUnlock()
 }
 
 func TestHub_NumSubscribers(t *testing.T) {
@@ -871,12 +875,17 @@ func TestHub_ConcurrentAdd(t *testing.T) {
 
 	wg.Wait()
 
-	h.mu.RLock()
-	if len(h.sessions) != numClients {
-		h.mu.RUnlock()
-		t.Errorf("len(sessions) = %d, want %d", len(h.sessions), numClients)
+	// S1M-04: the sessions map lives on the 64 session-index shards; count
+	// across all of them.
+	total := 0
+	for _, shard := range h.sessionShards {
+		shard.mu.RLock()
+		total += len(shard.sessions)
+		shard.mu.RUnlock()
 	}
-	h.mu.RUnlock()
+	if total != numClients {
+		t.Errorf("len(sessions) = %d, want %d", total, numClients)
+	}
 }
 
 func TestHub_ConcurrentSubscribe(t *testing.T) {

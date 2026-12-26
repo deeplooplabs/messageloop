@@ -89,7 +89,15 @@ type Session struct {
 	// Close, Detach and an explicit lease re-activation cancel it.
 	opCtx    context.Context
 	opCancel context.CancelCauseFunc
-	user     string // authenticated user ID, empty before connect
+	// syncOpCtx/syncOpParent/syncOpLease are the S1M-04 cached admission
+	// context shared by synchronous short operations (one derivation per
+	// (parent, opCtx, leaseVersion) instead of one per inbound message —
+	// see beginOperation). Guarded by mu alongside opCtx; invalidated by
+	// resetOperationContextLocked.
+	syncOpCtx    context.Context
+	syncOpParent context.Context
+	syncOpLease  uint64
+	user         string // authenticated user ID, empty before connect
 	// namespace is the multi-tenant scope resolved at connect time (auth
 	// proxy UserInfo.namespace, falling back to the static server.namespace).
 	// Every client-visible channel must live under it ("ns:topic"); the

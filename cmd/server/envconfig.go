@@ -37,6 +37,7 @@ var envConfigKeys = []string{
 	"server.rpc_timeout",
 	"server.require_auth",
 	"server.namespace",
+	"server.limits.max_connections",
 	"server.limits.max_connections_per_user",
 	"server.limits.max_subscriptions_per_client",
 	"server.limits.max_publishes_per_second",

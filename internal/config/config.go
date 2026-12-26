@@ -223,6 +223,11 @@ type ACLRule struct {
 }
 
 type Limits struct {
+	// MaxConnections is the per-node authenticated connection ceiling
+	// (S1M-04; design §3.5). 0 = unlimited. This PR only lands the key:
+	// parsing, validation and the startup fd preflight read it, admission
+	// enforcement (rejecting connections at the ceiling) is S1M-14.
+	MaxConnections            int `yaml:"max_connections" json:"max_connections" mapstructure:"max_connections"`                                        // 0 = unlimited
 	MaxConnectionsPerUser     int `yaml:"max_connections_per_user" json:"max_connections_per_user" mapstructure:"max_connections_per_user"`             // 0 = unlimited
 	MaxSubscriptionsPerClient int `yaml:"max_subscriptions_per_client" json:"max_subscriptions_per_client" mapstructure:"max_subscriptions_per_client"` // 0 = unlimited
 	MaxPublishesPerSecond     int `yaml:"max_publishes_per_second" json:"max_publishes_per_second" mapstructure:"max_publishes_per_second"`             // 0 = unlimited
@@ -760,6 +765,13 @@ func (c *Config) Validate() error {
 				"ping_interval", hb.PingInterval,
 				"ping_timeout", hb.PingTimeout)
 		}
+	}
+
+	// server.limits.max_connections (S1M-04; design §3.5): parsed and
+	// validated here; the startup fd preflight reads it. Admission
+	// enforcement (rejecting connections at the ceiling) is S1M-14.
+	if c.Server.Limits.MaxConnections < 0 {
+		return fmt.Errorf("server.limits.max_connections must be >= 0 (0 = unlimited), got %d", c.Server.Limits.MaxConnections)
 	}
 
 	// Validate TLS pair completeness.

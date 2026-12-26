@@ -998,3 +998,38 @@ func TestValidate_PresenceClusterEmitRemoved(t *testing.T) {
 		require.Contains(t, err.Error(), "cluster_emit is removed")
 	}
 }
+
+// TestValidate_MaxConnections covers server.limits.max_connections
+// (S1M-04): the zero default is valid (0 = unlimited), positive values
+// validate, and negative values are rejected. Admission enforcement
+// (rejecting connections at the ceiling) is S1M-14 — Validate only gates the
+// value shape and the startup fd preflight reads it.
+func TestValidate_MaxConnections(t *testing.T) {
+	base := func() *Config {
+		return &Config{Transport: validTransport(), Server: validServer()}
+	}
+
+	// Default zero: unlimited, valid.
+	assert.NoError(t, base().Validate())
+	assert.Equal(t, 0, base().Server.Limits.MaxConnections, "the default must stay 0 (unlimited)")
+
+	positive := base()
+	positive.Server.Limits.MaxConnections = 50000
+	assert.NoError(t, positive.Validate())
+
+	negative := base()
+	negative.Server.Limits.MaxConnections = -1
+	assert.ErrorContains(t, negative.Validate(), "server.limits.max_connections must be >= 0")
+}
+
+// TestMaxConnectionsYAMLKey pins the key spelling from the design: the value
+// lands on Server.Limits.MaxConnections under server.limits.max_connections.
+func TestMaxConnectionsYAMLKey(t *testing.T) {
+	var cfg Config
+	require.NoError(t, yaml.Unmarshal([]byte(`
+server:
+  limits:
+    max_connections: 30000
+`), &cfg))
+	assert.Equal(t, 30000, cfg.Server.Limits.MaxConnections)
+}

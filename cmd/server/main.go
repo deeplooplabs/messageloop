@@ -45,6 +45,15 @@ func main() {
 		}
 		warnPlaceholderCredentials(cfg)
 
+		// Startup fd preflight (S1M-04, design §3.5): raise the soft
+		// RLIMIT_NOFILE to the hard limit when the configured connection
+		// ceiling needs it, refuse startup when even the hard limit falls
+		// short, and always log the effective limits with a GOMEMLIMIT
+		// sizing hint.
+		if err := preflightFileDescriptors(cfg.Server.Limits.MaxConnections); err != nil {
+			return err
+		}
+
 		node := runtime.NewNode(&cfg.Server)
 		reg := prometheus.NewRegistry()
 		reg.MustRegister(

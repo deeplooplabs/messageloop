@@ -392,16 +392,5 @@ func (hm *HeartbeatManager) SetJitterForTest(fn func(time.Duration) time.Duratio
 	hm.jitter = fn
 }
 
-// Sessions returns a snapshot of hub sessions (ReplaceRules + node_test).
-func (h *Hub) Sessions() []*Session {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	out := make([]*Session, 0, len(h.sessions))
-	for _, s := range h.sessions {
-		out = append(out, s)
-	}
-	return out
-}
-
 // newHub keeps the pre-export name for in-package tests (hub_test.go).
 var newHub = NewHub

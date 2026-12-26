@@ -241,3 +241,49 @@ proxy:
 	assert.NotEqual(t, proxy.DefaultRPCTimeout, unconfigured.AuthTimeout,
 		"the auth window must not silently fall back to the RPC timeout")
 }
+
+// TestBindConfigWithEnvMaxConnections pins the server.limits.max_connections
+// binding (S1M-04): the MESSAGELOOP_-prefixed env key overrides the file
+// value, and a config that omits the key keeps 0 (unlimited) and validates.
+func TestBindConfigWithEnvMaxConnections(t *testing.T) {
+	t.Setenv("MESSAGELOOP_SERVER_LIMITS_MAX_CONNECTIONS", "25000")
+
+	source := newTestConfigSource(t, `
+server:
+  namespace: from-file
+  limits:
+    max_connections: 1000
+transport:
+  websocket:
+    addr: ":9080"
+    path: "/ws"
+broker:
+  type: memory
+`)
+	var cfg config.Config
+	require.NoError(t, source.Unmarshal(&cfg))
+	assert.Equal(t, 25000, cfg.Server.Limits.MaxConnections,
+		"the environment override must win over the file value")
+}
+
+func TestBindConfigWithEnvMaxConnectionsDefaultZero(t *testing.T) {
+	source := newTestConfigSource(t, `
+server:
+  namespace: from-file
+  api:
+    addr: "127.0.0.1:9091"
+    allow_insecure: true
+transport:
+  websocket:
+    addr: ":9080"
+    path: "/ws"
+  grpc:
+    addr: ":9090"
+broker:
+  type: memory
+`)
+	var cfg config.Config
+	require.NoError(t, source.Unmarshal(&cfg))
+	assert.Equal(t, 0, cfg.Server.Limits.MaxConnections, "omitting the key must keep 0 (unlimited)")
+	require.NoError(t, cfg.Validate())
+}

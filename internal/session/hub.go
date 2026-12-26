@@ -25,6 +25,10 @@ const (
 	// sends during a publication broadcast to avoid unbounded goroutine
 	// growth on channels with thousands of subscribers.
 	broadcastParallelLimit = 64
+	// drainAllWorkers bounds DrainAll's concurrency (S1M-04): a million-
+	// connection node must not spawn one goroutine per session just to
+	// deliver disconnects.
+	drainAllWorkers = 256
 )
 
 // broadcastWriteBudget bounds how long one BroadcastPublication call waits
@@ -59,11 +63,19 @@ func publicationMessageID(channel string, offset uint64) string {
 }
 
 // Hub is the connection registry. Sessions and subscriptions are sharded to
-// reduce lock contention (64 session shards and 64 subscription shards; the
-// node-level subscription saga additionally uses its own per-channel locks).
+// reduce lock contention (64 session-index shards, 64 connection shards and
+// 64 subscription shards; the node-level subscription saga additionally uses
+// its own per-channel locks).
+//
+// Lock order (S1M-04): session-index shard → connShard. Add and
+// RemoveSessionIfMatches complete registration and index updates while
+// holding both; LookupSession takes only the session-index shard's read lock,
+// so a session it finds is always fully registered — the same visibility the
+// former global hub lock provided (design §3.5). PrepareSessionUser never
+// touches the session index and takes only connShard locks, always in
+// ascending shard order so opposite-direction migrations cannot deadlock.
 type Hub struct {
-	mu              sync.RWMutex
-	sessions        map[string]*Session
+	sessionShards   [numHubShards]*sessionShard
 	connShards      [numHubShards]*connShard
 	subShards       [numHubShards]*subShard
 	maxConnsPerUser int
@@ -74,17 +86,30 @@ type Hub struct {
 	wcSubs   map[string]*topics.Subscription // key: "sessionID:channel"
 }
 
+// sessionShard is one slice of the session-ID index (S1M-04, design §2.1
+// #12): the former single `sessions map[string]*Session` behind one global
+// hub mutex, split 64 ways by fnv1a(sessionID) % 64 so Add / Remove /
+// LookupSession no longer serialize on one lock.
+type sessionShard struct {
+	mu       sync.RWMutex
+	sessions map[string]*Session
+}
+
+func newSessionShard() *sessionShard {
+	return &sessionShard{sessions: make(map[string]*Session)}
+}
+
 // NewHub initializes a Hub. maxTimeLagMilli bounds how far a subscriber's
 // queue may lag before it is dropped; maxConnsPerUser limits concurrent
 // connections per user (0 means unlimited).
 func NewHub(maxTimeLagMilli int64, maxConnsPerUser int) *Hub {
 	h := &Hub{
-		sessions:        map[string]*Session{},
 		maxConnsPerUser: maxConnsPerUser,
 		matcher:         topics.NewCSTrieMatcher(),
 		wcSubs:          make(map[string]*topics.Subscription),
 	}
 	for i := 0; i < numHubShards; i++ {
+		h.sessionShards[i] = newSessionShard()
 		h.connShards[i] = newConnShard()
 		h.subShards[i] = newSubShard(maxTimeLagMilli)
 	}
@@ -349,18 +374,20 @@ func (h *subShard) removeSub(ch string, c *Session) (bool, bool) {
 
 // add adds a connection into the hub, enforcing per-user connection limits.
 func (h *Hub) Add(c *Session) error {
-	// h.mu is taken before the connShard lock, matching RemoveSessionIfMatches
-	// and PrepareSessionUser: addWithLimit checks the per-user limit and registers
-	// the connection atomically under the shard lock, and the sessions map
-	// update is serialized under h.mu.
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	shard := h.connShards[index(sessionUserKey(c), numHubShards)]
-	if err := shard.addWithLimit(c, h.maxConnsPerUser); err != nil {
+	// Lock order (S1M-04): the session-index shard is taken before the
+	// connShard lock, matching RemoveSessionIfMatches. addWithLimit checks
+	// the per-user limit and registers the connection atomically under the
+	// connShard lock; the index update completes under both locks, so a
+	// LookupSession on this shard never observes a half-registered session.
+	shard := h.sessionShards[index(c.SessionID(), numHubShards)]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	connShard := h.connShards[index(sessionUserKey(c), numHubShards)]
+	if err := connShard.addWithLimit(c, h.maxConnsPerUser); err != nil {
 		return err
 	}
 	if c.SessionID() != "" {
-		h.sessions[c.SessionID()] = c
+		shard.sessions[c.SessionID()] = c
 	}
 	return nil
 }
@@ -724,24 +751,27 @@ func (h *Hub) RemoveSession(sessionID string) {
 	h.RemoveSessionIfMatches(sessionID, nil)
 }
 
-// RemoveSessionIfMatches removes a session from the sessions map and connShards
-// only when the registered client is the given client (nil matches any client).
-// On close this prevents a failed or stale connection from evicting a session
-// that a newer client has taken over or is resuming. It returns true when the
-// session was removed.
+// RemoveSessionIfMatches removes a session from the session index and
+// connShards only when the registered client is the given client (nil matches
+// any client). On close this prevents a failed or stale connection from
+// evicting a session that a newer client has taken over or is resuming. It
+// returns true when the session was removed.
 func (h *Hub) RemoveSessionIfMatches(sessionID string, c *Session) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	// Lock order (S1M-04): index shard first, then the connShard — mirrors
+	// Add, so registration and removal are atomic against LookupSession.
+	shard := h.sessionShards[index(sessionID, numHubShards)]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
 
 	// Get the client session to find the user ID before deleting
-	session, ok := h.sessions[sessionID]
+	session, ok := shard.sessions[sessionID]
 	if !ok {
 		return false
 	}
 	if c != nil && session != c {
 		return false
 	}
-	delete(h.sessions, sessionID)
+	delete(shard.sessions, sessionID)
 
 	// Also remove from connShards
 	userKey := sessionUserKey(session)
@@ -897,9 +927,10 @@ func (h *Hub) LookupSubscriber(ch string, c *Session) (Subscriber, bool) {
 // LookupSession returns a client session by session ID.
 // Returns nil if session not found.
 func (h *Hub) LookupSession(sessionID string) *Session {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.sessions[sessionID]
+	shard := h.sessionShards[index(sessionID, numHubShards)]
+	shard.mu.RLock()
+	defer shard.mu.RUnlock()
+	return shard.sessions[sessionID]
 }
 
 // SessionsByUser returns a copy of all local client sessions registered under
@@ -932,20 +963,46 @@ func (h *Hub) SessionsByUser(namespace, userID string) []*Session {
 	return result
 }
 
-// DrainAll sends a disconnect to all connected clients and waits for them to close.
-func (h *Hub) DrainAll(disconnect Disconnect) {
-	h.mu.RLock()
-	sessions := make([]*Session, 0, len(h.sessions))
-	for _, c := range h.sessions {
-		sessions = append(sessions, c)
+// sessionsSnapshot returns every session in the session index, aggregating
+// one shard at a time (S1M-04): no global lock exists anymore, and holding
+// one shard's read lock never nests inside another shard's.
+func (h *Hub) sessionsSnapshot() []*Session {
+	sessions := make([]*Session, 0, 64)
+	for _, shard := range h.sessionShards {
+		shard.mu.RLock()
+		for _, c := range shard.sessions {
+			sessions = append(sessions, c)
+		}
+		shard.mu.RUnlock()
 	}
-	h.mu.RUnlock()
+	return sessions
+}
+
+// Sessions returns a snapshot of hub sessions (ReplaceRules + node_test).
+// Moved here from runtime.go with S1M-04: it aggregates over the session
+// index shards, so it belongs beside the rest of the index machinery.
+func (h *Hub) Sessions() []*Session {
+	return h.sessionsSnapshot()
+}
+
+// DrainAll sends a disconnect to all connected clients and waits for them to
+// close. The per-session closes run on a bounded pool of drainAllWorkers
+// goroutines (channel + WaitGroup, S1M-04) instead of one goroutine per
+// session; the semantics are unchanged — every session receives the
+// disconnect and DrainAll returns only after all closes finished.
+func (h *Hub) DrainAll(disconnect Disconnect) {
+	sessions := h.sessionsSnapshot()
 
 	var wg sync.WaitGroup
+	sem := make(chan struct{}, drainAllWorkers)
 	for _, c := range sessions {
+		sem <- struct{}{}
 		wg.Add(1)
 		go func(c *Session) {
-			defer wg.Done()
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
 			_ = c.Close(disconnect)
 		}(c)
 	}
@@ -992,14 +1049,17 @@ func (h *Hub) GetActiveChannels() []ChannelInfo {
 // PrepareSessionUser atomically moves a session's connShard registration to a
 // new (namespace, user) identity, enforcing maxConnsPerUser for the target.
 // It backs the cross-user local resume: the limit check and the migration run
-// under the shard lock (matching addWithLimit) so a concurrent AddClient
-// cannot claim the last slot in between (TOCTOU fix). The sessions map entry
-// is untouched: the session pointer stays stable. A same-key call is a no-op.
+// under the shard lock(s) (matching addWithLimit) so a concurrent AddClient
+// cannot claim the last slot in between (TOCTOU fix). The session index is
+// untouched: the session pointer stays stable. A same-key call is a no-op.
 // On failure nothing is mutated, so the old session stays fully Attached.
+//
+// S1M-04: the former global hub mutex is gone, so the two-shard path locks
+// both connShards in ascending index order — two concurrent migrations in
+// opposite directions then serialize instead of deadlocking, and a concurrent
+// Add (which holds an index shard first) cannot close a cycle because this
+// path never acquires an index shard.
 func (h *Hub) PrepareSessionUser(sessionID string, c *Session, newNamespace, newUser string) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
 	oldUser := sessionUserKey(c)
 	newUserKey := userKey(newNamespace, newUser)
 	if oldUser == newUserKey {
@@ -1028,15 +1088,23 @@ func (h *Hub) PrepareSessionUser(sessionID string, c *Session, newNamespace, new
 		return nil
 	}
 
-	// Different shards: check the target limit first, then move the entry.
+	// Different shards: lock both in ascending index order, check the target
+	// limit, then move the entry — the whole migration stays atomic against
+	// concurrent Add / Remove on either shard.
+	oldShard := h.connShards[oldIdx]
 	newShard := h.connShards[newIdx]
-	newShard.mu.Lock()
-	defer newShard.mu.Unlock()
+	first, second := oldShard, newShard
+	if newIdx < oldIdx {
+		first, second = newShard, oldShard
+	}
+	first.mu.Lock()
+	defer first.mu.Unlock()
+	second.mu.Lock()
+	defer second.mu.Unlock()
+
 	if h.maxConnsPerUser > 0 && len(newShard.users[newUserKey]) >= h.maxConnsPerUser {
 		return DisconnectConnectionLimit
 	}
-	oldShard := h.connShards[oldIdx]
-	oldShard.mu.Lock()
 	delete(oldShard.clients, sessionID)
 	if users, ok := oldShard.users[oldUser]; ok {
 		delete(users, sessionID)
@@ -1044,7 +1112,6 @@ func (h *Hub) PrepareSessionUser(sessionID string, c *Session, newNamespace, new
 			delete(oldShard.users, oldUser)
 		}
 	}
-	oldShard.mu.Unlock()
 	newShard.clients[sessionID] = c
 	if _, ok := newShard.users[newUserKey]; !ok {
 		newShard.users[newUserKey] = make(map[string]struct{})

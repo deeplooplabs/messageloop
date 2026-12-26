@@ -46,6 +46,28 @@ func (c HeartbeatConfig) ReadDeadline(configured time.Duration) time.Duration {
 	return floor
 }
 
+// idleTickFloor bounds the idle-probe period from below (S1M-04): a
+// second-scale idle_timeout would otherwise divide to a zero or sub-tick
+// period. 0 disables the probe entirely (IdleTimeout == 0 semantics
+// unchanged).
+const idleTickFloor = 250 * time.Millisecond
+
+// idleTickPeriod is the heartbeatLoop's idle-probe period (S1M-04, design
+// §2.1 #13): IdleTimeout / 4 (floored at idleTickFloor) instead of the full
+// idle_timeout, so the actual detection window shrinks from 1–2× idle_timeout
+// to ≤ 1.25× (a frame may arrive just after a tick and be detected at the
+// next tick one period later). 0 keeps the probe disabled.
+func idleTickPeriod(idle time.Duration) time.Duration {
+	if idle <= 0 {
+		return 0
+	}
+	period := idle / 4
+	if period < idleTickFloor {
+		period = idleTickFloor
+	}
+	return period
+}
+
 // HeartbeatManager manages client heartbeat monitoring.
 type HeartbeatManager struct {
 	config HeartbeatConfig
@@ -94,11 +116,14 @@ func (hm *HeartbeatManager) Start(ctx context.Context, client *Client) {
 func (hm *HeartbeatManager) heartbeatLoop(ctx context.Context, client *Client) {
 	client.ResetActivity()
 
-	// idleTicker exists only when an idle timeout is configured.
+	// idleTicker exists only when an idle timeout is configured. It ticks at
+	// IdleTimeout/4 (S1M-04): the loop only acts when time.Since(lastActivity)
+	// exceeds the full timeout, so the probe period bounds the detection
+	// overshoot — at a quarter period the window is ≤ 1.25× idle_timeout.
 	var idleTicker *time.Ticker
 	var idleCh <-chan time.Time
-	if hm.config.IdleTimeout > 0 {
-		idleTicker = time.NewTicker(hm.config.IdleTimeout)
+	if period := idleTickPeriod(hm.config.IdleTimeout); period > 0 {
+		idleTicker = time.NewTicker(period)
 		defer idleTicker.Stop()
 		idleCh = idleTicker.C
 	}

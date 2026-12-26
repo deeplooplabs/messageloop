@@ -30,16 +30,21 @@ type operationScope struct {
 
 // resetOperationContextLocked replaces the session's ownership/attachment
 // operation lifetime. Callers hold s.mu (or are still constructing the
-// session before it is published to another goroutine).
+// session before it is published to another goroutine). The cached synchronous
+// admission context (S1M-04) is invalidated with the lifetime: a stale cached
+// context would be born cancelled.
 func (s *Session) resetOperationContextLocked(parent context.Context) {
 	if parent == nil {
 		parent = context.Background()
 	}
 	s.opCtx, s.opCancel = context.WithCancelCause(parent)
+	s.syncOpCtx = nil
 }
 
 // cancelOperationsLocked cancels every operation admitted under the current
-// ownership/attachment lifetime. Callers hold s.mu.
+// ownership/attachment lifetime. Callers hold s.mu. The cached synchronous
+// admission context (S1M-04) is invalidated so the next admission rebuilds
+// instead of handing out a context born cancelled.
 func (s *Session) cancelOperationsLocked(cause error) {
 	if cause == nil {
 		cause = ErrSessionOperationFenced
@@ -48,11 +53,31 @@ func (s *Session) cancelOperationsLocked(cause error) {
 		s.opCancel(cause)
 		s.opCancel = nil
 	}
+	s.syncOpCtx = nil
 }
+
+// noopFinish is the cleanup returned for the cached synchronous admission
+// context: the shared derivation is released by the session lifetime (or the
+// transport context), never per message.
+var noopFinish = func() {}
 
 // beginOperation admits one inbound operation and derives its context from
 // the request context plus the session lifetime context. The returned cleanup
-// removes the cancellation callback; it is safe to call multiple times.
+// is safe to call multiple times.
+//
+// S1M-04 (design §2.1 #17): synchronous short operations (subscribe, publish,
+// ping, ...) are dispatched one at a time by the connection's read loop, so
+// they share ONE cached admission context instead of allocating a
+// WithCancelCause + AfterFunc + WithValue chain per inbound message. The
+// cache is keyed on (parent, opCtx, leaseVersion): a different transport
+// context (resume onto a new connection), a fence / lease re-activation
+// (which replaces opCtx and invalidates the cache via
+// resetOperationContextLocked), or a lease version bump rebuilds it once.
+// Fence semantics are unchanged: the cached context still derives its
+// cancellation from the session's opCtx (AfterFunc), so context.Cause carries
+// the fence cause and operationLeaseVersion still returns the admission-time
+// snapshot. RPC and async operations (survey, cluster refresh) keep deriving
+// their own child contexts on their own paths.
 func (s *Session) beginOperation(parent context.Context) (context.Context, func(), error) {
 	if parent == nil {
 		parent = context.Background()
@@ -72,27 +97,28 @@ func (s *Session) beginOperation(parent context.Context) (context.Context, func(
 	}
 	root := s.opCtx
 	leaseVersion := s.clusterLeaseVersion
+	ctx := s.syncOpCtx
+	if ctx == nil || s.syncOpParent != parent || s.syncOpLease != leaseVersion {
+		opCtx, cancel := context.WithCancelCause(parent)
+		if cause := context.Cause(root); cause != nil {
+			cancel(cause)
+		}
+		// Propagate the session lifetime onto the shared context. stop() is
+		// deliberately never called early: the AfterFunc deregisters itself
+		// when root (or parent) is done, and the shared context is replaced,
+		// not cancelled, on rebuild — an in-flight handler on the previous
+		// attachment keeps its fence wiring exactly as before.
+		stop := context.AfterFunc(root, func() {
+			cancel(context.Cause(root))
+		})
+		_ = stop
+		scope := &operationScope{session: s, leaseVersion: leaseVersion, parent: parent}
+		ctx = context.WithValue(opCtx, operationContextKey{}, scope)
+		s.syncOpCtx, s.syncOpParent, s.syncOpLease = ctx, parent, leaseVersion
+	}
 	s.mu.Unlock()
 
-	opCtx, cancel := context.WithCancelCause(parent)
-	if cause := context.Cause(root); cause != nil {
-		cancel(cause)
-	}
-	stop := context.AfterFunc(root, func() {
-		cancel(context.Cause(root))
-	})
-	scope := &operationScope{session: s, leaseVersion: leaseVersion, parent: parent}
-	ctx := context.WithValue(opCtx, operationContextKey{}, scope)
-	var once bool
-	cleanup := func() {
-		if once {
-			return
-		}
-		once = true
-		stop()
-		cancel(context.Canceled)
-	}
-	return ctx, cleanup, nil
+	return ctx, noopFinish, nil
 }
 
 // ensureOperation reuses an operation context already created by
