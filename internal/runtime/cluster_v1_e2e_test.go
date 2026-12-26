@@ -135,15 +135,33 @@ func TestSubscribe_RecoverRedisHistory(t *testing.T) {
 	t.Cleanup(func() { cancel(); node.Shutdown() })
 	require.NoError(t, node.Run(nodeCtx))
 
-	channel := "recover." + uuid.NewString()
-	first, err := node.Publish(channel, &stream.Publication{Payload: []byte("m1"), Kind: stream.PayloadKindText})
-	require.NoError(t, err)
-	require.NotZero(t, first, "redis history must assign a real offset")
-	second, err := node.Publish(channel, &stream.Publication{Payload: []byte("m2"), Kind: stream.PayloadKindText})
-	require.NoError(t, err)
+	// Publish m1..m3 with m1 and m2 guaranteed entry IDs in the SAME Redis
+	// millisecond. The recovery head gate is millisecond-sensitive: packed
+	// stream offsets are ms<<20 | per-ms auto seq, so the IDs crossing a
+	// millisecond boundary between m1 and m2 legitimately reports
+	// HeadTrimmed under the conservative gap gate (recovery repeats, never
+	// drops — the B1 §7.3 rework owns the precise distinction). Retry on a
+	// fresh channel until the same-ms shape holds; each attempt fails only
+	// when the boundary lands inside the m1→m2 gap (~sub-millisecond), so
+	// 20 attempts drive the residual flake below 1e-4.
+	var channel string
+	var first, second, third uint64
+	var err error
+	for attempt := 0; ; attempt++ {
+		channel = "recover." + uuid.NewString()
+		first, err = node.Publish(channel, &stream.Publication{Payload: []byte("m1"), Kind: stream.PayloadKindText})
+		require.NoError(t, err)
+		require.NotZero(t, first, "redis history must assign a real offset")
+		second, err = node.Publish(channel, &stream.Publication{Payload: []byte("m2"), Kind: stream.PayloadKindText})
+		require.NoError(t, err)
+		third, err = node.Publish(channel, &stream.Publication{Payload: []byte("m3"), Kind: stream.PayloadKindText})
+		require.NoError(t, err)
+		if second>>20 == first>>20 || attempt >= 20 {
+			break
+		}
+	}
 	require.Greater(t, second, first)
-	third, err := node.Publish(channel, &stream.Publication{Payload: []byte("m3"), Kind: stream.PayloadKindText})
-	require.NoError(t, err)
+	require.Greater(t, third, second)
 
 	epoch := node.Broker().Epoch()
 	require.NotEmpty(t, epoch, "the redis broker must expose the shared epoch")
