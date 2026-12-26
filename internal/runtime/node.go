@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/lynxland/lynx/contrib/registry"
 	"github.com/lynxland/x/log"
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/deeplooplabs/messageloop/internal/config"
@@ -21,6 +23,7 @@ import (
 	"github.com/deeplooplabs/messageloop/internal/proxy"
 	"github.com/deeplooplabs/messageloop/internal/session"
 	"github.com/deeplooplabs/messageloop/internal/stream"
+	wire "github.com/deeplooplabs/messageloop/internal/wire"
 	"github.com/deeplooplabs/messageloop/pkg/topics"
 	"github.com/deeplooplabs/messageloop/protocol"
 	clientpb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2"
@@ -94,6 +97,39 @@ type Node struct {
 	// onGap so a zero-value Node stays usable (tests build them directly).
 	gapSlots     chan struct{}
 	gapSlotsOnce sync.Once
+
+	// --- S1M-14 admission control (design §3.3 准入控制) ---
+	// connectLimiter is the per-node token bucket for new connections
+	// (server.limits.max_connects_per_second); nil = unlimited.
+	connectLimiter *rate.Limiter
+	// maxPendingConns caps connections past their transport handshake that
+	// have not received Connected yet (max_pending_connections); 0 =
+	// unlimited. maxTotalConns is the same shape for live connections
+	// (max_connections). Both guarded by admissionMu with the counters.
+	admissionMu     sync.Mutex
+	maxPendingConns int
+	maxTotalConns   int
+	pendingConns    int
+	totalConns      int
+
+	// --- S1M-14 resume storm control (design §3.3 resume) ---
+	// resumeSlots bounds the node-level concurrent resumes covering the
+	// whole lease-read → subscription-recovery window
+	// (cluster.max_concurrent_resumes); nil = unlimited. Set by NewNode to
+	// DefaultMaxConcurrentResumes; cmd wiring overrides it via
+	// SetMaxConcurrentResumes.
+	resumeSlots chan struct{}
+	// resumeReplayLimiter is the node-level shared rate budget of all
+	// history replays (cluster.resume_replay_rate, the rate.Limiter family
+	// of the session publishLimiter); nil = unlimited. Set by NewNode to
+	// DefaultResumeReplayRate; cmd wiring overrides it via
+	// SetResumeReplayRate.
+	resumeReplayLimiter *rate.Limiter
+	// nodeLeaseTTL is the lease horizon the takeover fast-fail's
+	// retry_after computation divides by (TTL/2, design §3.3:285). NewNode
+	// defaults it to DefaultNodeLeaseTTL; cmd wiring overrides it via
+	// SetNodeLeaseTTL.
+	nodeLeaseTTL time.Duration
 }
 
 const (
@@ -134,6 +170,26 @@ func NewNode(cfg *config.Server) *Node {
 		offsetFlushTable:    newFlushedOffsets(),
 		recentClaims:        newRecentClaims(),
 	}
+
+	// S1M-14 admission control (design §3.3 准入控制): the connect token
+	// bucket, the pending ceiling and the live-connection ceiling. The
+	// pointer config keys distinguish "omitted" (active default) from an
+	// explicit 0 (= unlimited); MaxConnections keeps its 0 = unlimited
+	// form. Admission always runs (session.NewClient consults it through
+	// the Runtime face), so a stock deployment already sheds storms.
+	node.maxPendingConns = limits.EffectiveMaxPendingConnections()
+	node.maxTotalConns = limits.MaxConnections
+	if cps := limits.EffectiveMaxConnectsPerSecond(); cps > 0 {
+		node.connectLimiter = rate.NewLimiter(rate.Limit(cps), cps)
+	}
+
+	// S1M-14 resume storm control (design §3.3 resume): defaults live here
+	// so a node is protected even without cmd wiring; the cluster.* keys
+	// override via the Set* methods below.
+	node.resumeSlots = make(chan struct{}, DefaultMaxConcurrentResumes)
+	node.resumeReplayLimiter = rate.NewLimiter(rate.Limit(DefaultResumeReplayRate), DefaultResumeReplayRate)
+	node.nodeLeaseTTL = DefaultNodeLeaseTTL
+
 	if cfg != nil {
 		node.serverNamespace = cfg.Namespace
 	}
@@ -1043,6 +1099,173 @@ func (n *Node) SetOffsetFlushInterval(interval time.Duration) {
 // disabled.
 func (n *Node) OffsetFlushInterval() time.Duration {
 	return n.offsetFlushInterval
+}
+
+// --- S1M-14: admission control and resume storm control ---
+
+// serverBusyRetryJitter returns the randomized 1–5s retry guidance the busy
+// reject paths carry (design §3.3: admission rejects and over-limit resumes
+// take a uniform random value in the window so rejected clients do not
+// return in lockstep).
+func serverBusyRetryJitter() time.Duration {
+	minRetry := wire.ServerBusyRetryAfterMin
+	spanMs := int64((wire.ServerBusyRetryAfterMax - minRetry) / time.Millisecond)
+	return minRetry + time.Duration(rand.Int64N(spanMs))*time.Millisecond
+}
+
+// takeoverRetryAfterDefault is the fixed retry guidance for a takeover
+// failure whose old owner's lease still looks freshly renewed (design
+// §3.3:285 — "otherwise 2s").
+const takeoverRetryAfterDefault = 2 * time.Second
+
+// takeoverRetryAfter computes the S1M-14 retry guidance for a failed
+// takeover from the old owner's node lease (design §3.3:285): when the
+// remaining lease time is below TTL/2 the owner has missed renewals and is
+// about to be judged dead, so the client is told to retry after the lapse
+// plus 1s; otherwise the guidance is the fixed 2s. A lease without an
+// ExpiresAt reads as alive (the same convention the command bus's
+// targetAlive fast path uses), so it takes the fixed guidance.
+func (n *Node) takeoverRetryAfter(nodeLease *ClusterNodeLease) time.Duration {
+	if nodeLease == nil || nodeLease.ExpiresAt.IsZero() {
+		return takeoverRetryAfterDefault
+	}
+	ttl := n.nodeLeaseTTL
+	if ttl <= 0 {
+		ttl = DefaultNodeLeaseTTL
+	}
+	remaining := time.Until(nodeLease.ExpiresAt)
+	if remaining < ttl/2 {
+		// An already-expired lease must not produce negative guidance.
+		if remaining < 0 {
+			remaining = 0
+		}
+		return remaining + time.Second
+	}
+	return takeoverRetryAfterDefault
+}
+
+// SetNodeLeaseTTL overrides the lease horizon the takeover fast-fail's
+// retry_after computation uses (late injection, the SetResumeWindow
+// precedent): cmd wiring applies cluster.node_lease_ttl here; NewNode
+// defaults it to DefaultNodeLeaseTTL.
+func (n *Node) SetNodeLeaseTTL(ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	n.nodeLeaseTTL = ttl
+}
+
+// SetMaxConcurrentResumes overrides the node-level resume concurrency
+// ceiling (late injection): cmd wiring applies cluster.max_concurrent_resumes
+// here (0 applies the runtime default — the cluster key's documented
+// 0-semantics); NewNode defaults it to DefaultMaxConcurrentResumes. A
+// non-positive value disables the ceiling entirely.
+func (n *Node) SetMaxConcurrentResumes(limit int) {
+	if limit <= 0 {
+		n.resumeSlots = nil
+		return
+	}
+	n.resumeSlots = make(chan struct{}, limit)
+}
+
+// SetResumeReplayRate overrides the node-level shared replay budget in
+// publications per second (late injection): cmd wiring applies
+// cluster.resume_replay_rate here (0 applies the runtime default); NewNode
+// defaults it to DefaultResumeReplayRate. A non-positive value disables the
+// budget entirely.
+func (n *Node) SetResumeReplayRate(ratePerSecond int) {
+	if ratePerSecond <= 0 {
+		n.resumeReplayLimiter = nil
+		return
+	}
+	n.resumeReplayLimiter = rate.NewLimiter(rate.Limit(ratePerSecond), ratePerSecond)
+}
+
+// admitConnection runs the per-node admission gate (S1M-14, design §3.3
+// 准入控制): the connect token bucket first, then the pending and total
+// connection ceilings. All three rejections happen before authentication —
+// a rejected connection consumes no auth backend call and touches no
+// cluster state. An admitted connection gets a ticket holding its pending
+// slot (until Connected) and its total slot (until the connection closes).
+func (n *Node) admitConnection() (session.ConnectionTicket, time.Duration, bool) {
+	if n.connectLimiter != nil && !n.connectLimiter.Allow() {
+		return session.ConnectionTicket{}, serverBusyRetryJitter(), false
+	}
+	n.admissionMu.Lock()
+	if n.maxPendingConns > 0 && n.pendingConns >= n.maxPendingConns {
+		n.admissionMu.Unlock()
+		return session.ConnectionTicket{}, serverBusyRetryJitter(), false
+	}
+	if n.maxTotalConns > 0 && n.totalConns >= n.maxTotalConns {
+		n.admissionMu.Unlock()
+		return session.ConnectionTicket{}, serverBusyRetryJitter(), false
+	}
+	n.pendingConns++
+	n.totalConns++
+	pendingReleased := false
+	totalReleased := false
+	n.admissionMu.Unlock()
+
+	return session.ConnectionTicket{
+		ReleasePending: func() {
+			n.admissionMu.Lock()
+			defer n.admissionMu.Unlock()
+			if pendingReleased {
+				return
+			}
+			pendingReleased = true
+			n.pendingConns--
+		},
+		Release: func() {
+			n.admissionMu.Lock()
+			defer n.admissionMu.Unlock()
+			if totalReleased {
+				return
+			}
+			totalReleased = true
+			n.totalConns--
+			if !pendingReleased {
+				// The connect never reached Connected: drop its pending
+				// slot with the total slot (the backstop release).
+				pendingReleased = true
+				n.pendingConns--
+			}
+		},
+	}, 0, true
+}
+
+// admissionConnectionCounts snapshots the pending/live counters (tests).
+func (n *Node) admissionConnectionCounts() (pending, total int) {
+	n.admissionMu.Lock()
+	defer n.admissionMu.Unlock()
+	return n.pendingConns, n.totalConns
+}
+
+// tryAcquireResumeSlot takes one node-level resume concurrency slot
+// (S1M-14, design §3.3 resume). It is acquired BEFORE any directory read so
+// an over-limit resume is refused with zero cluster side effects. nil
+// semaphore = the ceiling is disabled.
+func (n *Node) tryAcquireResumeSlot() bool {
+	if n.resumeSlots == nil {
+		return true
+	}
+	select {
+	case n.resumeSlots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// releaseResumeSlot returns one resume concurrency slot.
+func (n *Node) releaseResumeSlot() {
+	if n.resumeSlots == nil {
+		return
+	}
+	select {
+	case <-n.resumeSlots:
+	default:
+	}
 }
 
 // markRecentClaim records one session lease ownership win (claim, CAS or

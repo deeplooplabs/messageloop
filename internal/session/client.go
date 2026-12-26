@@ -28,7 +28,17 @@ import (
 // NewClient creates a client session bound to a transport connection. The
 // returned close func tears down only this connection's attachment, so a
 // superseded connection does not kill a resumed session.
+//
+// S1M-14: the admission gate runs here — before any authentication or
+// takeover traffic, and before any Session exists. A rejected connection
+// gets the fixed Redirect{SERVER_BUSY} → 3515 → transport-close sequence
+// and no Session is built.
 func NewClient(ctx context.Context, rt Runtime, t Transport, marshaler Marshaler, opts ...ClientOption) (*Session, ClientCloseFunc, error) {
+	ticket, busyRetryAfter, admitted := rt.AdmitConnection()
+	if !admitted {
+		rejectServerBusyOnTransport(t, marshaler, busyRetryAfter)
+		return nil, nil, &ServerBusyError{RetryAfter: busyRetryAfter}
+	}
 	att := &Attachment{
 		Transport: t,
 		Marshaler: marshaler,
@@ -46,6 +56,9 @@ func NewClient(ctx context.Context, rt Runtime, t Transport, marshaler Marshaler
 		subscribedChannels: make(map[string]struct{}),
 		surveyLimiter:      rate.NewLimiter(rate.Limit(1), 1),
 	}
+	// The connection holds its admission slots from now on; the field is
+	// written before the session is shared with any other goroutine.
+	client.admissionTicket = ticket
 	client.resetOperationContextLocked(ctx)
 
 	// Apply options
@@ -66,10 +79,35 @@ func NewClient(ctx context.Context, rt Runtime, t Transport, marshaler Marshaler
 	// The close func is bound to this connection's attachment: when a local
 	// resume replaces the attachment, the read loop of the superseded
 	// connection must not tear the session down (it belongs to the resumed
-	// session now).
+	// session now). The wrapper also releases this connection's admission
+	// slots and any resume slot the session still holds: the transport is
+	// closing, so the connection is going away whatever the session-level
+	// outcome was (S1M-14 backstop — a connect abandoned before Connected,
+	// or a resume that failed mid-flight, must not leak its slots).
 	return client, func() error {
-		return client.closeFromAttachment(att)
+		err := client.closeFromAttachment(att)
+		client.releaseAdmissionSlots()
+		client.releaseResumeSlot()
+		return err
 	}, nil
+}
+
+// rejectServerBusyOnTransport renders the S1M-14 reject sequence on a
+// transport that has no session yet (design §3.3:418 — the Redirect
+// envelope first, then the coded disconnect and the transport close). The
+// transport's Close(DisconnectServerBusy) emits the coded Error envelope
+// (framing.DisconnectMessage) or the 3515 close frame itself, so the
+// two-envelope order is Redirect → Error(3515) → close.
+func rejectServerBusyOnTransport(t Transport, marshaler Marshaler, retryAfter time.Duration) {
+	send := func(msg *clientpb.OutboundMessage) error {
+		frameBytes, err := marshaler.Marshal(msg)
+		if err != nil {
+			return err
+		}
+		return t.Write(frameBytes)
+	}
+	_ = protocol.SendServerBusyRedirect(send, "", retryAfter)
+	_ = t.Close(DisconnectServerBusy)
 }
 
 // ClientOption is a functional option for Client
@@ -538,12 +576,38 @@ func (c *Session) handleConnect(ctx context.Context, in *clientpb.InboundMessage
 				return c.disconnectOnConnectError(ctx, err)
 			}
 
-			return existing.finishConnect(ctx, in, connect, resumed, resumedLocal, nil, p, authUser, authNamespace)
+			// S1M-14: the pending slot ends at the Connected frame, which
+			// this call has just put on the wire (finishConnect's Connected
+			// Send waits for the writer). The ticket stays on this
+			// connection's own session object — it must NOT move to the
+			// resumed session: the resumed session's close func belongs to
+			// the OLD connection and releases whatever ticket it finds, so
+			// an adoption both leaks the old connection's still-held ticket
+			// (its handle is overwritten) and frees the new one early. The
+			// shell's own close func remains this connection's release
+			// point.
+			err := existing.finishConnect(ctx, in, connect, resumed, resumedLocal, nil, p, authUser, authNamespace)
+			c.releaseAdmissionPending()
+			return err
 		} else {
 			var err error
 			resumeSnapshot, resumed, err = c.rt.ResumeRemoteSession(ctx, c, connect.SessionId, authUser)
 			if err != nil {
+				// S1M-14 fast fail: a busy reject (resume slots exhausted,
+				// takeover failure, UNKNOWN takeover outcome) renders the
+				// fixed Redirect{SERVER_BUSY} → 3515 sequence instead of a
+				// blind-retry disconnect.
+				var busy *ServerBusyError
+				if errors.As(err, &busy) {
+					return c.rejectServerBusy(ctx, in, busy.RetryAfter)
+				}
 				return c.disconnectOnConnectError(ctx, err)
+			}
+			// A successful remote resume holds a node-level resume slot that
+			// spans until subscription recovery completes (finishConnect);
+			// the connection teardown is the backstop release.
+			if resumed {
+				c.grantResumeSlot()
 			}
 		}
 	}
@@ -759,6 +823,10 @@ func (c *Session) finishConnect(ctx context.Context, in *clientpb.InboundMessage
 	})); err != nil {
 		return err
 	}
+	// S1M-14: Connected is on the wire — the connection's pending admission
+	// slot ends here (design §3.3: the pending window is "handshake complete
+	// → Connected sent"). The total slot lives until the connection closes.
+	c.releaseAdmissionPending()
 	// Report hydrate failures after Connected (PR-KA-D10 §1.1): one top-level
 	// RECOVER_FAILED envelope per unrestored snapshot channel, with the
 	// channel in metadata, so the client can re-subscribe through the normal
@@ -794,6 +862,10 @@ func (c *Session) finishConnect(ctx context.Context, in *clientpb.InboundMessage
 	// One quota per Connect request shared by every channel in the union,
 	// streamed in union order (request channels first, then snapshot-only).
 	c.rt.StreamRecoveries(ctx, c, in, recoverySubs, resumeSnapshot, "connect")
+	// S1M-14: subscription recovery is complete — the remote resume's
+	// node-level concurrency slot (grantResumeSlot) ends here. The
+	// connection teardown is the backstop for the failure paths above.
+	c.releaseResumeSlot()
 	return nil
 }
 
@@ -831,6 +903,69 @@ func (c *Session) disconnectOnConnectError(ctx context.Context, err error) error
 	log.WarnContext(ctx, "connect failed, disconnecting client", "error", err)
 	_ = c.Close(DisconnectInternal)
 	return err
+}
+
+// rejectServerBusy renders the S1M-14 busy reject on a live session (design
+// §3.7:418 — the envelopes' order is fixed): the Redirect{SERVER_BUSY,
+// retry_after_ms} envelope first, then the caller returns
+// DisconnectServerBusy so HandleMessage closes the connection with the
+// coded 3515 close (the transport renders it as the Error envelope on
+// transports without a close frame). Used for the resume-slot and
+// takeover-failure fast fails.
+func (c *Session) rejectServerBusy(ctx context.Context, in *clientpb.InboundMessage, retryAfter time.Duration) error {
+	log.WarnContext(ctx, "connect rejected: server busy",
+		"session", c.SessionID(), "retry_after", retryAfter)
+	_ = c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
+		out.Envelope = protocol.ServerBusyRedirect("", retryAfter).Envelope
+	}))
+	return DisconnectServerBusy
+}
+
+// takeAdmissionTicket removes and returns the connection's admission
+// ticket (S1M-14) so it can move to the resumed session during a local
+// takeover; the returned ticket is zero-valued when none is held.
+func (c *Session) takeAdmissionTicket() ConnectionTicket {
+	c.mu.Lock()
+	ticket := c.admissionTicket
+	c.admissionTicket = ConnectionTicket{}
+	c.mu.Unlock()
+	return ticket
+}
+
+// releaseAdmissionPending drops the connection's pending admission slot
+// once the Connected frame is sent (S1M-14).
+func (c *Session) releaseAdmissionPending() {
+	c.mu.RLock()
+	ticket := c.admissionTicket
+	c.mu.RUnlock()
+	ticket.ReleaseAdmissionPending()
+}
+
+// releaseAdmissionSlots drops every admission slot the connection holds
+// (S1M-14). The connection's close func calls it as the backstop release.
+func (c *Session) releaseAdmissionSlots() {
+	c.takeAdmissionTicket().ReleaseAdmission()
+}
+
+// grantResumeSlot records that this session's remote resume acquired a
+// node-level resume concurrency slot (S1M-14).
+func (c *Session) grantResumeSlot() {
+	c.mu.Lock()
+	c.resumeSlotHeld = true
+	c.mu.Unlock()
+}
+
+// releaseResumeSlot returns the node-level resume concurrency slot once
+// subscription recovery completed (or from the connection-teardown
+// backstop). Idempotent: only the first call reaches the runtime.
+func (c *Session) releaseResumeSlot() {
+	c.mu.Lock()
+	held := c.resumeSlotHeld
+	c.resumeSlotHeld = false
+	c.mu.Unlock()
+	if held && c.rt != nil {
+		c.rt.ReleaseResumeSlot()
+	}
 }
 
 // sendSubscribeRequestError sends a top-level request error envelope for a

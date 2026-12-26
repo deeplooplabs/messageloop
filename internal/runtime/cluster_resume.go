@@ -9,6 +9,7 @@ import (
 	"github.com/lynxland/x/log"
 
 	"github.com/deeplooplabs/messageloop/internal/cluster"
+	"github.com/deeplooplabs/messageloop/internal/session"
 	"github.com/deeplooplabs/messageloop/pkg/topics"
 )
 
@@ -36,6 +37,17 @@ func (n *Node) resumeRemoteSession(ctx context.Context, client *Client, sessionI
 		return nil, false, nil
 	}
 
+	// S1M-14 (design §3.3 resume): the node-level resume concurrency slot is
+	// acquired BEFORE any directory read, so an over-limit resume is refused
+	// with zero cluster side effects — no lease read, no claim, no takeover
+	// command. The slot spans the whole resume (lease read through
+	// subscription recovery): every failure return below releases it, and
+	// the success path transfers it to the session plane, which releases it
+	// when recovery completes (Session.releaseResumeSlot via the Runtime
+	// face, with the connection teardown as backstop).
+	if !n.tryAcquireResumeSlot() {
+		return nil, false, &session.ServerBusyError{RetryAfter: serverBusyRetryJitter()}
+	}
 	directory := n.clusterSessionDirectory()
 	// S1M-13: the resume read is a fused lease + snapshot + offsets HASH
 	// pipeline (SessionResumeStateGetter, design §3.2 resume 检查点) — the
@@ -55,15 +67,18 @@ func (n *Node) resumeRemoteSession(ctx context.Context, client *Client, sessionI
 		fused = true
 		lease, snapshot, flushedOffsets, err = getter.GetSessionResumeState(ctx, sessionID)
 		if err != nil {
+			n.releaseResumeSlot()
 			return nil, false, err
 		}
 	} else {
 		lease, err = directory.GetSessionLease(ctx, sessionID)
 		if err != nil {
+			n.releaseResumeSlot()
 			return nil, false, err
 		}
 	}
 	if lease == nil {
+		n.releaseResumeSlot()
 		return nil, false, nil
 	}
 
@@ -73,6 +88,7 @@ func (n *Node) resumeRemoteSession(ctx context.Context, client *Client, sessionI
 	if authUser != "" && lease.UserID != "" && authUser != lease.UserID {
 		log.WarnContext(ctx, "remote session takeover denied: session belongs to another user",
 			"session", sessionID, "user", authUser, "owner", lease.UserID)
+		n.releaseResumeSlot()
 		return nil, false, DisconnectInvalidToken
 	}
 	// The same owner rule for namespaces: the resuming connection resolved
@@ -81,16 +97,19 @@ func (n *Node) resumeRemoteSession(ctx context.Context, client *Client, sessionI
 	if authNs := client.Namespace(); authNs != "" && lease.Namespace != "" && authNs != lease.Namespace {
 		log.WarnContext(ctx, "remote session takeover denied: session belongs to another namespace",
 			"session", sessionID, "namespace", authNs, "owner_namespace", lease.Namespace)
+		n.releaseResumeSlot()
 		return nil, false, DisconnectInvalidToken
 	}
 
 	if !fused {
 		snapshot, err = directory.GetSessionSnapshot(ctx, sessionID)
 		if err != nil {
+			n.releaseResumeSlot()
 			return nil, false, err
 		}
 	}
 	if snapshot == nil {
+		n.releaseResumeSlot()
 		return nil, false, nil
 	}
 	// H rides the snapshot as the transient FlushedOffsets field: it never
@@ -139,12 +158,14 @@ func (n *Node) resumeRemoteSession(ctx context.Context, client *Client, sessionI
 	n.markRecentClaim(sessionID)
 	claimed, err := directory.CompareAndSwapSessionLease(ctx, lease, desired, 0)
 	if err != nil {
+		n.releaseResumeSlot()
 		return nil, false, err
 	}
 	if !claimed {
 		if n.metrics != nil {
 			n.metrics.BindFencedTotal.Inc()
 		}
+		n.releaseResumeSlot()
 		return nil, false, DisconnectStale
 	}
 
@@ -172,20 +193,48 @@ func (n *Node) resumeRemoteSession(ctx context.Context, client *Client, sessionI
 					if isExplicitTakeoverFailure(takeoverResult) {
 						n.rollbackSessionTakeover(ctx, directory, desired, lease)
 					}
-					return nil, false, leaseErr
+					// S1M-14 fast fail: the takeover saga failed and the
+					// lease verdict is unreadable — hand the client the
+					// default retry guidance instead of a blind-retry
+					// disconnect. The rollback/UNKNOWN rules above are
+					// unchanged; only the return shape moved.
+					if isExplicitTakeoverFailure(takeoverResult) {
+						n.releaseResumeSlot()
+						return nil, false, &session.ServerBusyError{RetryAfter: takeoverRetryAfterDefault, Err: leaseErr}
+					}
+					n.releaseResumeSlot()
+					return nil, false, &session.ServerBusyError{
+						RetryAfter: takeoverRetryAfterDefault,
+						Err:        fmt.Errorf("%w: %v", ErrSessionTakeoverUnknown, leaseErr),
+					}
 				}
 				if nodeLease != nil {
 					if isExplicitTakeoverFailure(takeoverResult) {
 						n.rollbackSessionTakeover(ctx, directory, desired, lease)
-						return nil, false, fmt.Errorf("takeover command failed: %s", takeoverResult.ErrorMessage)
+						n.releaseResumeSlot()
+						return nil, false, &session.ServerBusyError{
+							RetryAfter: n.takeoverRetryAfter(nodeLease),
+							Err:        fmt.Errorf("takeover command failed: %s", takeoverResult.ErrorMessage),
+						}
 					}
 					// Pending / UnknownFinalState / transport error while the
 					// old node is still alive: the takeover may have fenced
 					// it, so rolling back would risk false re-activation.
+					// S1M-14 fast fail: UNKNOWN resolves to the same
+					// Redirect{SERVER_BUSY} + 3515 shape, retry_after from
+					// the same lease arithmetic.
 					if takeoverErr != nil {
-						return nil, false, fmt.Errorf("%w: %v", ErrSessionTakeoverUnknown, takeoverErr)
+						n.releaseResumeSlot()
+						return nil, false, &session.ServerBusyError{
+							RetryAfter: n.takeoverRetryAfter(nodeLease),
+							Err:        fmt.Errorf("%w: %v", ErrSessionTakeoverUnknown, takeoverErr),
+						}
 					}
-					return nil, false, ErrSessionTakeoverUnknown
+					n.releaseResumeSlot()
+					return nil, false, &session.ServerBusyError{
+						RetryAfter: n.takeoverRetryAfter(nodeLease),
+						Err:        ErrSessionTakeoverUnknown,
+					}
 				}
 				// nodeLease == nil: the old node is dead (KD-K30). Keep the new
 				// CAS and continue the resume.
@@ -206,6 +255,10 @@ func (n *Node) resumeRemoteSession(ctx context.Context, client *Client, sessionI
 	}
 	client.AdoptIdentity(sessionID, ns, snapshot.UserID, snapshot.ClientID, subs, desired.LeaseVersion)
 
+	// Success: the resume slot stays acquired — it now belongs to the
+	// resuming session, which releases it when subscription recovery
+	// completes (Session.finishConnect → releaseResumeSlot; the connection
+	// teardown is the backstop).
 	return snapshot, true, nil
 }
 

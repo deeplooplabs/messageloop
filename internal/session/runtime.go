@@ -7,6 +7,7 @@ package session
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/deeplooplabs/messageloop/internal/authz"
@@ -61,6 +62,7 @@ var (
 	DisconnectSlowConsumer          = protocol.DisconnectSlowConsumer
 	DisconnectInternal              = protocol.DisconnectInternal
 	DisconnectUnsupportedVersion    = protocol.DisconnectUnsupportedVersion
+	DisconnectServerBusy            = protocol.DisconnectServerBusy
 
 	DefaultChannelPolicy     = channel.DefaultChannelPolicy
 	ErrPatternNotRoutable    = channel.ErrPatternNotRoutable
@@ -107,6 +109,22 @@ type Runtime interface {
 	AddClient(c *Session) error
 	AddSubscription(ctx context.Context, ch string, sub Subscriber) error
 	RemoveSubscription(ch string, c *Session) error
+
+	// AdmitConnection runs the per-node admission gate (S1M-14, design
+	// §3.3 准入控制): the connect token bucket, the pending-connection
+	// ceiling and the total-connection ceiling — all evaluated before any
+	// authentication or takeover traffic. admitted=false carries the
+	// retry_after guidance for the Redirect{SERVER_BUSY} envelope the
+	// caller must send before closing the transport with 3515. An admitted
+	// connection receives a ticket whose pending slot is released when the
+	// Connected frame is sent and whose total slot lives until the
+	// connection's close func runs (the backstop release); the zero-value
+	// ticket holds no slots.
+	AdmitConnection() (ticket ConnectionTicket, retryAfter time.Duration, admitted bool)
+	// ReleaseResumeSlot returns the node-level resume concurrency slot the
+	// remote resume of this connection acquired (S1M-14, design §3.3
+	// resume). Idempotent per grant: implementors tolerate extra releases.
+	ReleaseResumeSlot()
 
 	// 发布与频道策略
 	Publish(ch string, pub *stream.Publication) (uint64, error)
@@ -179,6 +197,71 @@ type Runtime interface {
 type RestoreFailure struct {
 	Channel string
 	Err     error
+}
+
+// ServerBusyError is the S1M-14 fast-fail reject (design §3.3 准入控制 /
+// resume): a connect or resume the node refuses before doing (further)
+// work. The runtime layer returns it from the admission gate, the resume
+// concurrency slot and the takeover failure branches; the session layer
+// renders it as the fixed Redirect{SERVER_BUSY, RetryAfter} → 3515 →
+// transport-close sequence. Err carries the underlying cause (takeover
+// unknown, directory error, ...) for logs and errors.Is chains — the
+// takeover UNKNOWN semantics are unchanged except for the return shape.
+type ServerBusyError struct {
+	// RetryAfter is the reconnect guidance carried by the Redirect
+	// envelope's retry_after_ms.
+	RetryAfter time.Duration
+	// Err is the underlying cause; nil for pure admission rejects.
+	Err error
+}
+
+func (e *ServerBusyError) Error() string {
+	if e == nil || (e.RetryAfter == 0 && e.Err == nil) {
+		return "server busy"
+	}
+	if e.Err == nil {
+		return fmt.Sprintf("server busy (retry after %s)", e.RetryAfter)
+	}
+	return fmt.Sprintf("server busy (retry after %s): %v", e.RetryAfter, e.Err)
+}
+
+// Unwrap exposes the underlying cause so errors.Is/As keep working across
+// the fast-fail conversion (e.g. ErrSessionTakeoverUnknown chains survive).
+func (e *ServerBusyError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// ConnectionTicket holds one admitted connection's admission slots
+// (S1M-14): the pending slot (released once the Connected frame is sent)
+// and the total slot (released when the connection's close func runs — the
+// backstop that also covers a connect abandoned mid-handshake). The zero
+// value holds no slots and both methods are no-ops, so runtimes without an
+// admission gate and test-constructed sessions need no special casing.
+type ConnectionTicket struct {
+	// ReleasePending releases the pending slot; idempotent.
+	ReleasePending func()
+	// Release releases every slot the connection still holds; idempotent,
+	// and implies ReleasePending.
+	Release func()
+}
+
+// ReleaseAdmissionPending drops the connection's pending admission slot
+// (S1M-14). Called once the Connected frame is on the wire.
+func (t ConnectionTicket) ReleaseAdmissionPending() {
+	if t.ReleasePending != nil {
+		t.ReleasePending()
+	}
+}
+
+// ReleaseAdmission drops every admission slot the connection still holds
+// (S1M-14). Called from the connection's close func backstop.
+func (t ConnectionTicket) ReleaseAdmission() {
+	if t.Release != nil {
+		t.Release()
+	}
 }
 
 // IdentitySnapshot is a consistent read of the session identity fields

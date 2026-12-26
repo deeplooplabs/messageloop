@@ -102,6 +102,25 @@ type ClusterConfig struct {
 	// (S1M-11), per second. Omitted → the runtime default (2000); explicit
 	// values must be non-negative (0 applies the default).
 	LeaveRate int `yaml:"leave_rate" json:"leave_rate" mapstructure:"leave_rate"`
+	// TakeoverTimeout is the command-bus budget of the takeover command
+	// family (S1M-14, design §3.3 resume: cluster.takeover_timeout): a dead
+	// owner's takeover fails in this budget instead of hanging the full
+	// generic command timeout. Duration string; omitted → the bus default
+	// (2s); explicit values must parse and be positive.
+	TakeoverTimeout string `yaml:"takeover_timeout" json:"takeover_timeout" mapstructure:"takeover_timeout"`
+	// MaxConcurrentResumes is the per-node resume concurrency ceiling
+	// (S1M-14, design §3.3 resume: cluster.max_concurrent_resumes): it spans
+	// from the resume lease read to the completion of subscription recovery.
+	// Over-limit resumes are refused with Redirect{SERVER_BUSY} + 3515
+	// before any cluster state is touched. Omitted → the runtime default
+	// (2000); explicit values must be non-negative (0 applies the default).
+	MaxConcurrentResumes int `yaml:"max_concurrent_resumes" json:"max_concurrent_resumes" mapstructure:"max_concurrent_resumes"`
+	// ResumeReplayRate is the node-level shared rate budget (items/s) of all
+	// history replays (S1M-14, design §3.3 resume: cluster.resume_replay_rate).
+	// Replays that cannot get budget block inside their own resume slot.
+	// Omitted → the runtime default (50000); explicit values must be
+	// non-negative (0 applies the default).
+	ResumeReplayRate int `yaml:"resume_replay_rate" json:"resume_replay_rate" mapstructure:"resume_replay_rate"`
 	// HMACKey is the inline HMAC-SHA256 key for the cluster command bus
 	// (at least 32 bytes). Exactly one of HMACKey / HMACKeyFile must be set
 	// when the cluster is enabled. The key never enters Redis, logs, or
@@ -268,15 +287,53 @@ type ACLRule struct {
 }
 
 type Limits struct {
-	// MaxConnections is the per-node authenticated connection ceiling
-	// (S1M-04; design §3.5). 0 = unlimited. This PR only lands the key:
-	// parsing, validation and the startup fd preflight read it, admission
-	// enforcement (rejecting connections at the ceiling) is S1M-14.
+	// MaxConnections is the per-node connection ceiling (S1M-04; design
+	// §3.5). 0 = unlimited. S1M-14 wires the reject path: connections beyond
+	// the ceiling are refused with Redirect{SERVER_BUSY} + 3515.
 	MaxConnections            int `yaml:"max_connections" json:"max_connections" mapstructure:"max_connections"`                                        // 0 = unlimited
 	MaxConnectionsPerUser     int `yaml:"max_connections_per_user" json:"max_connections_per_user" mapstructure:"max_connections_per_user"`             // 0 = unlimited
 	MaxSubscriptionsPerClient int `yaml:"max_subscriptions_per_client" json:"max_subscriptions_per_client" mapstructure:"max_subscriptions_per_client"` // 0 = unlimited
 	MaxPublishesPerSecond     int `yaml:"max_publishes_per_second" json:"max_publishes_per_second" mapstructure:"max_publishes_per_second"`             // 0 = unlimited
 	MaxMessageSize            int `yaml:"max_message_size" json:"max_message_size" mapstructure:"max_message_size"`                                     // bytes, 0 = default (64KB), applies uniformly to WebSocket, gRPC, QUIC, and KCP transports
+	// MaxPendingConnections is the per-node ceiling on connections that
+	// completed the transport handshake but have not received Connected yet
+	// (S1M-14; design §3.3 准入控制). The field is a pointer so "omitted"
+	// (the active 5000 default) stays distinguishable from an explicit 0
+	// (= unlimited): all three admission keys share the 0 = unlimited
+	// semantics, and the default is deliberately active.
+	MaxPendingConnections *int `yaml:"max_pending_connections" json:"max_pending_connections" mapstructure:"max_pending_connections"`
+	// MaxConnectsPerSecond is the per-node token-bucket rate for new
+	// connections (S1M-14; design §3.3 准入控制). Pointer for the same
+	// omitted-vs-explicit-0 reason as MaxPendingConnections.
+	MaxConnectsPerSecond *int `yaml:"max_connects_per_second" json:"max_connects_per_second" mapstructure:"max_connects_per_second"`
+}
+
+// Admission-control defaults applied when the pointer keys are omitted
+// (S1M-14; design §3.3 准入控制 / §10:814). Both are active by default so a
+// stock deployment already sheds connection storms (review P1-12).
+const (
+	// DefaultMaxPendingConnections is the default max_pending_connections.
+	DefaultMaxPendingConnections = 5000
+	// DefaultMaxConnectsPerSecond is the default max_connects_per_second.
+	DefaultMaxConnectsPerSecond = 1000
+)
+
+// EffectiveMaxPendingConnections resolves max_pending_connections: the
+// explicit value when set (0 = unlimited), the 5000 default otherwise.
+func (l Limits) EffectiveMaxPendingConnections() int {
+	if l.MaxPendingConnections == nil {
+		return DefaultMaxPendingConnections
+	}
+	return *l.MaxPendingConnections
+}
+
+// EffectiveMaxConnectsPerSecond resolves max_connects_per_second: the
+// explicit value when set (0 = unlimited), the 1000 default otherwise.
+func (l Limits) EffectiveMaxConnectsPerSecond() int {
+	if l.MaxConnectsPerSecond == nil {
+		return DefaultMaxConnectsPerSecond
+	}
+	return *l.MaxConnectsPerSecond
 }
 
 // defaultMaxMessageSize mirrors runtime.DefaultMaxMessageSize (internal
@@ -820,10 +877,21 @@ func (c *Config) Validate() error {
 	}
 
 	// server.limits.max_connections (S1M-04; design §3.5): parsed and
-	// validated here; the startup fd preflight reads it. Admission
-	// enforcement (rejecting connections at the ceiling) is S1M-14.
+	// validated here; the startup fd preflight reads it. S1M-14 wires the
+	// reject path: connections beyond the ceiling are refused with
+	// Redirect{SERVER_BUSY} + 3515 before authentication.
 	if c.Server.Limits.MaxConnections < 0 {
 		return fmt.Errorf("server.limits.max_connections must be >= 0 (0 = unlimited), got %d", c.Server.Limits.MaxConnections)
+	}
+	// server.limits admission keys (S1M-14, design §3.3 准入控制): omitted
+	// pointers take the active defaults (5000 / 1000); an explicit value
+	// must be >= 0 with 0 = unlimited — the same 0-semantics all three
+	// admission keys share.
+	if v := c.Server.Limits.MaxPendingConnections; v != nil && *v < 0 {
+		return fmt.Errorf("server.limits.max_pending_connections must be >= 0 (0 = unlimited), got %d", *v)
+	}
+	if v := c.Server.Limits.MaxConnectsPerSecond; v != nil && *v < 0 {
+		return fmt.Errorf("server.limits.max_connects_per_second must be >= 0 (0 = unlimited), got %d", *v)
 	}
 
 	// Validate TLS pair completeness.
@@ -956,6 +1024,10 @@ func (c *Config) Validate() error {
 		"cluster.membership_interval": c.Cluster.MembershipInterval,
 		"cluster.reconcile_interval":  c.Cluster.ReconcileInterval,
 		"cluster.presence_grace":      c.Cluster.PresenceGrace,
+		// cluster.takeover_timeout (S1M-14, design §3.3 resume): the takeover
+		// command family's budget — a zero or negative value would make every
+		// takeover fail instantly, so it follows the positive-period rule.
+		"cluster.takeover_timeout": c.Cluster.TakeoverTimeout,
 	} {
 		if raw == "" {
 			continue
@@ -970,6 +1042,16 @@ func (c *Config) Validate() error {
 	}
 	if c.Cluster.LeaveRate < 0 {
 		return fmt.Errorf("cluster.leave_rate must be >= 0 (0 applies the default), got %d", c.Cluster.LeaveRate)
+	}
+	// cluster resume-storm keys (S1M-14, design §3.3 resume): explicit values
+	// must be non-negative; 0 applies the runtime default (the LeaveRate
+	// form), so an operator cannot accidentally run a ceiling-less node by
+	// spelling 0.
+	if c.Cluster.MaxConcurrentResumes < 0 {
+		return fmt.Errorf("cluster.max_concurrent_resumes must be >= 0 (0 applies the default), got %d", c.Cluster.MaxConcurrentResumes)
+	}
+	if c.Cluster.ResumeReplayRate < 0 {
+		return fmt.Errorf("cluster.resume_replay_rate must be >= 0 (0 applies the default), got %d", c.Cluster.ResumeReplayRate)
 	}
 
 	// Validate the Server API capability names: the set is closed, unknown

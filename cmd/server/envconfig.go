@@ -42,6 +42,8 @@ var envConfigKeys = []string{
 	"server.limits.max_subscriptions_per_client",
 	"server.limits.max_publishes_per_second",
 	"server.limits.max_message_size",
+	"server.limits.max_pending_connections",
+	"server.limits.max_connects_per_second",
 	// transport: websocket
 	"transport.websocket.addr",
 	"transport.websocket.path",
@@ -103,6 +105,9 @@ var envConfigKeys = []string{
 	"cluster.presence_grace",
 	"cluster.offset_flush_interval",
 	"cluster.leave_rate",
+	"cluster.takeover_timeout",
+	"cluster.max_concurrent_resumes",
+	"cluster.resume_replay_rate",
 	"cluster.hmac_key",
 	"cluster.hmac_key_file",
 }

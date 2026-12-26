@@ -173,6 +173,19 @@ type Session struct {
 	// ConnectionsTotal; Close only decrements the gauge when it is set.
 	metricsCharged bool
 
+	// admissionTicket carries the S1M-14 admission slots (pending + total)
+	// held by the transport connection this session object was created for.
+	// The pending slot is released when the Connected frame goes out; the
+	// connection's close func releases the rest. Sessions built outside
+	// NewClient carry the zero-value ticket (no slots). Guarded by mu.
+	admissionTicket ConnectionTicket
+	// resumeSlotHeld records that this session's remote resume acquired a
+	// node-level resume concurrency slot (S1M-14, design §3.3 resume): the
+	// slot spans from the resume lease read to the completion of
+	// subscription recovery, with the connection teardown as backstop.
+	// Guarded by mu.
+	resumeSlotHeld bool
+
 	// detachTimer is the resume_window expiry armed by Detach (S1M-10, design
 	// §3.2 detached 保留期): a session left Detached for the configured
 	// window is deregistered (release + hub removal). The callback re-checks

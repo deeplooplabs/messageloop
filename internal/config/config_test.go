@@ -1199,3 +1199,101 @@ func TestValidate_ClusterControlPlanePeriods(t *testing.T) {
 	cfg.Cluster.LeaveRate = 0
 	assert.NoError(t, cfg.Validate(), "leave_rate 0 applies the runtime default")
 }
+
+// S1M-14 (design §3.3 准入控制): the pointer admission keys distinguish
+// "omitted" (the active defaults 5000 / 1000) from an explicit 0
+// (= unlimited); an explicit value must be >= 0 — the same 0-semantics all
+// three admission keys share.
+func TestValidate_LimitsAdmissionKeys(t *testing.T) {
+	base := func() *Config {
+		return &Config{
+			Transport: validTransport(),
+			Server:    validServer(),
+		}
+	}
+
+	cfg := base()
+	assert.NoError(t, cfg.Validate(), "omitted admission keys take the active defaults")
+	assert.Equal(t, DefaultMaxPendingConnections, cfg.Server.Limits.EffectiveMaxPendingConnections())
+	assert.Equal(t, DefaultMaxConnectsPerSecond, cfg.Server.Limits.EffectiveMaxConnectsPerSecond())
+
+	cfg = base()
+	zero := 0
+	cfg.Server.Limits.MaxPendingConnections = &zero
+	cfg.Server.Limits.MaxConnectsPerSecond = &zero
+	assert.NoError(t, cfg.Validate(), "explicit 0 = unlimited on all three admission keys")
+	assert.Equal(t, 0, cfg.Server.Limits.EffectiveMaxPendingConnections())
+	assert.Equal(t, 0, cfg.Server.Limits.EffectiveMaxConnectsPerSecond())
+
+	cfg = base()
+	positive := 42
+	cfg.Server.Limits.MaxPendingConnections = &positive
+	cfg.Server.Limits.MaxConnectsPerSecond = &positive
+	assert.NoError(t, cfg.Validate())
+	assert.Equal(t, 42, cfg.Server.Limits.EffectiveMaxPendingConnections())
+	assert.Equal(t, 42, cfg.Server.Limits.EffectiveMaxConnectsPerSecond())
+
+	cfg = base()
+	negative := -1
+	cfg.Server.Limits.MaxPendingConnections = &negative
+	assert.ErrorContains(t, cfg.Validate(), "server.limits.max_pending_connections must be >= 0")
+
+	cfg = base()
+	cfg.Server.Limits.MaxConnectsPerSecond = &negative
+	assert.ErrorContains(t, cfg.Validate(), "server.limits.max_connects_per_second must be >= 0")
+
+	// The YAML round trip must keep the omitted-vs-zero distinction.
+	var parsed Config
+	require.NoError(t, yaml.Unmarshal([]byte("server:\n  limits:\n    max_pending_connections: 0\n"), &parsed))
+	require.NotNil(t, parsed.Server.Limits.MaxPendingConnections)
+	assert.Equal(t, 0, *parsed.Server.Limits.MaxPendingConnections)
+	var omitted Config
+	require.NoError(t, yaml.Unmarshal([]byte("server:\n  namespace: dev\n"), &omitted))
+	assert.Nil(t, omitted.Server.Limits.MaxPendingConnections)
+}
+
+// S1M-14 (design §3.3 resume): cluster.takeover_timeout parses and must be
+// positive; the resume-storm int keys must be non-negative with 0 applying
+// the runtime default (the leave_rate form).
+func TestValidate_ClusterResumeStormKeys(t *testing.T) {
+	base := func() *Config {
+		return &Config{
+			Transport: validTransport(),
+			Server:    validServer(),
+			Broker: BrokerConfig{
+				Type:  "redis",
+				Redis: RedisConfig{Addr: "localhost:6379", StreamApproximate: true},
+			},
+			Cluster: ClusterConfig{Enabled: true, NodeID: "node-a", Backend: "redis", HMACKey: "0123456789abcdef0123456789abcdef"},
+		}
+	}
+
+	cfg := base()
+	assert.NoError(t, cfg.Validate(), "omitted keys take the runtime defaults")
+
+	cfg = base()
+	cfg.Cluster.TakeoverTimeout = "2s"
+	assert.NoError(t, cfg.Validate(), "an explicit positive takeover_timeout is valid")
+
+	cfg = base()
+	cfg.Cluster.TakeoverTimeout = "0s"
+	assert.ErrorContains(t, cfg.Validate(), "cluster.takeover_timeout must be > 0")
+
+	cfg = base()
+	cfg.Cluster.TakeoverTimeout = "bogus"
+	assert.ErrorContains(t, cfg.Validate(), "invalid duration for cluster.takeover_timeout")
+
+	cfg = base()
+	cfg.Cluster.MaxConcurrentResumes = -1
+	assert.ErrorContains(t, cfg.Validate(), "cluster.max_concurrent_resumes must be >= 0")
+	cfg = base()
+	cfg.Cluster.MaxConcurrentResumes = 0
+	assert.NoError(t, cfg.Validate(), "max_concurrent_resumes 0 applies the runtime default")
+
+	cfg = base()
+	cfg.Cluster.ResumeReplayRate = -1
+	assert.ErrorContains(t, cfg.Validate(), "cluster.resume_replay_rate must be >= 0")
+	cfg = base()
+	cfg.Cluster.ResumeReplayRate = 0
+	assert.NoError(t, cfg.Validate(), "resume_replay_rate 0 applies the runtime default")
+}

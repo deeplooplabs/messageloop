@@ -72,6 +72,13 @@ func main() {
 		if d, err := time.ParseDuration(cfg.Cluster.OffsetFlushInterval); err == nil {
 			node.SetOffsetFlushInterval(d)
 		}
+		// S1M-14 resume storm limits (design §3.3 resume): the node-level
+		// resume concurrency ceiling and the shared replay budget. NewNode
+		// already defaults both (2000 / 50000); the cluster keys override,
+		// with 0 applying the runtime default (the leave_rate form — an
+		// operator cannot get a ceiling-less node by spelling 0).
+		node.SetMaxConcurrentResumes(clusterPositiveIntOr(cfg.Cluster.MaxConcurrentResumes, runtime.DefaultMaxConcurrentResumes))
+		node.SetResumeReplayRate(clusterPositiveIntOr(cfg.Cluster.ResumeReplayRate, runtime.DefaultResumeReplayRate))
 		reg := prometheus.NewRegistry()
 		reg.MustRegister(
 			collectors.NewGoCollector(),
@@ -243,6 +250,14 @@ func setupCluster(cfg *config.Config, node *runtime.Node, metrics *mlmetrics.Met
 	// reaches its constructor would silently run on the built-in default
 	// (the S1M-10 lesson). Validate already rejected unparsable values.
 	leaseTTL := clusterDurationOr(cfg.Cluster.NodeLeaseTTL, runtime.DefaultNodeLeaseTTL)
+	// S1M-14: the lease horizon feeds the takeover fast-fail's retry_after
+	// arithmetic (design §3.3:285 — remaining vs TTL/2), so the configured
+	// cluster.node_lease_ttl must reach the node, not only the lease manager.
+	node.SetNodeLeaseTTL(leaseTTL)
+	// cluster.takeover_timeout (S1M-14, design §3.3 resume): the takeover
+	// command family's send budget. The bus already defaults the family to
+	// 2s at construction; the configured value overrides.
+	takeoverTimeout := clusterDurationOr(cfg.Cluster.TakeoverTimeout, redisbroker.DefaultTakeoverCommandTimeout)
 	deps := runtime.ClusterDependencies{}
 	deps.SessionDirectory = redisbroker.NewSessionDirectory(cfg.Broker.Redis)
 
@@ -293,6 +308,11 @@ func setupCluster(cfg *config.Config, node *runtime.Node, metrics *mlmetrics.Met
 	if metricsAware, ok := deps.CommandBus.(interface{ SetMetrics(*mlmetrics.Metrics) }); ok {
 		metricsAware.SetMetrics(metrics)
 	}
+	// S1M-14: inject cluster.takeover_timeout into the command bus (the
+	// takeover + rollback re-activation family).
+	if timeoutAware, ok := deps.CommandBus.(interface{ SetTakeoverCommandTimeout(time.Duration) }); ok {
+		timeoutAware.SetTakeoverCommandTimeout(takeoverTimeout)
+	}
 
 	cluster, err := runtime.NewCluster(opts, deps)
 	if err != nil {
@@ -322,6 +342,16 @@ func clusterLeaveRateOr(rate, fallback int) int {
 		return fallback
 	}
 	return rate
+}
+
+// clusterPositiveIntOr resolves an S1M-14 cluster int key (resume storm
+// limits), falling back to the runtime default when unset — the same
+// 0-applies-the-default semantics Validate documents for leave_rate.
+func clusterPositiveIntOr(value, fallback int) int {
+	if value <= 0 {
+		return fallback
+	}
+	return value
 }
 
 // newBroker creates a Broker instance based on the broker type in config.

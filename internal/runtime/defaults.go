@@ -18,4 +18,15 @@ const (
 
 	// DefaultShutdownTimeout is the maximum time to wait for graceful shutdown.
 	DefaultShutdownTimeout = 10 * time.Second
+
+	// DefaultMaxConcurrentResumes is the node-level resume concurrency
+	// ceiling applied when cluster.max_concurrent_resumes is not configured
+	// (S1M-14, design §3.3 resume). The ceiling spans the whole resume —
+	// lease read through subscription recovery.
+	DefaultMaxConcurrentResumes = 2000
+
+	// DefaultResumeReplayRate is the node-level shared replay budget in
+	// publications per second applied when cluster.resume_replay_rate is
+	// not configured (S1M-14, design §3.3 resume).
+	DefaultResumeReplayRate = 50000
 )

@@ -44,6 +44,18 @@ func (r nodeRuntime) Heartbeat() *session.HeartbeatManager { return r.n.heartbea
 
 func (r nodeRuntime) AddClient(c *session.Session) error { return r.n.AddClient(c) }
 
+// AdmitConnection bridges the node's S1M-14 admission gate (design §3.3
+// 准入控制) into the session plane: session.NewClient consults it before
+// building any session, so a rejected connection never authenticates.
+func (r nodeRuntime) AdmitConnection() (session.ConnectionTicket, time.Duration, bool) {
+	return r.n.admitConnection()
+}
+
+// ReleaseResumeSlot returns the node-level resume concurrency slot the
+// caller's remote resume held (S1M-14, design §3.3 resume). Idempotent at
+// the session layer; the node-side release tolerates unbalanced calls.
+func (r nodeRuntime) ReleaseResumeSlot() { r.n.releaseResumeSlot() }
+
 func (r nodeRuntime) AddSubscription(ctx context.Context, ch string, sub session.Subscriber) error {
 	return r.n.AddSubscription(ctx, ch, sub)
 }

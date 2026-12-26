@@ -63,6 +63,38 @@ broker:
 	assert.Equal(t, "memory", cfg.Broker.Type)
 }
 
+// TestBindConfigWithEnvS1M14AdmissionAndResumeKeys pins the S1M-14 env
+// bindings: the admission limits (pointer ints — an env override must
+// produce a set pointer, not silently stay on the default) and the resume
+// storm keys reach the config through the BindEnv table.
+func TestBindConfigWithEnvS1M14AdmissionAndResumeKeys(t *testing.T) {
+	t.Setenv("MESSAGELOOP_SERVER_LIMITS_MAX_PENDING_CONNECTIONS", "8000")
+	t.Setenv("MESSAGELOOP_SERVER_LIMITS_MAX_CONNECTS_PER_SECOND", "2000")
+	t.Setenv("MESSAGELOOP_CLUSTER_TAKEOVER_TIMEOUT", "1500ms")
+	t.Setenv("MESSAGELOOP_CLUSTER_MAX_CONCURRENT_RESUMES", "500")
+	t.Setenv("MESSAGELOOP_CLUSTER_RESUME_REPLAY_RATE", "12345")
+
+	source := newTestConfigSource(t, `
+server:
+  namespace: from-file
+transport:
+  websocket:
+    addr: ":9080"
+    path: "/ws"
+broker:
+  type: memory
+`)
+	var cfg config.Config
+	require.NoError(t, source.Unmarshal(&cfg))
+	require.NotNil(t, cfg.Server.Limits.MaxPendingConnections, "the env override must set the pointer key")
+	assert.Equal(t, 8000, *cfg.Server.Limits.MaxPendingConnections)
+	require.NotNil(t, cfg.Server.Limits.MaxConnectsPerSecond)
+	assert.Equal(t, 2000, *cfg.Server.Limits.MaxConnectsPerSecond)
+	assert.Equal(t, "1500ms", cfg.Cluster.TakeoverTimeout)
+	assert.Equal(t, 500, cfg.Cluster.MaxConcurrentResumes)
+	assert.Equal(t, 12345, cfg.Cluster.ResumeReplayRate)
+}
+
 func TestBindConfigWithEnvFileFallback(t *testing.T) {
 	source := newTestConfigSource(t, `
 server:

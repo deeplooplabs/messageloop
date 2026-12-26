@@ -298,6 +298,21 @@ func (n *Node) recoverSubscription(
 				Publication: publicationToClient(sub.Channel, pub, true),
 			}
 		})
+		// S1M-14 (design §3.3:288): every replayed publication draws one
+		// token from the node-level shared replay budget
+		// (cluster.resume_replay_rate) before its Send; a replay that cannot
+		// get budget blocks here, inside its own resume slot. The
+		// MaxRecoveredPublications per-request cap above is unchanged, and
+		// with the budget disabled the acquisition is skipped entirely. A
+		// cancelled context aborts the loop like a failed Send would — the
+		// three-value checkpoint model below is untouched (nothing was
+		// written, so the conservative pre-replay echo holds).
+		if limiter := n.resumeReplayLimiter; limiter != nil {
+			if err := limiter.Wait(ctx); err != nil {
+				log.WarnContext(ctx, "replay budget wait aborted", err, "channel", sub.Channel)
+				break
+			}
+		}
 		if err := c.Send(ctx, out); err != nil {
 			// The write queue is failing (slow consumer / closed attachment):
 			// abort the replay loop. The RecoverComplete still goes through the

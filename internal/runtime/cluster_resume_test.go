@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/deeplooplabs/messageloop/internal/config"
+	"github.com/deeplooplabs/messageloop/internal/session"
 	clientpb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2"
 	sharedv2 "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/shared/v2"
 )
@@ -693,7 +694,10 @@ func TestNode_EvictSessionForTakeover_RemovesOwnSession(t *testing.T) {
 // TestResumeRemoteSession_TakeoverFailureRollsBackCAS verifies §6.5: when
 // the CAS claims the lease but the takeover of a still-alive old node fails,
 // the lease must be CAS'd back to the original owner and the resume must
-// return the takeover error.
+// fail. S1M-14 moved the return shape: the failure surfaces as the
+// ServerBusyError fast fail (Redirect{SERVER_BUSY} + 3515 on the wire) with
+// the underlying cause preserved — every other assertion below is the
+// pre-S1M-14 rollback contract, unchanged.
 func TestResumeRemoteSession_TakeoverFailureRollsBackCAS(t *testing.T) {
 	original := &ClusterSessionLease{
 		SessionID:     "sess-rollback",
@@ -706,6 +710,9 @@ func TestResumeRemoteSession_TakeoverFailureRollsBackCAS(t *testing.T) {
 		nodeLease: &ClusterNodeLease{
 			NodeID:        "node-b",
 			IncarnationID: "inc-b",
+			// A freshly renewed lease (no ExpiresAt reads as alive): the
+			// fast fail takes the fixed 2s guidance.
+			ExpiresAt: time.Now().Add(15 * time.Second),
 		},
 		snapshot: &ClusterSessionSnapshot{
 			SessionID:     "sess-rollback",
@@ -731,6 +738,9 @@ func TestResumeRemoteSession_TakeoverFailureRollsBackCAS(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "takeover rejected")
 	require.False(t, resumed)
+	var busy *session.ServerBusyError
+	require.ErrorAs(t, err, &busy, "S1M-14: the takeover failure fast-fails as ServerBusyError")
+	require.Equal(t, 2*time.Second, busy.RetryAfter, "a freshly renewed old-owner lease guides a 2s retry")
 
 	// The lease is back with the original owner: the claimed fencing was
 	// CAS'd back (expected = node-a's claim, desired = the original record).
@@ -741,6 +751,10 @@ func TestResumeRemoteSession_TakeoverFailureRollsBackCAS(t *testing.T) {
 	require.Equal(t, uint64(9), lease.LeaseVersion, "rollback must allocate a fresh epoch, never reuse the original version")
 	require.Equal(t, "node-a", directory.casExpected.NodeID, "rollback CAS must expect the claimed lease")
 	require.Equal(t, uint64(8), directory.casExpected.LeaseVersion, "rollback CAS must expect the claimed version")
+
+	// The failed resume did not leak its resume concurrency slot (S1M-14).
+	require.True(t, node.tryAcquireResumeSlot())
+	node.releaseResumeSlot()
 }
 
 // TestResumeRemoteSession_TakeoverFailureDeadNodeKeepsClaim verifies §6.6
@@ -787,8 +801,10 @@ func TestResumeRemoteSession_TakeoverFailureDeadNodeKeepsClaim(t *testing.T) {
 }
 
 // TestResumeRemoteSession_NodeLeaseLookupErrorStillRollsBack verifies §5.4:
-// when GetNodeLease itself fails, the rollback must still be attempted and
-// the lease lookup error returned.
+// when GetNodeLease itself fails, the rollback must still be attempted.
+// S1M-14 moved the return shape to the ServerBusyError fast fail with the
+// default retry guidance (the lease verdict is unreadable) — the rollback
+// contract below is unchanged.
 func TestResumeRemoteSession_NodeLeaseLookupErrorStillRollsBack(t *testing.T) {
 	original := &ClusterSessionLease{
 		SessionID:     "sess-lookup",
@@ -823,11 +839,18 @@ func TestResumeRemoteSession_NodeLeaseLookupErrorStillRollsBack(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "node lease store down")
 	require.False(t, resumed)
+	var busy *session.ServerBusyError
+	require.ErrorAs(t, err, &busy, "S1M-14: the explicit failure fast-fails even when the lease lookup failed")
+	require.Equal(t, 2*time.Second, busy.RetryAfter)
 
 	lease, err := directory.GetSessionLease(context.Background(), "sess-lookup")
 	require.NoError(t, err)
 	require.Equal(t, "node-b", lease.NodeID)
 	require.Equal(t, uint64(9), lease.LeaseVersion, "rollback must allocate a fresh epoch even when the node lease lookup failed")
+
+	// The failed resume did not leak its resume concurrency slot (S1M-14).
+	require.True(t, node.tryAcquireResumeSlot())
+	node.releaseResumeSlot()
 }
 
 // --- PR-KA-D3: takeover observability (bind_fenced_total / evict_lag / session_dual_activation_seconds) ---

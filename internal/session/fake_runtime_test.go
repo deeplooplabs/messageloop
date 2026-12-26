@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -70,6 +71,28 @@ type fakeRuntime struct {
 	// detach-time offsets HASH write. Atomic for the detach-expiry-timer
 	// reason above.
 	flushOffsetCalls atomic.Int32
+
+	// --- S1M-14 admission knobs ---
+
+	// admitDenied, when true, makes AdmitConnection reject with the
+	// configured admitRetryAfter so connect tests can drive the
+	// Redirect{SERVER_BUSY} + 3515 path.
+	admitDenied     atomic.Bool
+	admitRetryAfter time.Duration
+	// resumeBusyAfter, when positive, makes ResumeRemoteSession return the
+	// S1M-14 ServerBusyError carrying it, so connect tests can drive the
+	// resume fast-fail rendering.
+	resumeBusyAfter time.Duration
+	// admitCalls counts every AdmitConnection call.
+	admitCalls atomic.Int32
+	// pendingSlots/totalSlots emulate the node-level slot accounting: the
+	// ticket increments both, ReleasePending drops the pending count,
+	// Release drops both. Read with the admission mutex; tests assert the
+	// pending window (handshake → Connected) and the close backstop.
+	admissionMu   sync.Mutex
+	pendingSlots  int
+	totalSlots    int
+	releaseResume atomic.Int32
 }
 
 type releasedClusterState struct {
@@ -101,6 +124,61 @@ func (f *fakeRuntime) ServerNamespace() string           { return f.serverNamesp
 func (f *fakeRuntime) Heartbeat() *HeartbeatManager      { return f.heartbeat }
 
 func (f *fakeRuntime) AddClient(c *Session) error { return f.hub.Add(c) }
+
+// AdmitConnection is the S1M-14 admission gate stub: rejected while
+// admitDenied is set (carrying admitRetryAfter), otherwise it hands out a
+// ticket that tracks the fake's slot counters so tests can observe the
+// pending window and the teardown backstop.
+func (f *fakeRuntime) AdmitConnection() (ConnectionTicket, time.Duration, bool) {
+	f.admitCalls.Add(1)
+	if f.admitDenied.Load() {
+		retry := f.admitRetryAfter
+		if retry == 0 {
+			retry = 2 * time.Second
+		}
+		return ConnectionTicket{}, retry, false
+	}
+	f.admissionMu.Lock()
+	f.pendingSlots++
+	f.totalSlots++
+	f.admissionMu.Unlock()
+	releasePending := false
+	releaseTotal := false
+	return ConnectionTicket{
+		ReleasePending: func() {
+			f.admissionMu.Lock()
+			defer f.admissionMu.Unlock()
+			if releasePending {
+				return
+			}
+			releasePending = true
+			f.pendingSlots--
+		},
+		Release: func() {
+			f.admissionMu.Lock()
+			defer f.admissionMu.Unlock()
+			if releaseTotal {
+				return
+			}
+			releaseTotal = true
+			f.totalSlots--
+			if !releasePending {
+				releasePending = true
+				f.pendingSlots--
+			}
+		},
+	}, 0, true
+}
+
+// admissionSlotCounts snapshots the fake's pending/total slot counters.
+func (f *fakeRuntime) admissionSlotCounts() (pending, total int) {
+	f.admissionMu.Lock()
+	defer f.admissionMu.Unlock()
+	return f.pendingSlots, f.totalSlots
+}
+
+// ReleaseResumeSlot counts the resume-slot releases (S1M-14).
+func (f *fakeRuntime) ReleaseResumeSlot() { f.releaseResume.Add(1) }
 
 func (f *fakeRuntime) AddSubscription(_ context.Context, ch string, sub Subscriber) error {
 	if _, err := f.hub.AddSub(ch, sub); err != nil {
@@ -230,6 +308,9 @@ func (f *fakeRuntime) FlushSessionOffsets(context.Context, *Session) error {
 func (f *fakeRuntime) AdjustClusterChannelSubscriptionsTimeout(string, int64) {}
 
 func (f *fakeRuntime) ResumeRemoteSession(context.Context, *Session, string, string) (*cluster.ClusterSessionSnapshot, bool, error) {
+	if f.resumeBusyAfter > 0 {
+		return nil, false, &ServerBusyError{RetryAfter: f.resumeBusyAfter}
+	}
 	return nil, false, nil
 }
 

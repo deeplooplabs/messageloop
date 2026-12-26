@@ -57,6 +57,12 @@ const (
 	clusterCommandStreamPayloadField = "payload"
 	defaultCommandTimeout            = 5 * time.Second
 	defaultCommandStateTTL           = 10 * time.Minute
+	// DefaultTakeoverCommandTimeout is the send budget of the takeover
+	// command family (takeover + its rollback re-activation) applied when
+	// cluster.takeover_timeout is not injected (S1M-14, design §3.3 resume:
+	// a dead owner's takeover fails in ~2s instead of hanging the full
+	// generic command timeout on every resuming session).
+	DefaultTakeoverCommandTimeout = 2 * time.Second
 )
 
 // Command bus tunables are variables (not constants) so tests can shorten
@@ -120,6 +126,12 @@ type redisClusterCommandBus struct {
 	metrics   *metrics.Metrics
 	start     bool
 	stop      bool
+	// commandTimeouts holds the per-command-type send budgets (S1M-14): the
+	// takeover family is seeded with DefaultTakeoverCommandTimeout at
+	// construction and overridden via SetTakeoverCommandTimeout; entries
+	// absent or non-positive fall back to defaultCommandTimeout. Guarded by
+	// mu.
+	commandTimeouts map[cluster.ClusterCommandType]time.Duration
 
 	// disconnects counts unexpected stream-reader failures (reconnect
 	// attempts); exposed for tests and operators.
@@ -134,6 +146,12 @@ const minClusterCommandHMACKeyBytes = 32
 // NewClusterCommandBus returns a Redis-backed request/reply ClusterCommandBus.
 // hmacKey (at least 32 bytes) signs every outgoing envelope and gates every
 // incoming one; Start fails when it is missing or too short.
+//
+// The takeover command family carries the 2s budget of
+// DefaultTakeoverCommandTimeout from construction (S1M-14, design §3.3
+// resume: cluster.takeover_timeout default); cmd wiring overrides it via
+// SetTakeoverCommandTimeout. The remaining command types keep
+// defaultCommandTimeout.
 func NewClusterCommandBus(cfg config.RedisConfig, nodeID, incarnationID string, hmacKey []byte) cluster.ClusterCommandBus {
 	opts := NewOptions(cfg)
 	return &redisClusterCommandBus{
@@ -143,7 +161,35 @@ func NewClusterCommandBus(cfg config.RedisConfig, nodeID, incarnationID string, 
 		incarnationID: incarnationID,
 		hmacKey:       append([]byte(nil), hmacKey...),
 		now:           time.Now,
+		commandTimeouts: map[cluster.ClusterCommandType]time.Duration{
+			cluster.ClusterCommandTakeover:        DefaultTakeoverCommandTimeout,
+			cluster.ClusterCommandReactivateLease: DefaultTakeoverCommandTimeout,
+		},
 	}
+}
+
+// SetTakeoverCommandTimeout overrides the send budget of the takeover
+// command family (takeover + rollback re-activation). Non-positive values
+// are ignored so a parse failure in cmd wiring cannot strip the budget.
+func (b *redisClusterCommandBus) SetTakeoverCommandTimeout(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, cmdType := range []cluster.ClusterCommandType{cluster.ClusterCommandTakeover, cluster.ClusterCommandReactivateLease} {
+		b.commandTimeouts[cmdType] = d
+	}
+}
+
+// commandTimeout returns the effective send budget for one command type.
+func (b *redisClusterCommandBus) commandTimeout(cmdType cluster.ClusterCommandType) time.Duration {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if d, ok := b.commandTimeouts[cmdType]; ok && d > 0 {
+		return d
+	}
+	return defaultCommandTimeout
 }
 
 // nowTime returns the current time on the bus clock.
@@ -460,7 +506,7 @@ func (b *redisClusterCommandBus) SendCommand(ctx context.Context, cmd *cluster.C
 	// comment — this is not a security mechanism.
 	cmd.IssuedBy = b.nodeID
 
-	commandCtx, cancel := ensureCommandTimeout(ctx)
+	commandCtx, cancel := b.ensureCommandTimeout(ctx, cmd.Type)
 	defer cancel()
 
 	if cmd.CommandID == "" {
@@ -845,11 +891,17 @@ func (b *redisClusterCommandBus) handleMessage(ctx context.Context, payload stri
 	b.publishCommandResult(ctx, command, result)
 }
 
-func ensureCommandTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+// ensureCommandTimeout applies the command's send budget when the caller
+// context carries no deadline of its own (S1M-14): the takeover command
+// family resolves through its injected budget (default 2s — a dead owner's
+// takeover fails fast instead of hanging the generic timeout on every
+// resuming session), every other type keeps defaultCommandTimeout. A caller
+// deadline (e.g. the cluster survey's own budget) is never overridden.
+func (b *redisClusterCommandBus) ensureCommandTimeout(ctx context.Context, cmdType cluster.ClusterCommandType) (context.Context, context.CancelFunc) {
 	if _, ok := ctx.Deadline(); ok {
 		return context.WithCancel(ctx)
 	}
-	return context.WithTimeout(ctx, defaultCommandTimeout)
+	return context.WithTimeout(ctx, b.commandTimeout(cmdType))
 }
 
 func (b *redisClusterCommandBus) resolveExistingCommand(ctx context.Context, commandID string) (*cluster.ClusterCommandResult, error) {
