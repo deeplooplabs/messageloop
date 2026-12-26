@@ -31,7 +31,11 @@ const (
 	takeoverRaceIterations = 100
 	takeoverRaceDB         = 13
 	takeoverRaceNamespace  = "race"
-	takeoverRaceTimeout    = 3 * time.Second
+	// takeoverRaceTimeout (the family's barrier-wait budget) is declared in
+	// the takeover_race_budget_{,no}race_test.go pair: the race detector
+	// stretches the path to the barriers enough on loaded runners that the
+	// 3s non-race value occasionally expires before the handler reaches the
+	// marshal/proxy gate (same class as takeoverRaceCtxBudget).
 )
 
 type noopProxyCore struct{}

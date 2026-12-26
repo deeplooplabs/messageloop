@@ -14,3 +14,8 @@ import "time"
 // with the same :317 deadline signature), so the race build widens the budget
 // threefold instead.
 const takeoverRaceCtxBudget = 10 * time.Second
+
+// takeoverRaceTimeout is the family's barrier-wait budget without the race
+// detector (3s holds comfortably; see takeover_race_budget_test.go for the
+// race build's rationale).
+const takeoverRaceTimeout = 3 * time.Second
