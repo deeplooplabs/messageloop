@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lynxland/x/log"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/deeplooplabs/messageloop/internal/stream"
@@ -20,8 +19,10 @@ import (
 // sinceOffset 0 reads from the head (no gap); a positive sinceOffset with no
 // entries is HistoryGapEmptyExpired (the stream may have expired or never
 // existed — false positives allowed); retained entries starting after
-// sinceOffset are HistoryGapHeadTrimmed. FirstRetained comes from the
-// first_retained marker, falling back to the first entry of this batch.
+// sinceOffset are HistoryGapHeadTrimmed. FirstRetained is the offset of the
+// first entry of this batch — the only retained-head signal since S1M-02
+// removed the first_retained marker key (S1M-02: publish is a single round
+// trip).
 func (b *redisBroker) getHistory(ch string, sinceOffset uint64, limit int) (*stream.HistoryPage, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -71,16 +72,13 @@ func (b *redisBroker) getHistory(ch string, sinceOffset uint64, limit int) (*str
 	}
 	page.Publications = pubs
 
-	// FirstRetained: the marker is best effort — a read failure falls back
-	// to the first entry of this batch instead of failing the whole page.
+	// FirstRetained (S1M-02): the offset of the first entry this batch read
+	// from the stream — no first_retained marker exists anymore. Under a
+	// full-range read this equals the stream's oldest entry; a partial-range
+	// read may return a newer first entry, which at worst over-reports a
+	// HeadTrimmed gap (conservative: recovery repeats, never drops).
 	firstRetained := uint64(0)
-	if raw, err := b.client.Get(ctx, b.opts.StreamPrefix+"retained:"+ch).Result(); err == nil {
-		firstRetained, _ = strconv.ParseUint(raw, 10, 64)
-	} else if !errors.Is(err, redis.Nil) {
-		log.WarnContext(ctx, "failed to read first_retained marker; falling back to the first batch entry",
-			"channel", ch, "error", err)
-	}
-	if firstRetained == 0 && len(messages) > 0 {
+	if len(messages) > 0 {
 		firstRetained = parseStreamOffset(messages[0].ID)
 	}
 	page.FirstRetained = firstRetained

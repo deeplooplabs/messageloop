@@ -33,8 +33,8 @@ func TestKeyPrefixGeneration_Ml2IsolatedFromLegacyMl(t *testing.T) {
 	nodeID := "c5keyprefix-node-" + marker
 	clientID := "c5keyprefix-client-" + marker
 
-	// Broker publish: history stream + dense seq counter + first_retained
-	// marker (+ pub/sub delivery, which leaves no key).
+	// Broker publish: history stream + dense seq counter (S1M-02: no
+	// first_retained marker anymore; + pub/sub delivery, which leaves no key).
 	broker := New(redisCfg).(*redisBroker)
 	t.Cleanup(func() { _ = broker.client.Close() })
 	_, err := broker.Publish(ch, &stream.Publication{
@@ -69,7 +69,6 @@ func TestKeyPrefixGeneration_Ml2IsolatedFromLegacyMl(t *testing.T) {
 	expectedKeys := []string{
 		opts.StreamPrefix + ch,
 		opts.StreamPrefix + "seq:" + ch,
-		opts.StreamPrefix + "retained:" + ch,
 		opts.PresencePrefix + "idx:" + ch,
 		opts.PresencePrefix + "member:" + ch + ":" + clientID,
 		opts.ClusterPrefix + "node_epoch:" + nodeID,

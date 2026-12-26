@@ -374,7 +374,7 @@ broker:
 
 ### 发布路径与 Redis 键布局
 
-单次发布由一条 Lua 脚本原子完成：`INCR` 每频道稠密 seq 计数键 → `XADD` 写入历史 Stream（`MAXLEN ~` 截断）→ 刷新 seq 键与 stream 键的 TTL；随后维护 `first_retained` 标记键并 `PUBLISH` 做实时分发。发布全路径共用一个 5 秒超时上下文；实时分发失败只记日志、不回滚——发布成功以日志写入为准，调用方仍拿到 offset。策略级 `HistorySize`/`HistoryTTL` 可在每次发布时覆盖全局值。
+单次发布由一条 Lua 脚本原子完成：`INCR` 每频道稠密 seq 计数键 → `XADD` 写入历史 Stream（`MAXLEN ~` 截断）→ 刷新 seq 键与 stream 键的 TTL → `PUBLISH` 做实时分发（S1M-02 起 `first_retained` 标记键已删除，发布全路径只有这一次 Redis 往返）。发布全路径共用一个 5 秒超时上下文；实时分发失败只记日志、不回滚——发布成功以日志写入为准，调用方仍拿到 offset。策略级 `HistorySize`/`HistoryTTL` 可在每次发布时覆盖全局值。
 
 Redis broker 使用以下键前缀（pkg/redisbroker/options.go），同一 Redis 实例内与业务数据共存时可按前缀隔离：
 
@@ -382,7 +382,6 @@ Redis broker 使用以下键前缀（pkg/redisbroker/options.go），同一 Redi
 | --- | --- |
 | `ml2:stream:<channel>` | 历史 Stream（Redis Streams） |
 | `ml2:stream:seq:<channel>` | 每频道稠密 seq 计数器 |
-| `ml2:stream:retained:<channel>` | `first_retained` 标记（gap 检测用） |
 | `ml2:pubsub:<channel>` | 实时投递（Redis Pub/Sub） |
 | `ml2:pubsub:__live__` | pub/sub 连接的控制频道 |
 | `ml2:presence:` | 在线状态（成员键、频道索引、occupancy gen） |

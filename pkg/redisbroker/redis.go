@@ -4,14 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/lynxland/x/log"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/deeplooplabs/messageloop/internal/cluster"
@@ -556,41 +554,10 @@ func (b *redisBroker) publish(ctx context.Context, ch string, pub *stream.Public
 
 	// The live envelope already went out from inside the script (P0-2): no
 	// second round trip means no window for a concurrent publish to slip a
-	// higher offset onto the wire first. Only the best-effort retained
-	// marker remains.
-	b.updateFirstRetained(ctx, ch, offset, ttl)
+	// higher offset onto the wire first. The whole publish path is exactly
+	// one round trip (S1M-02): first_retained tracking was removed and
+	// History derives FirstRetained from the first entry of each batch.
 	return offset, nil
-}
-
-// updateFirstRetained refreshes the first_retained marker for ch after a
-// successful XADD: the stream's first-entry ID read via XINFO, falling back
-// to the just-assigned offset when XINFO is unavailable and no marker exists
-// yet. The marker expires with the same TTL as the stream, so a fully
-// expired channel cannot claim retained coverage. Best effort: failures are
-// logged, the marker stays stale at worst.
-func (b *redisBroker) updateFirstRetained(ctx context.Context, ch string, fallback uint64, ttl time.Duration) {
-	retainedKey := b.opts.StreamPrefix + "retained:" + ch
-	if info, err := b.client.XInfoStream(ctx, b.opts.StreamPrefix+ch).Result(); err == nil && info.FirstEntry.ID != "" {
-		if first := parseStreamOffset(info.FirstEntry.ID); first > 0 {
-			if err := b.client.Set(ctx, retainedKey, strconv.FormatUint(first, 10), ttl).Err(); err != nil {
-				log.WarnContext(ctx, "failed to write first_retained marker", "channel", ch, "error", err)
-			}
-			return
-		}
-	}
-	// XINFO unavailable or the stream reports no first entry: only write the
-	// fallback when no marker exists, so a stale marker never claims a wider
-	// retained range than reality.
-	exists, err := b.client.Exists(ctx, retainedKey).Result()
-	if err != nil {
-		log.WarnContext(ctx, "failed to check first_retained marker", "channel", ch, "error", err)
-		return
-	}
-	if exists == 0 {
-		if err := b.client.Set(ctx, retainedKey, strconv.FormatUint(fallback, 10), ttl).Err(); err != nil {
-			log.WarnContext(ctx, "failed to write first_retained marker", "channel", ch, "error", err)
-		}
-	}
 }
 
 // PublishTransient broadcasts via Pub/Sub only, without writing to the Redis

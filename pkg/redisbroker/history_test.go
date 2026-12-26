@@ -195,9 +195,11 @@ func TestRedisBroker_History_EmptyExpiredSince(t *testing.T) {
 	require.Zero(t, page.FirstRetained)
 }
 
-// TestRedisBroker_History_HeadTrimmed verifies the retained marker drives
-// gap detection: with MAXLEN=2 the first entry is trimmed, so a sinceOffset
-// below the retained head reports GapReason=HeadTrimmed.
+// TestRedisBroker_History_HeadTrimmed verifies that publish-time MAXLEN
+// trimming drives gap detection (S1M-02: FirstRetained is the first entry of
+// the batch — there is no first_retained marker anymore): with MAXLEN=2 the
+// first entry is trimmed, so a sinceOffset below the retained head reports
+// GapReason=HeadTrimmed.
 func TestRedisBroker_History_HeadTrimmed(t *testing.T) {
 	redisCfg := requireCommandBusRedis(t)
 	broker := New(redisCfg).(*redisBroker)
@@ -226,9 +228,47 @@ func TestRedisBroker_History_HeadTrimmed(t *testing.T) {
 	require.LessOrEqual(t, page.FirstRetained, o3)
 }
 
-// TestRedisBroker_History_NoGapAtHeadWithMarker verifies the marker keeps
-// reporting no gap for an untrimmed stream even after a fresh channel.
-func TestRedisBroker_History_NoGapAtHeadWithMarker(t *testing.T) {
+// TestRedisBroker_History_HeadTrimmedExternalXTrim verifies S1M-02: after an
+// out-of-band XTRIM (no publish involved) the retained head is derived from
+// the first entry of the batch alone — there is no first_retained marker to
+// consult — so a sinceOffset below the trimmed head reports
+// GapReason=HeadTrimmed and FirstRetained equals exactly the first returned
+// entry's offset.
+func TestRedisBroker_History_HeadTrimmedExternalXTrim(t *testing.T) {
+	redisCfg := requireCommandBusRedis(t)
+	broker := New(redisCfg).(*redisBroker)
+	t.Cleanup(func() { _ = broker.client.Close() })
+	broker.opts.StreamApproximate = false
+
+	ch := "history-head-trimmed-xtrim"
+	offsets := make([]uint64, 0, 4)
+	for i := 0; i < 4; i++ {
+		offset, err := broker.Publish(ch, &stream.Publication{Payload: []byte{byte('a' + i)}, Kind: stream.PayloadKindBinary})
+		require.NoError(t, err)
+		offsets = append(offsets, offset)
+	}
+	o1 := offsets[0]
+
+	// Trim away everything up to and including offsets[1] without publishing.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	trimmed, err := broker.client.XTrimMaxLen(ctx, broker.opts.StreamPrefix+ch, 2).Result()
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, trimmed, int64(2))
+
+	page, err := broker.History(ch, o1, 0)
+	require.NoError(t, err)
+	pubs := page.Pubs()
+	require.Len(t, pubs, 2, "the last two entries remain after XTRIM")
+	require.True(t, page.Gap, "a sinceOffset below the trimmed head is a gap")
+	require.Equal(t, stream.HistoryGapHeadTrimmed, page.GapReason)
+	require.Equal(t, pubs[0].Offset, page.FirstRetained, "FirstRetained must be the first entry of this batch")
+	require.Greater(t, page.FirstRetained, o1)
+}
+
+// TestRedisBroker_History_NoGapAtHead verifies an untrimmed stream reports no
+// gap with FirstRetained at the stream head (the first batch entry).
+func TestRedisBroker_History_NoGapAtHead(t *testing.T) {
 	redisCfg := requireCommandBusRedis(t)
 	broker := New(redisCfg).(*redisBroker)
 	t.Cleanup(func() { _ = broker.client.Close() })
