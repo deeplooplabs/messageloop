@@ -2,7 +2,7 @@
 
 | 字段 | 值 |
 | --- | --- |
-| 状态 | Draft（待逐行评审；**批准前不动任何代码**。批准后按 §4 PR 计划派发子代理实施，每 PR 配套 `tasks/` 规格 + prompt，主代理逐 PR 验收） |
+| 状态 | Approved（2026-12-27 用户确认「确认，开工」；实施中——igniti I1/I2/I3 已落并打 tag 发布（v0.2.0 系），M1 `d715e4d` / M2 `0df8f3d` / M3 `c124b12` 已落 main，M4 收尾进行中） |
 | 设计依据 | [igniti MIGRATION.md](../../../igniti/docs/MIGRATION.md)（官方 lynx→igniti 映射与桥接边界）、[COVERAGE.md](../../../igniti/docs/COVERAGE.md)（§8 模块落地状态：registry 外部后端与客户端 resolver/picker 未实现）、[CONFIG.md](../../../igniti/docs/CONFIG.md)（逐字段 `env:` tag）；lynx v1.21.0 源码（module cache）；本仓库 2026-12-27 全量盘点（45 文件 / 5 模块 / ~279 调用点 / ~90 env 键） |
 | 依赖 | igniti 本地 clone `~/workspace/deeplooplabs/igniti`（main，无 tag，未被消费过）；M0 前置 = S1M-22 与协议评审文档已落 main（2026-12-27 完成） |
 | 列车 | igniti 2 PR（I1/I2，可并行）+ 发布 tag；messageloop 4 PR（M1 可与 igniti 并行；M2 依赖 I1/I2+tag；M3 依赖 M2；M4 收尾） |
@@ -212,6 +212,10 @@ func run(ctx context.Context) error {
 ### 6.1 shim 技术债（D2 的代价，记录在案）
 
 `internal/log` 复刻了 igniti 刻意不提供的 logger-in-ctx（COVERAGE:95「不提供 logger-in-ctx」）。**后续路线（独立设计，不在本迁移）**：组件构造期注入 `*slog.Logger`（沿用仓库 `Set*` 注入习惯，~15 个构造点）+ 4 处 `client_id` 改 `ignitilog.WithAttrs` + 基础 handler 换 `NewAttrsHandler(StdlibJSON)`（届时日志字段名从 zap 风格变 slog 标准风格，需观测面同步）。在此之前：`ErrorContext` 的 err-as-string 怪癖、`"<nil>"` 噪声、ctx 藏 logger 全部保留。
+
+### 6.1b config 指针 env 的包装层（M3 偏差 1，记录在案）
+
+igniti `contrib/config` 的 `applyEnv` 不支持指针字段（`*int`/`*bool` 叶子报 unsupported kind、指针结构块静默不生效）——而 messageloop 的 `server.broadcast.enabled`、`server.presence_batching` 三键、准入三键全是指针形态。M3 以 `internal/config.Load`（`load.go` tag 驱动 walker：指针叶子/指针块/TLS 多路径别名）承载 env 半（文件半仍走 igniti 引擎，未知键报错语义保留），键数对账 88 = 78 tag 字段 + 2 proxy `os.Getenv` 键，一致性测试双向钉死。**后续路线**：在 igniti `contrib/config` 补指针支持（新 tag 版本，如 v0.2.0），messageloop 删除本地 walker 收敛为裸 igniti Load；TLS 多路径别名属应用侧键表，保留在 messageloop 是终态（框架不认识别名表）。
 
 ### 6.2 其余风险
 
