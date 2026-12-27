@@ -10,6 +10,7 @@
 | [架构评审与深化裁决](2026-10-04-architecture-review-decisions.md) | 已裁决（分批实施中） | 六个 deepening 候选（Takeover / Transport seam / Recover 契约 / Node 切片 / 钳制下沉 / 浅 seam 三修）+ D1-D21 裁决与批次门槛；对 KD-\* 与 authz D\*/G\* 只引用不重裁 |
 | [RPC 一致性 hash 路由与服务注册发现](2026-10-15-rpc-consistent-hash-routing.md) | 已实现 | v1.1：proxy 服务发现型后端 + 按键 Rendezvous 定向（战斗服场景）；lynx v1.19.0 `KeyedPicker`/`RendezvousPicker`；PR-A/B/C 已实现（2026-10-15）；[提案](../proposals/2026-10-15-rpc-consistent-hash-routing.md)已 Accepted |
 | [百万并发连接集群设计](2026-12-26-million-connection-cluster.md) | Accepted（2026-12-26 评审通过，实施中） | 控制面改为节点作用域所有权（稳态无每连接 Redis 写、去掉全量 SCAN）、节点死亡检测 90s→20s 与重连/排空风暴控制、消息面热路径（发布 1 个往返、分片 pub/sub、非阻塞扇出）、单频道万级订阅专项（presence 治理含可选攒批、恢复洪峰算术）、Cell 水平扩展；含裁决、PR 计划与排期、风险回滚、测试矩阵与需确认的语义变化清单 |
+| [协议发布前审查](2026-12-26-protocol-release-review.md) | Draft（待评审） | 对外发布前的协议审查：client / shared / proxy / server v2 五个 proto 与 `docs/protocol.md` 逐条对照实现和两套 SDK；9 项发布阻断、28 项发布前应修、17 项清理、20 处文档勘误；§9 与 Ably、Pusher、PubNub、Centrifugo、Socket.IO、NATS JetStream、MQTT 5、Kafka 做能力覆盖对照（29 项：覆盖 7、优势 4、缺口 10）；含建议的字段号（与集群设计 §3.7 已核对）和 26 条待裁决的决策；只审查，未改生产代码 |
 | [产品 ROADMAP](../../ROADMAP.md) | Approved | v0.2 → v1.0 → v1.x 能力地图与排期摘要 |
 | [PR-01 实现规格](tasks/pr-01-protocol.md) | Accepted | 冻结 v1.0 proto 字段号；[第三方 prompt](tasks/pr-01-prompt.md) |
 | [PR-02 实现规格](tasks/pr-02-channel-policy.md) | Accepted | 频道前缀策略引擎；[第三方 prompt](tasks/pr-02-prompt.md) |
