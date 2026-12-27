@@ -8,9 +8,9 @@
 
 [tools]
 go = "1.26.5"              # go.mod / go.work 的 `go 1.26.5`
-buf = "1.65.0"             # 全家族统一（torchwood / lynx-clean-template 同版本）
-node = "24.19.0"           # 全家族统一（torchwood 同版本）
-golangci-lint = "2.12.2"   # 全家族统一（torchwood / lynx 同版本）
+buf = "1.65.0"             # 全家族统一（与 igniti 家族仓库同版本）
+node = "24.19.0"           # 全家族统一（与 igniti 家族仓库同版本）
+golangci-lint = "2.12.2"   # 全家族统一（与 igniti 家族仓库同版本）
 
 [task_config]
 shell = "sh -o errexit -c"
@@ -19,15 +19,14 @@ shell = "sh -o errexit -c"
 description = "buf generate（protocol/genproto + sdks/ts/src/proto）"
 run = "buf generate"
 
-[tasks."upgrade-lynx"]
-description = "更新 lynx 框架与 contrib 依赖并 tidy"
+[tasks."upgrade-igniti"]
+description = "更新 igniti 框架与 contrib 依赖并 tidy"
 run = [
-  "go get -u github.com/lynxland/x",
-  "go get -u github.com/lynxland/lynx",
-  "go get -u github.com/lynxland/lynx/contrib/zap",
-  "go get -u github.com/lynxland/lynx/contrib/pubsub",
-  "go get -u github.com/lynxland/lynx/contrib/kafka",
-  "go get -u github.com/lynxland/lynx/contrib/schedule",
+  "go get -u github.com/deeplooplabs/igniti",
+  "go get -u github.com/deeplooplabs/igniti/contrib/builtin",
+  "go get -u github.com/deeplooplabs/igniti/contrib/config",
+  "go get -u github.com/deeplooplabs/igniti/contrib/registry",
+  "go get -u github.com/deeplooplabs/igniti/contrib/registry-redis",
   "go mod tidy",
 ]
 

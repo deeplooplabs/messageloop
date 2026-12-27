@@ -1,23 +1,22 @@
 # 配置参考
 
-本文档是 MessageLoop 配置项的逐字段权威参考。所有字段名、类型、默认值与校验规则均对照源码核实（`internal/config/config.go`、`internal/runtime/defaults.go`、`internal/stream/defaults.go`、`cmd/server/main.go`、`cmd/server/runtime.go`、`cmd/server/envconfig.go`、`pkg/redisbroker/options.go`、`internal/proxy/`、`pkg/transport/` 下各传输）。协议与部署层面的说明见[《客户端协议参考》](../protocol.md) 与[《部署指南》](../deployment.md)。
+本文档是 MessageLoop 配置项的逐字段权威参考。所有字段名、类型、默认值与校验规则均对照源码核实（`internal/config/config.go`、`internal/config/load.go`、`internal/runtime/defaults.go`、`internal/stream/defaults.go`、`cmd/server/main.go`、`cmd/server/runtime.go`、`pkg/redisbroker/options.go`、`internal/proxy/`、`pkg/transport/` 下各传输）。协议与部署层面的说明见[《客户端协议参考》](../protocol.md) 与[《部署指南》](../deployment.md)。
 
 ## 概述
 
-服务器通过单个 YAML 文件配置，路径由 `--config` 启动参数指定（默认 `./config.yaml`）。启动流程：
+服务器通过单个 YAML 文件配置，路径由 `--config`（短参 `-c`）启动参数指定。两个与旧版本的行为差异：**省略 `--config` 不再隐式搜索当前目录**——直接以「内置默认值 + 环境变量」启动，要加载文件必须显式给出路径；**未知配置键报错**——YAML 里拼错的键是启动失败，不是静默忽略。启动流程：
 
-1. lynx 框架读取 YAML 并反序列化为 `config.Config`（结构定义见 `internal/config/config.go`）；
+1. igniti `contrib/config` 的 `config.Load` 读取 YAML 并反序列化为 `config.Config`（结构定义见 `internal/config/config.go`），随后 `internal/config` 按 `env:"MESSAGELOOP_..."` tag 应用环境变量覆盖（见下节）；
 2. 调用 `Config.Validate()`，校验失败则启动中止并返回 `invalid config: ...`；
 3. 各组件构造时应用默认值（见下文各节"默认值"）。
 
-### 环境变量覆盖（cmd/server/envconfig.go）
+### 环境变量覆盖（internal/config 的 env tag）
 
-容器部署可以不重打包就改配置：`MESSAGELOOP_` 前缀的环境变量覆盖配置文件中的同名键，映射规则为「前缀 + 点分路径，点换下划线」，如 `broker.redis.addr` → `MESSAGELOOP_BROKER_REDIS_ADDR`，环境变量优先于文件。两类键可用：
+容器部署可以不重打包就改配置：`MESSAGELOOP_` 前缀的环境变量覆盖配置文件中的同名键，映射规则为「前缀 + 点分路径，点换下划线」，如 `broker.redis.addr` → `MESSAGELOOP_BROKER_REDIS_ADDR`，环境变量优先于文件。可见性由 `internal/config` 各字段上的 `env:"MESSAGELOOP_..."` struct tag 决定——**带 tag 的键才可被环境变量覆盖**，tag 本身就是可覆盖键的单一事实来源（`EnvConfigKeys` 清单是它的测试/文档镜像，cmd/server 的一致性测试保证两者不漂移）。可用键面：
 
-- **注册白名单**（`envConfigKeys`）：部署相关的标量键——`server.http.*`、`server.api.*`、`server.heartbeat.*`、`server.rpc_timeout`、`server.require_auth`、`server.namespace`、`server.broadcast.enabled`、`server.presence_batching.max_delay` / `.max_events` / `.max_batch_bytes`（裸键仅在 YAML 播种了该 block 后才会生效——block 本身 config-file only）、`server.shutdown.drain_window`、`server.limits.*`（含准入三键 `max_connections` / `max_pending_connections` / `max_connects_per_second`）、四个传输的 addr/timeout/tls、`proxy.auth_timeout` / `proxy.auth_cache_ttl`、`broker.*`（含 `redis.live_connections`）、`cluster.*`（含 `cell_id` 与全部控制面时长/速率键）。文件里省略这些键时，仅白名单键能凭环境变量出现。
-- **文件内已有键**：`AutomaticEnv` 还会覆盖文件中已出现的任意标量键；字符串数组接受逗号分隔值。
+- **部署相关的标量键**：`server.http.*`、`server.api.*`、`server.heartbeat.*`、`server.rpc_timeout`、`server.require_auth`、`server.namespace`、`server.broadcast.enabled`、`server.presence_batching.max_delay` / `.max_events` / `.max_batch_bytes`（裸键仅在 YAML 播种了该 block 后才会生效——block 本身 config-file only）、`server.shutdown.drain_window`、`server.limits.*`（含准入三键 `max_connections` / `max_pending_connections` / `max_connects_per_second`）、四个传输的 addr/timeout/tls、`proxy.auth_timeout` / `proxy.auth_cache_ttl`、`broker.*`（含 `redis.live_connections`）、`cluster.*`（含 `cell_id` 与全部控制面时长/速率键）。文件里省略这些键时，仅带 tag 的键能凭环境变量出现；字符串数组接受逗号分隔值。
 
-复杂嵌套结构（`server.authorizer.rules`、`proxy` 后端数组、`cluster.cells` 条目列表）不支持环境变量，只能写配置文件；`registry.*` 整段不在白名单，同样只能写配置文件。
+复杂嵌套结构（`server.authorizer.rules`、`proxy` 后端数组、`cluster.cells` 条目列表）不支持环境变量，只能写配置文件；`registry.*` 整段无 env tag，同样只能写配置文件。
 
 ### 改名迁移：Admin API → Server API
 
@@ -43,7 +42,7 @@
 3. **写超时必须为正**：四个传输的 `write_timeout` 显式配置 `<= 0` 一律拒绝（省略字段则用默认值；0 会让一个卡住的对端无限拖住投递）。
 4. **心跳取值约束**：`idle_timeout` / `ping_interval` / `ping_timeout` 非 0 值必须 ≥1s；`ping_timeout` 显式 `"0s"` 仅在 `ping_interval > 0` 时被拒绝。`idle_timeout < ping_interval + ping_timeout` 时打印警告（探测窗口大于空闲超时，配置可疑但不阻断启动）。
 5. **准入键下限**（S1M-14）：`server.limits.max_connections` 显式值必须 ≥ 0（0 = 不限）；`max_pending_connections` / `max_connects_per_second` 是 pointer 键——**省略与显式 0 语义不同**：省略取活跃默认（5000 / 1000），显式值必须 ≥ 0 且 0 = 不限（三个准入键共用同一 0 语义）。
-6. **排空窗口约束**（S1M-15）：`server.shutdown.drain_window` 非空时必须是合法 duration 且 > 0（省略取默认 10s）；并要求 `drain_window + 10s ≤ 30s`（`ProcessShutdownBudget`，与 cmd/server 传给 lynx 的关闭预算同源）——排空一旦开始就不允许被进程的终止宽限期中途截断。
+6. **排空窗口约束**（S1M-15）：`server.shutdown.drain_window` 非空时必须是合法 duration 且 > 0（省略取默认 10s）；并要求 `drain_window + 10s ≤ 30s`（`ProcessShutdownBudget`，与 cmd/server 传给 igniti 的 drain 函数预算 `WithDrainFuncTimeout` 同源）——排空一旦开始就不允许被进程的终止宽限期中途截断。它是进程三段关停预算的第一段（drain 函数 30s / Shutdown 10s / Close 5s，端到端 worst case 45s，现实路径不变）；部署侧 termination grace 建议 ≥ 45s。
 7. **TLS 证书/密钥成对**：以下五处的 `cert_file` 与 `key_file` 必须同时设置或同时为空：`server.api.tls`、`transport.websocket.tls`、`transport.grpc.tls`、`transport.quic.tls`、`transport.kcp.tls`。
 8. **Server API 鉴权**（`validateAPIAuth`）：`server.api.addr` 非空时必须至少配置一种凭证路径——`auth_tokens`、`proxy[].api_auth: true` 指派或 `allow_insecure: true`，否则 Validate 失败；每把 `auth_tokens` ≥ 20 字符；`auth_cache_ttl` 非空时必须是合法且为正的 Go duration；`proxy[].api_auth` 至多一个条目可指派且该条目必须带 `name`（G3）；`allow_insecure` 只允许搭配回环 `server.api.addr`（G5，非 loopback 即 Validate 错误）；`server.http.addr` 非 loopback 时必须配置 `server.http.auth_token`（admin HTTP 同规则对齐）。
 9. **broker 校验**：`broker.type` 必须为 `memory` 或 `redis`（空等价于 `memory`）；为 `redis` 时 `broker.redis.addr` 必填；`broker.redis.consumer_group` 非空直接拒绝（字段声明但未实现）；`broker.redis.stream_approximate` 非 true（含显式 false 与省略）直接拒绝（只实现了近似截断，必须显式确认）；`broker.redis.live_connections` 显式值必须在 1–64（0 取默认 4，S1M-16）。
@@ -70,7 +69,7 @@
 | `DefaultMaxMessageSize` | 64 KB | internal/runtime/defaults.go | `limits.max_message_size` 为 0 时生效 |
 | `DefaultHeartbeatIdleTimeout` | 300s | internal/runtime/defaults.go | `heartbeat.idle_timeout` 为空或解析失败时回退 |
 | `MaxRecoveredPublications` | 1000 | internal/runtime/defaults.go | 连接时历史恢复的最大投递条数 |
-| `DefaultShutdownTimeout` | 10s | internal/runtime/defaults.go | 优雅关闭时排空连接的上限（进程级整体关闭由 lynx 的 30s 兜底） |
+| `DefaultShutdownTimeout` | 10s | internal/runtime/defaults.go | 优雅关闭时排空连接的上限（三段关停预算的第二段：drain 函数 30s + Shutdown 10s + Close 5s，端到端 worst case 45s） |
 | `DefaultHistoryLimit` | 1000 | internal/stream/defaults.go | `History` 未指定 limit 时的返回条数上限 |
 | `MaxPresenceSnapshotClients` | 256 | internal/occupancy/defaults.go | presence 快照 clients 条数全局默认 |
 | `DefaultRPCTimeout` | 30s | internal/proxy/proxy.go | `server.rpc_timeout` 与 `proxy[].timeout` 的默认 |
@@ -181,7 +180,7 @@ server:
 | `server.require_auth` | bool | `false` | 拒绝空 token 的连接。开启后：连接未携带 token 直接拒绝（`AUTH_REQUIRED`）；携带 token 但没有匹配 `$authenticate` 路由的代理时同样拒绝——非空 token 不得绕过认证。实际认证总是由代理后端完成，见 [proxy 节](#proxy-节) |
 | `server.presence.cluster_emit` | — | **键已删除** | 写进 YAML（无论 true/false）都会让 `Validate()` 失败。Occupancy 跨节点统一走 LiveBus 精确频道 + Interest 编译（见[《分布式集群指南》](04-cluster.md)） |
 | `server.broadcast` | 对象（pointer） | **整块省略 = 默认开** | 广播攒批（S1M-18）。**nil 块 = 以文档默认值构造 batcher（默认开）**；唯一关闭方式是显式 `enabled: false`（batcher 不构造、每条发布立即逐订阅者扇出，其余键照常解析、bounds 门跳过——键退化为惰性文档值）。开启时本地订阅数 ≥ `min_subscribers` 的频道把窗口内的发布合帧（详见 README「Broadcast Batching」与 internal/runtime/broadcast_batcher.go） |
-| `server.broadcast.enabled` | bool（pointer） | nil = 开 | 攒批总开关（S1M-18）。nil（省略）保持默认开；显式 `false` 关闭（此时其余键 inert）；省略 ≠ 显式 false。环境变量白名单含此键 |
+| `server.broadcast.enabled` | bool（pointer） | nil = 开 | 攒批总开关（S1M-18）。nil（省略）保持默认开；显式 `false` 关闭（此时其余键 inert）；省略 ≠ 显式 false。此键带 env tag（环境变量可覆盖） |
 | `server.broadcast.max_delay` | duration | `8ms` | 攒批窗口：缓冲中的发布至多等这么久即刷批。显式值必须在 (0, 500ms] |
 | `server.broadcast.max_messages` | int | `32` | 单批发布条数上限；显式值必须 ≥ 2 |
 | `server.broadcast.max_batch_bytes` | int | `16384`（16 KiB） | 单批累计原始负载字节预算；显式值必须 ≥ 1KiB。单条超过预算的发布绕过缓冲（先清空在途批再立即发送，保序）。Validate 帧膨胀门：`2 × max_batch_bytes ≤ 有效 max_message_size`（攒批开启时，校验规则 15） |
@@ -191,7 +190,7 @@ server:
 | `server.presence_batching.max_delay` | duration | `100ms` | 攒批窗口。显式值必须在 (0, 1s]（比 broadcast 的 500ms 上限宽——窗口倒数即每订阅者帧率上限） |
 | `server.presence_batching.max_events` | int | `64` | 单批事件数上限；显式值必须 ≥ 2 |
 | `server.presence_batching.max_batch_bytes` | int | `16384`（16 KiB） | 单批累计事件字节预算；显式值必须 ≥ 1KiB。单条超预算事件绕过缓冲逐帧发送。Validate 帧膨胀门同 broadcast（块存在时恒生效，校验规则 16）。闲置 accumulator 回收固定 30s，**不是配置键** |
-| `server.shutdown.drain_window` | duration | `10s` | SIGTERM 排空窗口（S1M-15）：既是每会话 `Redirect{DRAIN}` 的 `retry_after` 取值上界（每会话在 [0, drain_window) 内均匀取值），也是等待连接自行关闭的时长（其后 +5s 关停宽限再兜底 `DrainAll(3516)`）。显式值必须 > 0 且满足 `drain_window + 10s ≤ 30s`（进程关闭预算 `ProcessShutdownBudget`，校验规则 6——排空不会被终止宽限期中途截断）。四步排空语义见[《部署指南》](../deployment.md#graceful-shutdown) |
+| `server.shutdown.drain_window` | duration | `10s` | SIGTERM 排空窗口（S1M-15）：既是每会话 `Redirect{DRAIN}` 的 `retry_after` 取值上界（每会话在 [0, drain_window) 内均匀取值），也是等待连接自行关闭的时长（其后 +5s 关停宽限再兜底 `DrainAll(3516)`）。显式值必须 > 0 且满足 `drain_window + 10s ≤ 30s`（进程三段关停预算的第一段 `ProcessShutdownBudget`（30s，igniti `WithDrainFuncTimeout`），校验规则 6——排空不会被终止宽限期中途截断；三段总预算 worst case 45s，部署侧 grace 建议 ≥ 45s）。四步排空语义见[《部署指南》](../deployment.md#graceful-shutdown) |
 
 ### Authorizer 求值语义
 
@@ -472,7 +471,7 @@ cluster:
 | `cluster.takeover_timeout` | duration | `2s`（命令总线默认） | takeover 命令族的命令总线预算（S1M-14）：注入命令总线的 per-type 预算表（takeover / reactivate-lease 族专属）——死 owner 的接管在该预算内快速失败，而不是吊满通用命令超时。显式值必须 > 0；其他命令类型仍走通用默认 5s |
 | `cluster.max_concurrent_resumes` | int | `2000` | 每节点恢复并发上限（S1M-14）：覆盖「resume 租约读 → 订阅恢复完成」全程。超限恢复在任何集群状态被触碰之前以 `Redirect{SERVER_BUSY}` + 3515 拒绝。显式值必须 ≥ 0；**0 应用默认**（不是不限） |
 | `cluster.resume_replay_rate` | int | `50000` | 节点级共享回放预算（条/秒，S1M-14）：全部历史回放共享一个速率池，拿不到预算的回放在自己已持有的 resume 槽位内阻塞等待。显式值必须 ≥ 0；**0 应用默认** |
-| `cluster.cell_id` | string | `default` | 本进程的 Cell 标识（S1M-19）：`Connected.cell_id` 无条件回带给客户端（resume 时客户端原样回带到 `Connect.cell_id`），并与 `cells` 表比对。省略或空白即 `DefaultCellID`（`"default"`）。环境变量白名单含此键 |
+| `cluster.cell_id` | string | `default` | 本进程的 Cell 标识（S1M-19）：`Connected.cell_id` 无条件回带给客户端（resume 时客户端原样回带到 `Connect.cell_id`），并与 `cells` 表比对。省略或空白即 `DefaultCellID`（`"default"`）。此键带 env tag（环境变量可覆盖） |
 | `cluster.cells` | 对象列表 | 空（路由关闭） | Cell 路由表（S1M-19）：每条 `{cell_id, namespaces: [glob], endpoints: {websocket, grpc, quic, kcp}}`。glob 方言：`*` 全匹配、`前缀*` 字面前缀（前缀限 `[a-z0-9-]` 且不以 `-` 开头）、其余按精确标识符匹配——`**`/内嵌星在启动即拒。Validate（校验规则 13）：`cell_id` 必填且全表唯一、每条目 `namespaces` 至少一个、endpoints 非空时须 `host:port`、**跨条目 glob 两两重叠即拒绝**（「一个命名空间恰好属于一个 Cell」不变量）。空表 = 两条路由检查点全部直通（回滚不变量）；**表里没有本 `cell_id` 条目是启动 WARNING 不是拒绝**（`warnCellRoutingConfig`，跨进程一致性不可校验）。结构体列表不支持环境变量（config-file only）。部署样例见[《部署指南》](../deployment.md#multi-node-cluster) |
 | `cluster.hmac_key` | string | 未设置 | 内联 HMAC-SHA256 命令总线密钥，至少 32 字节；与 `hmac_key_file` 二选一 |
 | `cluster.hmac_key_file` | string | 未设置 | 密钥文件路径；文件尾单个换行（LF 或 CRLF）会被裁剪 |
@@ -521,14 +520,14 @@ registry:
 | `registry.redis.dial_timeout` | string | 继承 `broker.redis.dial_timeout` | 建立连接超时。非空必须是合法 Go duration——**与 `broker.redis` 自身不同，这里校验而非静默忽略**，且校验发生在继承之后（从 `broker.redis` 继承来的非法值同样拒绝启动） |
 | `registry.redis.read_timeout` | string | 继承 `broker.redis.read_timeout` | 读操作超时。校验规则同上 |
 | `registry.redis.write_timeout` | string | 继承 `broker.redis.write_timeout` | 写操作超时。校验规则同上 |
-| `registry.redis.key_prefix` | string | `ml:registry/`（`DefaultRegistryKeyPrefix`） | 实例键（`instance/{service}/{id}`）、服务索引（`service/{service}`）与事件频道（`events/{service}`）的前缀；空值由 `Validate()` 回填默认。注册方必须使用相同前缀（lynx Registrar 的 `WithKeyPrefix` 或直写键布局，见[《Server API 参考》](03-server-api.md)「Proxy 后端(服务发现)」） |
+| `registry.redis.key_prefix` | string | `ml:registry/`（`DefaultRegistryKeyPrefix`） | 实例键（`instance/{service}/{id}`）、服务索引（`service/{service}`）与事件频道（`events/{service}`）的前缀；空值由 `Validate()` 回填默认。注册方必须使用相同前缀（igniti `registry-redis` 后端的 `WithKeyPrefix`，或直写键布局，见[《Server API 参考》](03-server-api.md)「Proxy 后端(服务发现)」） |
 
 补充事实：
 
 - **继承的精确语义**：`validateRegistry`（internal/config/config.go，位于 broker 校验之后、cluster 校验之前）逐字段比较，标量零值（`""` / `0`）视为「未设置」并取 `broker.redis` 对应字段的**配置值**——是 YAML 里写了什么，不是 broker 的生效默认。继承结果就地回填进配置，cmd/server 装配（`newRegistryResolver`）直接消费解析后的值。
 - `registry.redis` 的字段集比 `broker.redis` 小：没有 `max_retries` / `live_connections` / `stream_max_length` / `stream_approximate` / `history_ttl` / `consumer_group`（发现栈不写 Stream、不参与历史、不挂 live-bus）。
 - registry 恒使用独立 `*redis.Client`：注册轮询与事件订阅不与 broker 数据面抢连接池。
-- `registry.*` 各键不在环境变量白名单（见[环境变量覆盖](#环境变量覆盖cmdserverenvconfiggo)），只能写配置文件。
+- `registry.*` 各键无 env tag（见[环境变量覆盖](#环境变量覆盖internalconfig-的-env-tag)），只能写配置文件。
 - 实例注册契约（心跳 TTL、健康语义）与 `messageloop_proxy_service_*` 指标见[《Server API 参考》](03-server-api.md)与[《可观测性指南》](05-observability.md)。
 
 ## proxy 节

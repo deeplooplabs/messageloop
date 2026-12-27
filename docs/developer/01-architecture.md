@@ -300,7 +300,7 @@ type Transport interface {
 
 ### 4.2 WebSocket（pkg/transport/ws/）
 
-- `server.go`：`lynx.Service` 实现，挂载 `/ws` 路径（默认 `:9080`），支持 TLS 与 `ReadHeaderTimeout`（10s）。
+- `server.go`：`Run`/`Shutdown` 组成 `igniti.Unit` 兼容对（无需 import 框架），挂载 `/ws` 路径（默认 `:9080`），支持 TLS 与 `ReadHeaderTimeout`（10s）。
 - `handler.go`：升级后按子协议协商编码（见 §4.5），`NewClient(..., WithProtocol("ws"))` 创建会话；读循环解码 `InboundMessage` 后交给 `Session.HandleMessage`；`SetReadLimit` 施加压缩线上字节的消息大小上限，启用 permessage-deflate 时解压输出另有同额度的解压上限（防解压炸弹）。读超时规则：心跳完全禁用（idle 与 ping_interval 均为 0）时取 60s 或显式配置；否则以 `max(2 × idle_timeout, 3 × ping_interval, 10s)` 为下限，显式配置只能放大。每次成功读消息后重置截止时间。
 - `transport.go`：`writeMu` 串行化写入；关闭时发送 WebSocket close 帧（`Disconnect.Code` 直接作为 close code，code 0 回退为 1000）并等待对端确认。
 
@@ -540,8 +540,8 @@ Occupancy 事件不是 Publication（走 broker 的实时 `occupancy` 消息类�
 | internal/cluster/ | 集群控制面契约（`contracts.go`、`state.go`、`epoch.go`、`user_index.go`）与子包 `hmac/`、`sim/` |
 | internal/serverapi/ | Server API gRPC API：`admin_server.go`、`api_handler.go`、`auth.go`（认证链：三凭证路径 + 缓存/去重/熔断）、`scope.go`（授权 scope 层：能力表 + 请求遍历改写） |
 | internal/metrics/ | Prometheus 指标定义（`metrics.go`） |
-| cmd/server/ | 可执行入口：`main.go`（装配与监听器）、`runtime.go`（gRPC 预绑定与启动顺序）、`envconfig.go`（`MESSAGELOOP_*` 环境变量覆盖） |
-| internal/config/ | 配置结构（`config.go`）与校验 |
+| cmd/server/ | 可执行入口：`main.go`（装配、`igniti.Run` 与关停预算）、`runtime.go`（Unit 装配、gRPC 预绑定与启动顺序） |
+| internal/config/ | 配置结构（`config.go`）、校验与环境变量覆盖（`load.go`，按 `env:"MESSAGELOOP_..."` tag） |
 | protocol/ | 独立 Go 模块：marshaler 实现（`marshaler.go`）、流帧与 ALPN 常量（`streamframe.go`）、生成的 protobuf 代码（`protocol/genproto/`）与 proxyserver 后端框架 |
 | proto/ | buf module 根；protobuf 源定义在 `proto/messageloop/`（client/、server/、shared/、proxy/ 四域，目录镜像 `messageloop.*` 包命名空间） |
 | pkg/transport/ws/ | WebSocket 传输：`server.go`、`handler.go`、`transport.go` |

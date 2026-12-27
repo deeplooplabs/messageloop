@@ -7,8 +7,9 @@
 #   broker.redis.addr                 -> MESSAGELOOP_BROKER_REDIS_ADDR
 #   transport.websocket.write_timeout -> MESSAGELOOP_TRANSPORT_WEBSOCKET_WRITE_TIMEOUT
 #
-# The full overridable key list lives in cmd/server/envconfig.go; string
-# slices (transport.websocket.allowed_origins) take comma-separated values.
+# The full overridable key list lives in internal/config (env:"MESSAGELOOP_..."
+# struct tags, mirrored by the EnvConfigKeys manifest); string slices
+# (transport.websocket.allowed_origins) take comma-separated values.
 # Complex nested structures (authorizer rules, proxy backends) are
 # config-file-only: mount a custom YAML and start the container with
 # ["--config", "/path/to/your.yaml"].

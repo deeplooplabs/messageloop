@@ -47,7 +47,7 @@
   - Use `testify/assert` for assertions.
   - Use table-driven tests for multiple cases.
   - Place tests in `*_test.go` files within the same package.
-- **Configuration**: Use `lynx` framework options pattern and `config` package structs.
+- **Configuration**: Use strongly-typed `config.Load` structs with `env:"MESSAGELOOP_..."` tags; components are `igniti` Units, shutdown work goes through `WithDrain`/closers.
 
 ## gRPC Package Structure
 

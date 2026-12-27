@@ -67,7 +67,7 @@ import (
     sharedv2 "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/shared/v2"
     clientpb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2"
     "github.com/deeplooplabs/messageloop/proxy"
-    "github.com/lynxland/x/log"
+    "github.com/deeplooplabs/messageloop/internal/log"
     "github.com/samber/lo"
     "google.golang.org/protobuf/proto"
 )

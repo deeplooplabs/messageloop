@@ -51,7 +51,7 @@ cd sdks/ts && npm install && npm run build && npm test
 
 ### Other mise commands
 ```bash
-mise run upgrade-lynx                        # Update lynx framework and contrib deps
+mise run upgrade-igniti                      # Update igniti framework and contrib deps
 mise run release-tag -- v0.2.0 "release v0.2.0"  # Tag and push a release (env: VERSION / COMMENT)
 mise run release-all -- v0.2.0 "release v0.2.0"  # Tag root + shared + sdks/go
 mise run release-sdk-ts                      # Build and publish TypeScript SDK to npm
@@ -144,7 +144,7 @@ The system abstracts connection handling via the **Transport** interface (`inter
 
 **WebSocket** (`pkg/transport/ws/`) - HTTP-upgraded WebSocket connections:
 - Handler detects encoding from WebSocket subprotocol (`messageloop`, `messageloop+json`, `messageloop+proto`)
-- Integrates with `lynx` framework for lifecycle management
+- Managed as an `igniti` Unit (Run/Shutdown) for lifecycle
 
 **QUIC** (`pkg/transport/quic/`) - Optional UDP/QUIC client listener:
 - One QUIC connection per client, one bidirectional stream
@@ -198,7 +198,7 @@ Typed `Disconnect` errors (`internal/wire/disconnect.go`) signal intentional con
 - `internal/runtime/` - Node coordinator, Cluster facade, recover, health, subscription saga, Sim hooks, session Runtime adapter
 - `internal/session/` - Session Plane: Session, Hub, Transport, Heartbeat, Runtime seam
 - `internal/survey/` - Survey leaf types (orchestration stays on Node)
-- `cmd/server/` - Server entry point using `lynx` framework
+- `cmd/server/` - Server entry point: plain `main` + `igniti.Run`
 - `internal/config/` - Configuration structures
 - `protocol/` - Separate Go module (`github.com/deeplooplabs/messageloop/protocol`) with wire marshalers, generated protobuf Go code, and the proxyserver backend framework
 - `proto/messageloop/` - Protobuf definitions (source)
