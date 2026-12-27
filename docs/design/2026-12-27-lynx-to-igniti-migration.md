@@ -2,7 +2,7 @@
 
 | 字段 | 值 |
 | --- | --- |
-| 状态 | Approved（2026-12-27 用户确认「确认，开工」；实施中——igniti I1/I2/I3 已落并打 tag 发布（v0.2.0 系），M1 `d715e4d` / M2 `0df8f3d` / M3 `c124b12` 已落 main，M4 收尾进行中） |
+| 状态 | 已实现（2026-12-27 当日完成：igniti I1/I2/I3 已打 tag 发布（v0.2.0 系），messageloop M1 `d715e4d` / M2 `0df8f3d` / M3 `c124b12` / M4 `dd0f855` 已落 main；终验全绿、全仓 lynxland 零残留。遗留两笔在档技术债 §6.1/§6.1b 与若干观察项见 M4 报告） |
 | 设计依据 | [igniti MIGRATION.md](../../../igniti/docs/MIGRATION.md)（官方 lynx→igniti 映射与桥接边界）、[COVERAGE.md](../../../igniti/docs/COVERAGE.md)（§8 模块落地状态：registry 外部后端与客户端 resolver/picker 未实现）、[CONFIG.md](../../../igniti/docs/CONFIG.md)（逐字段 `env:` tag）；lynx v1.21.0 源码（module cache）；本仓库 2026-12-27 全量盘点（45 文件 / 5 模块 / ~279 调用点 / ~90 env 键） |
 | 依赖 | igniti 本地 clone `~/workspace/deeplooplabs/igniti`（main，无 tag，未被消费过）；M0 前置 = S1M-22 与协议评审文档已落 main（2026-12-27 完成） |
 | 列车 | igniti 2 PR（I1/I2，可并行）+ 发布 tag；messageloop 4 PR（M1 可与 igniti 并行；M2 依赖 I1/I2+tag；M3 依赖 M2；M4 收尾） |
