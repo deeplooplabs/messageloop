@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lynxland/lynx/contrib/registry"
-	registryredis "github.com/lynxland/lynx/contrib/registry-redis"
+	"github.com/deeplooplabs/igniti/contrib/registry"
+	registryredis "github.com/deeplooplabs/igniti/contrib/registry-redis"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/redis/go-redis/v9"
@@ -68,7 +68,7 @@ func TestServiceProxyRedis_ConsistentHashLifecycle(t *testing.T) {
 		for _, id := range live {
 			snapshot = append(snapshot, registry.Instance{
 				Name: service, ID: id, Status: registry.StatusPassing,
-				Endpoints: []registry.Endpoint{{Protocol: registry.ProtocolGRPC, Address: "127.0.0.1:1"}},
+				Endpoints: []registry.Endpoint{{Protocol: registry.ProtocolGRPC, Addr: "127.0.0.1:1"}},
 			})
 		}
 		pick := registry.RendezvousPicker()
@@ -137,7 +137,7 @@ func TestServiceProxyRedis_ConsistentHashLifecycle(t *testing.T) {
 
 	// --- Phase 3: drain one instance; its keys drift, others stay put. ---
 	victim := owners3[keys[0]] // owns keys, hence holds a pooled connection
-	require.NoError(t, disc.Deregister(context.Background(), service, victim))
+	require.NoError(t, disc.Deregister(context.Background(), registry.Instance{Name: service, ID: victim}))
 	waitForSnapshot(t, p, 3)
 
 	liveAfterDrain := make([]string, 0, 3)
@@ -174,7 +174,7 @@ func TestServiceProxyRedis_ConsistentHashLifecycle(t *testing.T) {
 
 	// --- Phase 4: empty fleet; fail-fast with the sentinel + counter. ---
 	for _, id := range liveAfterDrain {
-		require.NoError(t, disc.Deregister(context.Background(), service, id))
+		require.NoError(t, disc.Deregister(context.Background(), registry.Instance{Name: service, ID: id}))
 	}
 	waitForEmptySnapshot(t, p)
 	// waitForEmptySnapshot's own probe already observed the empty snapshot
@@ -321,7 +321,7 @@ func TestServiceProxyRedis_MetadataFallbackCounter(t *testing.T) {
 // (skip locally, hard-fail when MESSAGELOOP_TEST_REDIS_REQUIRED is set),
 // then flush before and after. The TTL is raised to a minute to stand in for
 // the heartbeat loop the test does not run — instances are written once via
-// Register (the same SET EX + SADD + PUBLISH pipeline the lynx Registrar
+// Register (the same SET EX + SADD + PUBLISH pipeline the igniti Registrar
 // issues) and must outlive the scenario.
 func newRedisRegistryBackend(t *testing.T) (*redis.Client, *registryredis.Client) {
 	t.Helper()
@@ -387,7 +387,8 @@ func redisBackendOnSameServer(t *testing.T, template *redis.Client) *registryred
 // redis client are owned by the backend helpers).
 func newRedisServiceProxy(t *testing.T, disc *registryredis.Client, cfg *ProxyConfig) *ServiceProxy {
 	t.Helper()
-	resolver := registry.NewResolver(disc)
+	resolver, err := registry.NewResolver(disc)
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = resolver.Close() })
 	if cfg.GRPC == nil {
 		cfg.GRPC = &GRPCProxyConfig{Insecure: true}

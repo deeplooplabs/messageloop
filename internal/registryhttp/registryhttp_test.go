@@ -11,12 +11,14 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/lynxland/lynx/contrib/registry"
+	"github.com/deeplooplabs/igniti/contrib/registry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// fakeDirectory is an in-memory Registry+Discovery for handler tests.
+// fakeDirectory is an in-memory Backend+Discovery for handler tests, shaped
+// after the igniti contracts (Backend carries the whole Instance; Discovery
+// List has no filter — filtering is the caller's job).
 type fakeDirectory struct {
 	mu      sync.Mutex
 	entries map[string]map[string]registry.Instance // service -> id -> instance
@@ -47,45 +49,41 @@ func (f *fakeDirectory) Register(_ context.Context, inst registry.Instance) erro
 	return nil
 }
 
-func (f *fakeDirectory) Deregister(_ context.Context, serviceName, instanceID string) error {
+func (f *fakeDirectory) Deregister(_ context.Context, inst registry.Instance) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.deregisterErr != nil {
 		return f.deregisterErr
 	}
-	delete(f.entries[serviceName], instanceID)
+	delete(f.entries[inst.Name], inst.ID)
 	return nil
 }
 
-func (f *fakeDirectory) Heartbeat(_ context.Context, serviceName, instanceID string) error {
+func (f *fakeDirectory) Heartbeat(_ context.Context, inst registry.Instance) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.heartbeatErr != nil {
 		return f.heartbeatErr
 	}
-	if f.hbNotFoundIDs[serviceName+"/"+instanceID] || f.entries[serviceName][instanceID].ID == "" {
+	if f.hbNotFoundIDs[inst.Name+"/"+inst.ID] || f.entries[inst.Name][inst.ID].ID == "" {
 		return registry.ErrNotRegistered
 	}
 	return nil
 }
 
-func (f *fakeDirectory) GetService(_ context.Context, name string, filter registry.Filter) ([]registry.Instance, error) {
+func (f *fakeDirectory) List(_ context.Context, name string) ([]registry.Instance, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var out []registry.Instance
+	out := make([]registry.Instance, 0, len(f.entries[name]))
 	for _, inst := range f.entries[name] {
-		if registry.MatchFilter(filter, inst) {
-			out = append(out, inst)
-		}
+		out = append(out, inst)
 	}
 	return out, nil
 }
 
-func (f *fakeDirectory) Watch(_ context.Context, _ string, _ registry.Filter) (registry.Watcher, error) {
+func (f *fakeDirectory) Watch(_ context.Context, _ string) (registry.Watcher, error) {
 	return nil, errors.New("watch not implemented in fake")
 }
-
-func (f *fakeDirectory) Close() error { return nil }
 
 func newTestServer(t *testing.T) (*httptest.Server, *fakeDirectory) {
 	t.Helper()
@@ -131,18 +129,25 @@ func TestRegisterAndList(t *testing.T) {
 	inst := got.Instances[0]
 	assert.Equal(t, "i-1", inst.ID)
 	assert.Equal(t, "10.0.0.7:9001", inst.Address)
-	assert.Equal(t, "v1.2.0", inst.Version)
-	assert.Equal(t, []string{"canary"}, inst.Tags)
+	assert.Equal(t, registry.StatusPassing, inst.Status)
 	assert.Equal(t, map[string]string{"rack": "r1"}, inst.Meta)
+	// version/tags remain accepted register wire fields but are no longer
+	// persisted — the igniti Instance model carries neither.
+	assert.NotContains(t, body, `"version"`)
+	assert.NotContains(t, body, `"tags"`)
+	require.Len(t, inst.Endpoints, 1)
+	assert.Equal(t, registry.ProtocolGRPC, inst.Endpoints[0].Protocol)
+	assert.Equal(t, "10.0.0.7:9001", inst.Endpoints[0].Addr)
 
 	// Stored shape: the directory entry the Resolver will consume.
 	f.mu.Lock()
 	stored := f.entries["acme-battle"]["i-1"]
 	f.mu.Unlock()
 	assert.Equal(t, registry.StatusPassing, stored.Status)
+	assert.Equal(t, map[string]string{"rack": "r1"}, stored.Metadata)
 	require.Len(t, stored.Endpoints, 1)
 	assert.Equal(t, registry.ProtocolGRPC, stored.Endpoints[0].Protocol)
-	assert.Equal(t, "10.0.0.7:9001", stored.Endpoints[0].Address)
+	assert.Equal(t, "10.0.0.7:9001", stored.Endpoints[0].Addr)
 }
 
 func TestRegisterValidation(t *testing.T) {

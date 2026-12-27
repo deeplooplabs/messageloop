@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/deeplooplabs/igniti/contrib/registry"
+	registryredis "github.com/deeplooplabs/igniti/contrib/registry-redis"
 	"github.com/lynxland/lynx"
-	"github.com/lynxland/lynx/contrib/registry"
-	"github.com/lynxland/lynx/contrib/registry-redis"
 	"github.com/lynxland/lynx/contrib/zap"
 	lynxhttp "github.com/lynxland/lynx/server/http"
 	"github.com/prometheus/client_golang/prometheus"
@@ -480,7 +480,16 @@ func newRegistryResolver(cfg *config.Config) (*registry.Resolver, *registryredis
 		})
 	}
 	disc := registryredis.New(client, registryredis.WithKeyPrefix(rcfg.KeyPrefix))
-	return registry.NewResolver(disc), disc, client, nil
+	// igniti NewResolver reports construction errors (nil discovery, illegal
+	// options); on failure the layers built here are torn down before the
+	// caller ever sees the error.
+	resolver, err := registry.NewResolver(disc)
+	if err != nil {
+		_ = disc.Close()
+		_ = client.Close()
+		return nil, nil, nil, fmt.Errorf("build registry resolver: %w", err)
+	}
+	return resolver, disc, client, nil
 }
 
 // setupProxy configures and registers backend proxy routes on node from the

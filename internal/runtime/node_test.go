@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lynxland/lynx/contrib/registry"
+	"github.com/deeplooplabs/igniti/contrib/registry"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -603,7 +603,8 @@ func TestNode_SetupProxy_Service(t *testing.T) {
 	// the optional-interface propagation must reach the ServiceProxy (v1.1
 	// design §4.6).
 	mem := registry.NewMemory()
-	resolver := registry.NewResolver(mem)
+	resolver, err := registry.NewResolver(mem)
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = resolver.Close() })
 
 	node = NewNode(nil)

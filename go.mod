@@ -7,14 +7,14 @@ replace github.com/deeplooplabs/messageloop/protocol => ./protocol
 replace github.com/deeplooplabs/messageloop/sdks/go => ./sdks/go
 
 require (
+	github.com/deeplooplabs/igniti/contrib/registry v0.2.0
+	github.com/deeplooplabs/igniti/contrib/registry-redis v0.1.0
 	github.com/deeplooplabs/messageloop/protocol v1.0.0-rc.3
 	github.com/deeplooplabs/messageloop/sdks/go v0.0.0-00010101000000-000000000000
 	github.com/gobwas/glob v1.1.0
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.3
 	github.com/lynxland/lynx v1.21.0
-	github.com/lynxland/lynx/contrib/registry v1.21.0
-	github.com/lynxland/lynx/contrib/registry-redis v1.21.0
 	github.com/lynxland/lynx/contrib/zap v1.21.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
@@ -35,6 +35,7 @@ require (
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
+	github.com/deeplooplabs/igniti/contrib/clock v0.1.0 // indirect
 	github.com/emmansun/gmsm v0.45.3 // indirect
 	github.com/felixge/httpsnoop v1.1.0 // indirect
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
@@ -58,7 +59,6 @@ require (
 	github.com/spf13/cast v1.10.0 // indirect
 	github.com/subosito/gotenv v1.6.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
-	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.70.0 // indirect
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.70.0 // indirect
 	go.opentelemetry.io/otel v1.45.0 // indirect
 	go.opentelemetry.io/otel/metric v1.45.0 // indirect

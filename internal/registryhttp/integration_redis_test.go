@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lynxland/lynx/contrib/registry"
-	registryredis "github.com/lynxland/lynx/contrib/registry-redis"
+	"github.com/deeplooplabs/igniti/contrib/registry"
+	registryredis "github.com/deeplooplabs/igniti/contrib/registry-redis"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -52,19 +52,22 @@ func TestClosedLoopWithRedis(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	resolver := registry.NewResolver(disc)
+	resolver, err := registry.NewResolver(disc)
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = resolver.Close() })
 
 	// The routing view sees the instance with its grpc endpoint; the first
-	// Get fills the snapshot synchronously.
+	// Get fills the snapshot synchronously. The registrant's version/tags
+	// have no igniti Instance counterpart and are not persisted; the
+	// directory's StatusPassing marking survives the real round-trip.
 	instances, err := resolver.GetAll(ctx, "e2e-battle", registry.Filter{Protocol: registry.ProtocolGRPC})
 	require.NoError(t, err)
 	require.Len(t, instances, 1)
 	assert.Equal(t, "i-1", instances[0].ID)
-	assert.Equal(t, "v9", instances[0].Version)
+	assert.Equal(t, registry.StatusPassing, instances[0].Status)
 	ep, err := registry.EndpointOf(instances[0], registry.ProtocolGRPC)
 	require.NoError(t, err)
-	assert.Equal(t, "127.0.0.1:9001", ep.Address)
+	assert.Equal(t, "127.0.0.1:9001", ep.Addr)
 
 	// Heartbeats must carry the entry past a full TTL.
 	time.Sleep(1500 * time.Millisecond)

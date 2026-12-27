@@ -10,6 +10,12 @@ github.com/cenkalti/backoff/v5 v5.0.3 h1:ZN+IMa753KfX5hd8vVaMixjnqRZ3y8CuJKRKj1x
 github.com/cenkalti/backoff/v5 v5.0.3/go.mod h1:rkhZdG3JZukswDf7f0cwqPNk4K0sa+F97BxZthm/crw=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
 github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
+github.com/deeplooplabs/igniti/contrib/clock v0.1.0 h1:fd69Pjxl5ycEIOUzP77NNw0qNkky8zv//UCPOdtpzZM=
+github.com/deeplooplabs/igniti/contrib/clock v0.1.0/go.mod h1:oEe2i3acrrfE4JZMmD2M5aZ9HSu+AIwuscL2r5JXBBs=
+github.com/deeplooplabs/igniti/contrib/registry v0.2.0 h1:e6/m/tOUq+3qOsq/gMlEJJPoaYK0nqWEOcl1RTzKggI=
+github.com/deeplooplabs/igniti/contrib/registry v0.2.0/go.mod h1:UJmXLuSP473pwjbsai7rvxm7tn8MJ2j7+JbIKXVqpaI=
+github.com/deeplooplabs/igniti/contrib/registry-redis v0.1.0 h1:ieT5LhRxxheRzz/sCCAPzcD2pwrWIN2i2KULUkRSlc8=
+github.com/deeplooplabs/igniti/contrib/registry-redis v0.1.0/go.mod h1:Dzf0/23hdtKavEaHwafltTaP64/8CIOf555xVCxo/EY=
 github.com/emmansun/gmsm v0.45.3 h1:HARYZrtG4JqFl4ZKwk01Oym1WnSPmafQME7TxuTaGYk=
 github.com/emmansun/gmsm v0.45.3/go.mod h1:RfnfrzyB9XbDi73nF1NHbJeqJj+a6pg/pXr5lrZKMok=
 github.com/felixge/httpsnoop v1.1.0 h1:3YtUj32ZZkqZtt3sZZsClsymw/QDuVfpNhoA31zeORc=
@@ -51,10 +57,6 @@ github.com/kylelemons/godebug v1.1.0 h1:RPNrshWIDI6G2gRW9EHilWtl7Z6Sb1BR0xunSBf0
 github.com/kylelemons/godebug v1.1.0/go.mod h1:9/0rRGxNHcop5bhtWyNeEfOS8JIWk580+fNqagV/RAw=
 github.com/lynxland/lynx v1.21.0 h1:TGNo9Ge72wYkeFMt89ZJoVxVvXs2jKOj7nQbkhYc/SE=
 github.com/lynxland/lynx v1.21.0/go.mod h1:bT2JQ5he6euGjLG88WrCXKK23OnFyVqdU4Cu00z5J+4=
-github.com/lynxland/lynx/contrib/registry v1.21.0 h1:ffFC57TaNFaGEWNky/3G46rl+FBTiNRfkB5XcjaHoXo=
-github.com/lynxland/lynx/contrib/registry v1.21.0/go.mod h1:PGgwJKE5LfVP71V/8/gpmju24dTtfjuCSYJERq4oqcE=
-github.com/lynxland/lynx/contrib/registry-redis v1.21.0 h1:7i5clMBJ+I9naRBLef0MNU+NDdp7+45GLwdsuE5n8W0=
-github.com/lynxland/lynx/contrib/registry-redis v1.21.0/go.mod h1:8McsKu2MC21PCmb9O5YTAWDJ1njX83Wlpv0etkhfyv0=
 github.com/lynxland/lynx/contrib/zap v1.21.0 h1:ZC1CLIbqjJHRl4j0dw0koTpakJ0Pb1DRiBgs48LP7iU=
 github.com/lynxland/lynx/contrib/zap v1.21.0/go.mod h1:uW4GoGegf5bzplFv2SeNJNxFEqz6bxL5d+/ehdGfJ4A=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq1c1nUAm88MOHcQC9l5mIlSMApZMrHA=

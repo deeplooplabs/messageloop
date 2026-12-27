@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lynxland/lynx/contrib/registry"
+	"github.com/deeplooplabs/igniti/contrib/registry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -19,13 +19,14 @@ import (
 	sharedv2 "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/shared/v2"
 )
 
-// frozenKeyedVector is the same frozen Rendezvous mapping the upstream lynx
-// contrib/registry v1.19.0 pins in its picker_test.go (frozenKeyedVector).
-// Holding one copy here as well keeps an upstream hash-encoding change (key
-// concatenation, separator, hash function, tie-break) from silently breaking
-// messageloop's cross-node ownership contract: any drift turns both sides
-// red. The expected owners were computed offline with an independent FNV-1a
-// 64 reference implementation, not generated from the implementation.
+// frozenKeyedVector is the same frozen Rendezvous mapping the upstream igniti
+// contrib/registry pins in its picker_test.go (frozenKeyedVector, carried over
+// unchanged from the lynx lineage). Holding one copy here as well keeps an
+// upstream hash-encoding change (key concatenation, separator, hash function,
+// tie-break) from silently breaking messageloop's cross-node ownership
+// contract: any drift turns both sides red. The expected owners were computed
+// offline with an independent FNV-1a 64 reference implementation, not
+// generated from the implementation.
 var frozenKeyedVector = map[string]string{
 	"acme:battle.scene-42": "inst-4",
 	"acme:battle.scene-43": "inst-3",
@@ -56,7 +57,7 @@ func TestServiceProxy_FrozenKeyedVector(t *testing.T) {
 			ID:     id,
 			Status: registry.StatusPassing,
 			Endpoints: []registry.Endpoint{
-				{Protocol: registry.ProtocolGRPC, Address: "127.0.0.1:1"},
+				{Protocol: registry.ProtocolGRPC, Addr: "127.0.0.1:1"},
 			},
 		}
 		require.NoError(t, mem.Register(context.Background(), inst))
@@ -265,8 +266,9 @@ func TestServiceProxy_ConsistentHashVertical(t *testing.T) {
 
 	// Deregister the owner: the snapshot converges to the survivor, its
 	// connection is the only one left (stale one pruned), and traffic lands
-	// there.
-	require.NoError(t, mem.Deregister(context.Background(), service, owner.ID))
+	// there. The igniti Backend contract carries the whole Instance; the
+	// memory backend keys on (Name, ID).
+	require.NoError(t, mem.Deregister(context.Background(), registry.Instance{Name: service, ID: owner.ID}))
 	snapshot = waitForSnapshot(t, p, 1)
 	require.Len(t, snapshot, 1)
 	survivor := snapshot[0].ID
@@ -397,7 +399,7 @@ func TestServiceProxy_NoHealthyInstance(t *testing.T) {
 	inst, _ := startFakeInstance(t, "empty-svc", "i1")
 	require.NoError(t, mem.Register(context.Background(), inst))
 	waitForSnapshot(t, p, 1)
-	require.NoError(t, mem.Deregister(context.Background(), "empty-svc", "i1"))
+	require.NoError(t, mem.Deregister(context.Background(), registry.Instance{Name: "empty-svc", ID: "i1"}))
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -417,6 +419,53 @@ func TestServiceProxy_NoHealthyInstance(t *testing.T) {
 	assert.NotErrorIs(t, err, ErrNoProxyFound, "no-instance must stay distinct from no-route")
 }
 
+// TestServiceProxy_GrpcSnapshotNeedsEndpoints pins the two igniti model
+// semantics the service-type proxy leans on (v1.1 design §4.1, igniti ruling
+// A): an instance whose grpc endpoint lives only in Instance.Addr and not in
+// Endpoints is invisible to the grpc-filtered snapshot — the default Filter
+// requires a matching protocol endpoint, and EndpointOf never falls back to
+// Addr — while an unhealthy (non-Passing) instance drops out of the same
+// snapshot even with a proper endpoint. Tests that hand-build instances must
+// therefore set both Status: StatusPassing and an explicit Endpoints list.
+func TestServiceProxy_GrpcSnapshotNeedsEndpoints(t *testing.T) {
+	mem := registry.NewMemory()
+	p := newTestServiceProxy(t, &ProxyConfig{
+		Name:    "battle",
+		Service: "bare-svc",
+		Routing: RoutingConfig{Strategy: RoutingStrategyConsistentHash},
+	}, mem)
+
+	// Status zero value (Unknown) + grpc endpoint: dropped by the default
+	// Filter's health gate.
+	bareStatus := registry.Instance{
+		Name:      "bare-svc",
+		ID:        "unknown-status",
+		Endpoints: []registry.Endpoint{{Protocol: registry.ProtocolGRPC, Addr: "127.0.0.1:1"}},
+	}
+	require.NoError(t, mem.Register(context.Background(), bareStatus))
+
+	// StatusPassing but no Endpoints — Addr alone: dropped by the protocol
+	// gate; EndpointOf(grpc) reports ErrNoInstance instead of returning Addr.
+	addrOnly := registry.Instance{
+		Name:   "bare-svc",
+		ID:     "addr-only",
+		Status: registry.StatusPassing,
+		Addr:   "127.0.0.1:2",
+	}
+	require.NoError(t, mem.Register(context.Background(), addrOnly))
+
+	_, err := registry.EndpointOf(addrOnly, registry.ProtocolGRPC)
+	require.ErrorIs(t, err, registry.ErrNoInstance, "EndpointOf must not fall back to Instance.Addr")
+
+	waitForEmptySnapshot(t, p)
+
+	// Registering a fully-formed passing instance makes it the sole member.
+	inst, _ := startFakeInstance(t, "bare-svc", "ok")
+	require.NoError(t, mem.Register(context.Background(), inst))
+	snapshot := waitForSnapshot(t, p, 1)
+	assert.Equal(t, "ok", snapshot[0].ID)
+}
+
 func TestServiceProxy_Name(t *testing.T) {
 	p := &ServiceProxy{name: "battle"}
 	assert.Equal(t, "battle", p.Name())
@@ -424,7 +473,8 @@ func TestServiceProxy_Name(t *testing.T) {
 
 func TestNewServiceProxy_Strategies(t *testing.T) {
 	mem := registry.NewMemory()
-	resolver := registry.NewResolver(mem)
+	resolver, err := registry.NewResolver(mem)
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = resolver.Close() })
 
 	// Default (empty strategy) is the consistent hash with a RoundRobin
@@ -565,7 +615,8 @@ func TestProxyConfigValidate(t *testing.T) {
 // no Redis is needed. Cleanup closes the proxy first, then the resolver.
 func newTestServiceProxy(t *testing.T, cfg *ProxyConfig, mem *registry.Memory) *ServiceProxy {
 	t.Helper()
-	resolver := registry.NewResolver(mem)
+	resolver, err := registry.NewResolver(mem)
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = resolver.Close() })
 	if cfg.GRPC == nil {
 		cfg.GRPC = &GRPCProxyConfig{Insecure: true}
@@ -610,7 +661,7 @@ func startFakeInstance(t *testing.T, service, id string) (registry.Instance, *at
 		ID:     id,
 		Status: registry.StatusPassing,
 		Endpoints: []registry.Endpoint{
-			{Protocol: registry.ProtocolGRPC, Address: lis.Addr().String()},
+			{Protocol: registry.ProtocolGRPC, Addr: lis.Addr().String()},
 		},
 	}, hits
 }

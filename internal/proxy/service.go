@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lynxland/lynx/contrib/registry"
+	"github.com/deeplooplabs/igniti/contrib/registry"
 	"google.golang.org/grpc"
 
 	"github.com/deeplooplabs/messageloop/internal/log"
@@ -414,9 +414,9 @@ func (p *ServiceProxy) connFor(inst registry.Instance) (*grpc.ClientConn, bool, 
 	if err != nil {
 		return nil, false, fmt.Errorf("instance %s of service %s: %w", inst.ID, p.service, err)
 	}
-	conn, err = grpc.NewClient(ep.Address, grpcDialOptions(p.grpcCfg)...)
+	conn, err = grpc.NewClient(ep.Addr, grpcDialOptions(p.grpcCfg)...)
 	if err != nil {
-		return nil, false, fmt.Errorf("dial instance %s (%s): %w", inst.ID, ep.Address, err)
+		return nil, false, fmt.Errorf("dial instance %s (%s): %w", inst.ID, ep.Addr, err)
 	}
 
 	p.mu.Lock()
