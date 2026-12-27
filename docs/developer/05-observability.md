@@ -135,9 +135,10 @@ curl -s http://127.0.0.1:8080/metrics | grep '^messageloop_'
 | `messageloop_survey_client_total` | counter | `result`（`ok` 或顶层错误码，如 `SURVEY_DISABLED`/`PERMISSION_DENIED`/`NAMESPACE_MISMATCH`/`SURVEY_TOO_MANY_SUBSCRIBERS`/`RATE_LIMITED`） | 客户端发起的 Survey 按结果计数（internal/session/client.go） |
 | `messageloop_redirects_sent_total` | counter | `reason`（`drain`/`server_busy`/`wrong_cell`） | Redirect 信封按原因的发送数（internal/wire/redirect.go）：`drain` 为排空的逐会话 DRAIN（S1M-15，`DrainSessions` 批量累加）、`wrong_cell` 为跨 Cell 连接/resume 拒绝（S1M-19）；`server_busy` 为准入/恢复槽位拒绝的标签值——**当前没有计数点**（该拒绝发生在会话边界之前的传输层，见 §6.1 告警行以 3515 断连的客户端观测为准）。滚动排空只增 `drain`，从不触碰断连码 3503 |
 | `messageloop_auth_cache_hits_total` / `messageloop_auth_cache_misses_total` | counter | 无 | `$authenticate` 可选结果缓存（`proxy[].auth_cache_ttl`，默认关）的命中 / 未命中数（S1M-15，internal/proxy/auth_cache.go）。未命中包含后端拒绝与错误——只缓存成功；命中率上升说明连接风暴正被缓存吸收 |
-| `messageloop_presence_publish_failures_total` | counter | 无 | presence join/leave 伴生频道（`ch/__presence`）发布失败累计 |
-| `messageloop_presence_failures_total` | counter | `op`（`deliver`/`store`/`companion`/`emit`/`gen`） | presence 按操作分类的失败次数：`deliver` 事件投递失败、`store` presence 存储读写失败、`companion` 伴生发布失败、`emit` LiveBus occupancy 事件发布失败、`gen` occupancy generation 签发失败 |
+| `messageloop_presence_publish_failures_total` | counter | 无 | presence join/leave 事件发布失败累计。**当前没有计数点**：legacy 伴生频道删除后该计数器的递增路径已不存在（事件发布失败改由 `presence_failures_total{op=emit}` 计），指标仍注册、恒为 0 |
+| `messageloop_presence_failures_total` | counter | `op`（`deliver`/`store`/`emit`/`gen`） | presence 按操作分类的失败次数：`deliver` 事件投递失败、`store` presence 存储读写失败、`emit` LiveBus occupancy 事件发布失败、`gen` occupancy generation 签发失败（`companion`/`rewrite` 为历史标签，legacy 伴生路径删除后无计数点） |
 | `messageloop_occupancy_gen_discard_total` | counter | 无 | 迟到 occupancy 事件丢弃次数：该 (channel, session) 已应用过同等或更新的 generation |
+| `messageloop_publish_idempotent_duplicates_total` | counter | 无 | 命中幂等窗口被去重的发布次数（PRR-13）：同一 `(channel, idempotency_key)` 在 2 分钟窗口内的重复发布——调用方收到首次发布的 position，消息不重复入历史/投递（不按 channel 加标签，避免基数） |
 
 ### 3.6 服务发现 proxy 指标
 
@@ -211,7 +212,7 @@ curl -s http://127.0.0.1:8080/metrics | grep '^messageloop_'
 
 ## 5. 断连码参考
 
-`Disconnect` 是携带 `Code` 与 `Reason` 的结构体并实现 `error` 接口（internal/wire/disconnect.go）：核心代码以返回错误的方式表达"应断开此连接"，`Session.HandleMessage` 用 `errors.As` 识别后关闭连接，传输层把 Code 与 Reason 交给客户端（WebSocket 用 close 帧的 code/reason；gRPC 流先投递 `DISCONNECT_ERROR` 错误信封，数值码编码在信封 metadata 的 `disconnect_code` 条目中）。`Code` 为 0 表示正常关闭（WebSocket 端映射为 1000）。
+`Disconnect` 是携带 `Code` 与 `Reason` 的结构体并实现 `error` 接口（internal/wire/disconnect.go）：核心代码以返回错误的方式表达"应断开此连接"，`Session.HandleMessage` 用 `errors.As` 识别后关闭连接，传输层把 Code 与 Reason 交给客户端（WebSocket 用 close 帧的 code/reason，Code 0 映射为 1000；gRPC、QUIC、KCP 没有关闭帧，先投递 `DISCONNECT_ERROR` 错误信封——数值码编码在信封 metadata 的 `disconnect_code` 条目（JSON 数值）中；QUIC 另以 application error code 携带该数值，gRPC 发完信封后以 OK 结束流，KCP 只有信封；信封写出预算 1 s，尽力而为）。
 
 下表列出全部内置断连码。"服务端是否触发"标注该码当前在源码中是否有实际触发点：
 

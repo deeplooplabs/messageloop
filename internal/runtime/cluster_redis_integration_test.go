@@ -23,6 +23,7 @@ import (
 	"github.com/deeplooplabs/messageloop/internal/runtime"
 	"github.com/deeplooplabs/messageloop/internal/serverapi"
 	"github.com/deeplooplabs/messageloop/internal/session"
+	"github.com/deeplooplabs/messageloop/internal/stream"
 	"github.com/deeplooplabs/messageloop/internal/survey"
 	"github.com/deeplooplabs/messageloop/internal/wire"
 	"github.com/deeplooplabs/messageloop/pkg/redisbroker"
@@ -598,12 +599,17 @@ func TestClusterRedis_SurveyAggregatesAcrossNodes(t *testing.T) {
 
 	var (
 		surveyResults []*survey.SurveyResult
+		surveyAsked   int
 		surveyErr     error
 	)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		surveyResults, surveyErr = nodeA.Survey(ctx, channel, []byte("cluster survey"), 2*time.Second)
+		outcome, err := nodeA.Survey(ctx, channel, []byte("cluster survey"), 2*time.Second)
+		if outcome != nil {
+			surveyResults, surveyAsked = outcome.Results, outcome.Asked
+		}
+		surveyErr = err
 	}()
 
 	respondToSurvey(t, ctx, clientA, transportA, []byte("reply-a"))
@@ -617,6 +623,8 @@ func TestClusterRedis_SurveyAggregatesAcrossNodes(t *testing.T) {
 
 	require.NoError(t, surveyErr)
 	require.Len(t, surveyResults, 2)
+	// PRR-07: asked aggregates both nodes' sends across the cluster pipe.
+	require.Equal(t, 2, surveyAsked, "asked must sum the per-node send counts")
 	resultsBySession := make(map[string]*survey.SurveyResult, len(surveyResults))
 	for _, result := range surveyResults {
 		resultsBySession[result.SessionID] = result
@@ -969,8 +977,10 @@ func TestAPI_DisconnectUsersAcrossNodes(t *testing.T) {
 	resp, err := handler.Disconnect(ctx, &serverv2.DisconnectRequest{
 		Namespace: clusterIntegrationNamespace,
 		Users:     []string{userID},
-		Code:      3009,
-		Reason:    "cross-node user disconnect",
+		// 3503 is the built-in code reserved for Server-API-requested force
+		// disconnects (PRR-07 validates code to 0/3000/3500-3516).
+		Code:   3503,
+		Reason: "cross-node user disconnect",
 	})
 	require.NoError(t, err)
 	require.NotNil(t, resp)
@@ -1494,4 +1504,174 @@ func TestPresenceBatching_RedisJoinStorm(t *testing.T) {
 	}
 	require.Zero(t, len(integrationPresenceEventsOf(observerTransport)),
 		"batched channels must not emit per-event presence frames")
+}
+
+// offsetAt returns the optional offset of a wire Position (external-package
+// copy of the internal posOffset helper).
+func offsetAt(p *sharedpb.Position) (uint64, bool) {
+	if p == nil || p.Offset == nil {
+		return 0, false
+	}
+	return p.GetOffset(), true
+}
+
+// TestClusterRedis_ServerAPISubscribeNotifiesSession (PRR-11 / P1-5): a
+// cross-node Server API subscribe and unsubscribe reach the target session's
+// connection as Subscribed / Unsubscribed envelopes with reason SERVER_API —
+// the command handlers run on the owning node, so the notification rides the
+// same path for local and remote commands.
+func TestClusterRedis_ServerAPISubscribeNotifiesSession(t *testing.T) {
+	redisCfg := requireClusterRedis(t, clusterRedisIntegrationDB)
+	ctx := context.Background()
+
+	nodeA := newClusterRedisTestNode(t, ctx, redisCfg, "notify-a")
+	nodeB := newClusterRedisTestNode(t, ctx, redisCfg, "notify-b")
+
+	auth := &integrationAuthProxy{userID: "notify-user"}
+	require.NoError(t, nodeA.AddProxy(auth, "", session.SystemMethodAuthenticate))
+
+	transport := &integrationCapturingTransport{}
+	client, _, err := runtime.NewClient(ctx, nodeA, transport, shared.JSONMarshaler{})
+	require.NoError(t, err)
+	require.NoError(t, client.HandleMessage(ctx, &clientpb.InboundMessage{
+		Id: "connect",
+		Envelope: &clientpb.InboundMessage_Connect{
+			Connect: &clientpb.Connect{Version: "2.0.0", ClientId: "client-notify", Token: "token"},
+		},
+	}))
+
+	channel := clusterIntegrationNamespace + ":notify-" + uuid.NewString()
+
+	// Cross-node: nodeB issues the subscribe for the session owned by nodeA.
+	ok, err := nodeB.SubscribeSession(ctx, nodeB.APIPrincipal(), client.SessionID(), channel)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	require.Eventually(t, func() bool {
+		for _, data := range transport.messagesSnapshot() {
+			s := decodeOutbound(t, data).GetSubscribed()
+			if s == nil || s.GetReason() != clientpb.SubscriptionReason_SUBSCRIPTION_REASON_SERVER_API {
+				continue
+			}
+			for _, sub := range s.GetSubscriptions() {
+				if sub.GetChannel() == channel {
+					return true
+				}
+			}
+		}
+		return false
+	}, 10*time.Second, 25*time.Millisecond,
+		"the cross-node Server API subscribe must notify the session with a Subscribed envelope")
+
+	// The unsubscribe direction rides the same command path.
+	ok, err = nodeB.UnsubscribeSession(ctx, nodeB.APIPrincipal(), client.SessionID(), channel)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Eventually(t, func() bool {
+		for _, data := range transport.messagesSnapshot() {
+			u := decodeOutbound(t, data).GetUnsubscribed()
+			if u == nil || u.GetReason() != clientpb.SubscriptionReason_SUBSCRIPTION_REASON_SERVER_API {
+				continue
+			}
+			for _, ch := range u.GetChannels() {
+				if ch == channel {
+					return true
+				}
+			}
+		}
+		return false
+	}, 10*time.Second, 25*time.Millisecond,
+		"the cross-node Server API unsubscribe must notify the session with an Unsubscribed envelope")
+}
+
+// TestClusterRedis_RewindLatestN (PRR-11): rewind over the real Redis broker
+// replays the newest N retained publications (latest read mode) and the
+// RecoverComplete lands at the last written offset, truncated=false — then a
+// live publication continues the stream.
+func TestClusterRedis_RewindLatestN(t *testing.T) {
+	redisCfg := requireClusterRedis(t, clusterRedisIntegrationDB)
+	ctx := context.Background()
+
+	node := newClusterRedisTestNode(t, ctx, redisCfg, "rewind-a")
+	auth := &integrationAuthProxy{userID: "rewind-user"}
+	require.NoError(t, node.AddProxy(auth, "", session.SystemMethodAuthenticate))
+
+	channel := clusterIntegrationNamespace + ":rewind-" + uuid.NewString()
+	var lastOffset uint64
+	for i := 0; i < 12; i++ {
+		off, err := node.Publish(channel, &stream.Publication{
+			Payload: []byte{byte('a' + i)},
+			Kind:    stream.PayloadKindBinary,
+		})
+		require.NoError(t, err)
+		lastOffset = off
+	}
+
+	transport := &integrationCapturingTransport{}
+	client, _, err := runtime.NewClient(ctx, node, transport, shared.JSONMarshaler{})
+	require.NoError(t, err)
+	require.NoError(t, client.HandleMessage(ctx, &clientpb.InboundMessage{
+		Id: "connect",
+		Envelope: &clientpb.InboundMessage_Connect{
+			Connect: &clientpb.Connect{
+				Version:  "2.0.0",
+				ClientId: "client-rewind",
+				Token:    "token",
+				Subscriptions: []*clientpb.Subscription{
+					{Channel: channel, Rewind: 5},
+				},
+			},
+		},
+	}))
+
+	// The newest 5 of the 12 retained publications replay, ascending.
+	require.Eventually(t, func() bool {
+		var replays []uint64
+		var complete *clientpb.RecoverComplete
+		for _, data := range transport.messagesSnapshot() {
+			msg := decodeOutbound(t, data)
+			for _, m := range msg.GetPublication().GetMessages() {
+				if m.GetChannel() == channel && m.GetReplay() {
+					if off, ok := offsetAt(m.GetPosition()); ok {
+						replays = append(replays, off)
+					}
+				}
+			}
+			if rc := msg.GetRecoverComplete(); rc != nil && rc.GetChannel() == channel {
+				complete = rc
+			}
+		}
+		if complete == nil || len(replays) != 5 {
+			return false
+		}
+		require.False(t, complete.GetTruncated(),
+			"rewind=5 within every cap delivered exactly what was asked: not truncated")
+		require.False(t, complete.GetGap())
+		off, ok := offsetAt(complete.GetPosition())
+		require.True(t, ok, "the completion echoes the last written offset")
+		require.Equal(t, lastOffset, off)
+		// Ascending newest window: replays[0] is the 8th-newest; all inside
+		// the retained range below lastOffset.
+		for _, r := range replays {
+			require.LessOrEqual(t, r, lastOffset)
+		}
+		require.Less(t, replays[0], replays[4], "replays must arrive in ascending offset order")
+		return true
+	}, 15*time.Second, 50*time.Millisecond,
+		"rewind=5 must replay the newest 5 retained publications and complete at the last offset")
+
+	// Live continuation after the rewind window.
+	_, err = node.Publish(channel, &stream.Publication{Payload: []byte("live"), Kind: stream.PayloadKindBinary})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		for _, data := range transport.messagesSnapshot() {
+			for _, m := range decodeOutbound(t, data).GetPublication().GetMessages() {
+				if m.GetChannel() == channel && !m.GetReplay() && string(m.GetPayload().GetBinary()) == "live" {
+					return true
+				}
+			}
+		}
+		return false
+	}, 10*time.Second, 25*time.Millisecond,
+		"after the rewind replay the subscription continues live")
 }

@@ -4,7 +4,11 @@
 // - protoc             (unknown)
 // source: messageloop/server/v2/api.proto
 
-// buf:lint:ignore PACKAGE_DIRECTORY_MATCH
+// MessageLoop Server API v2
+//
+// Administrative RPCs for trusted server-side callers: publish, subscribe
+// and unsubscribe management, disconnect, survey, presence, history, and
+// channel listing.
 
 package serverv2
 

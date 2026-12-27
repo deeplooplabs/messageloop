@@ -10,7 +10,9 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/deeplooplabs/messageloop/internal/log"
+	"github.com/deeplooplabs/messageloop/internal/proxy"
 	"github.com/deeplooplabs/messageloop/internal/session"
+	"github.com/deeplooplabs/messageloop/pkg/topics"
 	clientpb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2"
 )
 
@@ -19,6 +21,11 @@ const (
 	clusterCommandMetaDisconnectReason = "disconnect_reason"
 	clusterCommandMetaSurveyTimeoutMS  = "survey_timeout_ms"
 	clusterCommandMetaSurveyResults    = "survey_results"
+	// clusterCommandMetaSurveyAsked carries the sending node's local asked
+	// count (sessions that actually received the survey_request frame) in a
+	// survey reply, so the originating node can aggregate the cluster-wide
+	// asked total (PRR-07).
+	clusterCommandMetaSurveyAsked = "survey_asked"
 	// clusterCommandMetaSurveyCountOnly marks a survey command as a pure
 	// subscriber-count preflight (client survey gate): the receiving node
 	// returns its local matching count and never runs localSurvey.
@@ -271,7 +278,7 @@ func (n *Node) handleClusterPublishCommand(ctx context.Context, cmd *ClusterComm
 
 	out := MakeOutboundMessage(nil, func(out *clientpb.OutboundMessage) {
 		out.Envelope = &clientpb.OutboundMessage_Publication{
-			Publication: &clientpb.Publication{Messages: []*clientpb.Message{message}},
+			Publication: &clientpb.MessageBatch{Messages: []*clientpb.Message{message}},
 		}
 	})
 	if err := client.Send(ctx, out); err != nil {
@@ -306,13 +313,95 @@ func (n *Node) handleClusterDisconnectCommand(ctx context.Context, cmd *ClusterC
 	return result
 }
 
+// clusterCommandNamespaceMismatchCode is the command-failure code for a
+// server-initiated subscription whose channel lies outside the target
+// session's namespace (PRR-11 / P1-17): the same wire code the client
+// subscribe path rejects with, surfaced as the command's error because a
+// disconnect code cannot apply to a server operation.
+const clusterCommandNamespaceMismatchCode = "NAMESPACE_MISMATCH"
+
+// serverSubscribeNamespaceMismatch mirrors the session plane's
+// NAMESPACE_MISMATCH rejection (checkNamespace) for server-initiated
+// subscription changes (PRR-11 / P1-17): the channel must live under the
+// target session's namespace. Sessions without a namespace skip the check,
+// exactly like the client path.
+func serverSubscribeNamespaceMismatch(c *Client, channel string) bool {
+	ns := c.Namespace()
+	if ns == "" {
+		return false
+	}
+	chNs, err := topics.NamespaceOf(channel)
+	return err != nil || chNs != ns
+}
+
+// notifySubscribed sends the server-initiated Subscribed envelope (PRR-11):
+// one entry per added channel, as the server stores it. The notification has
+// no request side, so the envelope ID is a server-generated UUID
+// (MakeOutboundMessage with a nil request). Best-effort: the subscription is
+// already committed, a failed send must not fail the command.
+func (n *Node) notifySubscribed(ctx context.Context, c *Client, subs []*clientpb.Subscription) {
+	out := MakeOutboundMessage(nil, func(out *clientpb.OutboundMessage) {
+		out.Envelope = &clientpb.OutboundMessage_Subscribed{
+			Subscribed: &clientpb.Subscribed{
+				Subscriptions: subs,
+				Reason:        clientpb.SubscriptionReason_SUBSCRIPTION_REASON_SERVER_API,
+			},
+		}
+	})
+	if err := c.Send(ctx, out); err != nil {
+		log.WarnContext(ctx, "server-initiated subscribed notification failed",
+			"session", c.SessionID(), "error", err)
+	}
+}
+
+// notifyUnsubscribed sends the server-initiated Unsubscribed envelope
+// (PRR-11). Same UUID envelope ID and best-effort contract as
+// notifySubscribed.
+func (n *Node) notifyUnsubscribed(ctx context.Context, c *Client, channels []string, reason clientpb.SubscriptionReason) {
+	out := MakeOutboundMessage(nil, func(out *clientpb.OutboundMessage) {
+		out.Envelope = &clientpb.OutboundMessage_Unsubscribed{
+			Unsubscribed: &clientpb.Unsubscribed{
+				Channels: channels,
+				Reason:   reason,
+			},
+		}
+	})
+	if err := c.Send(ctx, out); err != nil {
+		log.WarnContext(ctx, "server-initiated unsubscribed notification failed",
+			"session", c.SessionID(), "error", err)
+	}
+}
+
 func (n *Node) handleClusterSubscribeCommand(ctx context.Context, cmd *ClusterCommand, result *ClusterCommandResult) *ClusterCommandResult {
 	client := n.hub.LookupSession(cmd.SessionID)
 	if client == nil {
 		return clusterCommandSessionNotFound(result)
 	}
 
+	// PRR-11 / P1-17: a server-initiated subscribe goes through the same
+	// validation as the client path. The ACL gate stays at the Server API
+	// RPC layer (APICanSubscribe / APIDecide) — only the session-scoped
+	// checks repeat here, on the owning node, so local and cross-node
+	// commands behave identically.
+	if serverSubscribeNamespaceMismatch(client, cmd.Channel) {
+		result.Status = ClusterCommandStatusFailed
+		result.ErrorCode = clusterCommandNamespaceMismatchCode
+		result.ErrorMessage = fmt.Sprintf("channel %q is outside the session namespace %q", cmd.Channel, client.Namespace())
+		return result
+	}
 	_, alreadySubscribed := n.hub.LookupSubscriber(cmd.Channel, client)
+	// The per-client subscription limit counts only channels that would
+	// actually be added (the client path counts the same way). Over the
+	// limit the command fails instead of disconnecting: a disconnect code
+	// cannot apply to a server operation.
+	if !alreadySubscribed {
+		if limit := n.limits.MaxSubscriptionsPerClient; limit > 0 && len(client.SubscribedChannels()) >= limit {
+			result.Status = ClusterCommandStatusFailed
+			result.ErrorCode = "CHANNEL_LIMIT_EXCEEDED"
+			result.ErrorMessage = fmt.Sprintf("session %s already holds the maximum of %d subscriptions", cmd.SessionID, limit)
+			return result
+		}
+	}
 	if err := n.AddSubscription(ctx, cmd.Channel, NewSubscriber(client, false)); err != nil {
 		result.Status = ClusterCommandStatusFailed
 		result.ErrorCode = "SESSION_SUBSCRIBE_FAILED"
@@ -323,6 +412,24 @@ func (n *Node) handleClusterSubscribeCommand(ctx context.Context, cmd *ClusterCo
 		// presenceJoin gates on shouldTrackPresence: wildcard channels and
 		// presence=false policies never enter the store here either.
 		n.presenceJoin(ctx, cmd.Channel, client)
+		// PRR-06 lifecycle hook (PRR-11 / P1-17): the server-initiated path
+		// fires $on_subscribed with the session's identity block, like the
+		// client-initiated path does. Notification errors are ignored, as
+		// on the client path.
+		if p := n.FindProxy(cmd.Channel, session.SystemMethodOnSubscribed); p != nil {
+			_, _ = p.OnSubscribed(ctx, &proxy.OnSubscribedProxyRequest{
+				Identity: client.HookIdentity(),
+				Channel:  cmd.Channel,
+			})
+		}
+		// PRR-11 / P1-5: make the server-initiated subscription visible to
+		// the target session. Only genuinely new subscriptions notify — an
+		// idempotent re-subscribe adds nothing the session does not already
+		// hold (its own ack covered the original registration).
+		n.notifySubscribed(ctx, client, []*clientpb.Subscription{{
+			Channel:   cmd.Channel,
+			Ephemeral: false,
+		}})
 	}
 	return result
 }
@@ -333,6 +440,15 @@ func (n *Node) handleClusterUnsubscribeCommand(ctx context.Context, cmd *Cluster
 		return clusterCommandSessionNotFound(result)
 	}
 
+	// PRR-11 / P1-17: the same session-scoped namespace gate as the
+	// subscribe direction — the client unsubscribe path rejects
+	// out-of-namespace channels too (dispatch precheck).
+	if serverSubscribeNamespaceMismatch(client, cmd.Channel) {
+		result.Status = ClusterCommandStatusFailed
+		result.ErrorCode = clusterCommandNamespaceMismatchCode
+		result.ErrorMessage = fmt.Sprintf("channel %q is outside the session namespace %q", cmd.Channel, client.Namespace())
+		return result
+	}
 	stored, alreadySubscribed := n.hub.LookupSubscriber(cmd.Channel, client)
 	ephemeral := alreadySubscribed && stored.Ephemeral
 	if err := n.RemoveSubscription(cmd.Channel, client); err != nil {
@@ -345,6 +461,16 @@ func (n *Node) handleClusterUnsubscribeCommand(ctx context.Context, cmd *Cluster
 		// Read Ephemeral before RemoveSubscription: a locally created
 		// ephemeral subscription unsubscribed via Admin must not emit leave.
 		n.presenceLeave(ctx, cmd.Channel, client.SessionID(), client.UserID(), ephemeral)
+		// PRR-06 lifecycle hook, mirroring the subscribe direction above.
+		if p := n.FindProxy(cmd.Channel, session.SystemMethodOnUnsubscribed); p != nil {
+			_, _ = p.OnUnsubscribed(ctx, &proxy.OnUnsubscribedProxyRequest{
+				Identity: client.HookIdentity(),
+				Channel:  cmd.Channel,
+			})
+		}
+		// PRR-11 / P1-5: only an actually removed subscription notifies.
+		n.notifyUnsubscribed(ctx, client, []string{cmd.Channel},
+			clientpb.SubscriptionReason_SUBSCRIPTION_REASON_SERVER_API)
 	}
 	return result
 }
@@ -477,7 +603,7 @@ func (n *Node) handleClusterSurveyCommand(ctx context.Context, cmd *ClusterComma
 		}
 	}
 
-	surveyResults, err := n.localSurvey(ctx, cmd.Channel, cmd.Payload, timeout)
+	surveyResults, asked, err := n.localSurvey(ctx, cmd.Channel, cmd.Payload, timeout)
 	if err != nil {
 		result.Status = ClusterCommandStatusFailed
 		result.ErrorCode = "SURVEY_EXECUTION_FAILED"
@@ -492,6 +618,9 @@ func (n *Node) handleClusterSurveyCommand(ctx context.Context, cmd *ClusterComma
 		return result
 	}
 	result.Metadata[clusterCommandMetaSurveyResults] = encodedResults
+	// PRR-07: the reply carries this node's asked count so the originating
+	// node aggregates the cluster-wide total.
+	result.Metadata[clusterCommandMetaSurveyAsked] = strconv.Itoa(asked)
 	return result
 }
 

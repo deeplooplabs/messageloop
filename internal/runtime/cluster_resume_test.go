@@ -58,6 +58,7 @@ func (b *evictTestBroker) PublishOccupancy(string, OccupancyEvent) error     { r
 func (b *evictTestBroker) SetOccupancyHandler(OccupancyHandler) error        { return nil }
 func (b *evictTestBroker) SetGapHandler(GapHandler)                          {}
 func (b *evictTestBroker) History(string, uint64, int) (*HistoryPage, error) { return nil, nil }
+func (b *evictTestBroker) HistoryLatest(string, int) (*HistoryPage, error)   { return nil, nil }
 
 // projectionQueryStore accumulates shared channel projection deltas and lists
 // them back, mimicking the cluster query store used by Channels().
@@ -163,15 +164,13 @@ func TestNode_EvictSessionForTakeover_RollbackPreservesEphemeral(t *testing.T) {
 	require.NoError(t, client.HandleUnsubscribe(context.Background(), &clientpb.InboundMessage{
 		Id: "msg-1",
 	}, &clientpb.Unsubscribe{
-		Subscriptions: []*clientpb.Subscription{{Channel: "evict.eph"}},
+		Channels: []string{"evict.eph"},
 	}))
 
 	broker.mu.Lock()
 	defer broker.mu.Unlock()
-	for _, ch := range broker.transients {
-		assert.NotEqual(t, presenceChannel("evict.eph"), ch,
-			"ephemeral subscription must not publish a presence leave event")
-	}
+	assert.Empty(t, broker.transients,
+		"ephemeral subscription must not publish a presence leave event")
 	assert.False(t, broker.subscribed["evict.eph"], "unsubscribe must remove the channel from the broker")
 }
 
@@ -360,6 +359,9 @@ func (b *failSubscribeBroker) SetGapHandler(GapHandler)                      {}
 func (b *failSubscribeBroker) History(string, uint64, int) (*HistoryPage, error) {
 	return nil, nil
 }
+func (b *failSubscribeBroker) HistoryLatest(string, int) (*HistoryPage, error) {
+	return nil, nil
+}
 
 // failChannelSubscribeBroker fails Subscribe for one specific channel, so a
 // remote resume hydrate fails that channel only (PR-KA-D10 §1.1).
@@ -383,6 +385,9 @@ func (b *failChannelSubscribeBroker) PublishOccupancy(string, OccupancyEvent) er
 func (b *failChannelSubscribeBroker) SetOccupancyHandler(OccupancyHandler) error { return nil }
 func (b *failChannelSubscribeBroker) SetGapHandler(GapHandler)                   {}
 func (b *failChannelSubscribeBroker) History(string, uint64, int) (*HistoryPage, error) {
+	return nil, nil
+}
+func (b *failChannelSubscribeBroker) HistoryLatest(string, int) (*HistoryPage, error) {
 	return nil, nil
 }
 
@@ -631,6 +636,9 @@ func (b *failSecondSubscribeBroker) PublishOccupancy(string, OccupancyEvent) err
 func (b *failSecondSubscribeBroker) SetOccupancyHandler(OccupancyHandler) error { return nil }
 func (b *failSecondSubscribeBroker) SetGapHandler(GapHandler)                   {}
 func (b *failSecondSubscribeBroker) History(string, uint64, int) (*HistoryPage, error) {
+	return nil, nil
+}
+func (b *failSecondSubscribeBroker) HistoryLatest(string, int) (*HistoryPage, error) {
 	return nil, nil
 }
 
@@ -1184,4 +1192,20 @@ func TestResumeRemoteSession_MarkPrecedesTakeoverCAS(t *testing.T) {
 	require.Equal(t, []bool{true}, wrapped.casMarks,
 		"the takeover CAS must begin with the recentClaims mark already in place — a mark made only after the CAS leaves the self-audit's preemption gap (the observed mid-import orphan release)")
 	require.Equal(t, "node-a", inner.lease.NodeID, "the CAS must have moved the lease to this node")
+}
+
+func (b *evictTestBroker) HistorySinceTime(ch string, sinceTimeMs int64, limit int) (*HistoryPage, error) {
+	return nil, nil
+}
+
+func (b *failSubscribeBroker) HistorySinceTime(ch string, sinceTimeMs int64, limit int) (*HistoryPage, error) {
+	return nil, nil
+}
+
+func (b *failChannelSubscribeBroker) HistorySinceTime(ch string, sinceTimeMs int64, limit int) (*HistoryPage, error) {
+	return nil, nil
+}
+
+func (b *failSecondSubscribeBroker) HistorySinceTime(ch string, sinceTimeMs int64, limit int) (*HistoryPage, error) {
+	return nil, nil
 }

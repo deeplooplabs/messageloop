@@ -7,6 +7,13 @@ export {
   DISCONNECT_FORCE_NO_RECONNECT,
   DISCONNECT_UNSUPPORTED_VERSION,
 } from "./client/disconnect";
+// DISCONNECT_ERROR envelope parsing (PRR-14): the same DisconnectError the
+// WebSocket close-frame path produces, built from an error envelope's
+// metadata.
+export {
+  disconnectFromErrorEnvelope,
+  disconnectCodeFromMetadata,
+} from "./client/disconnect";
 export type {
   IClient,
   ConnectionState,
@@ -19,7 +26,19 @@ export type {
   SurveyAnswer,
   GapNotice,
   RecoveryCompleteInfo,
+  SubscriptionChange,
+  SubscribedEntry,
+  SubRefreshItem,
+  SubRefreshAck,
 } from "./client/types";
+// The presence action enum is re-exported as a value too, so consumers can
+// compare `event.action === PresenceAction.LEAVE` (PRR-09). The subscription
+// reason enum likewise (PRR-11): compare `change.reason ===
+// SubscriptionReason.ACL_REVOKED`.
+export {
+  PresenceAction,
+  SubscriptionReason,
+} from "./proto/messageloop/client/v2/service_pb";
 
 // Transport exports
 export type { Transport, TransportFactory } from "./transport/transport";
@@ -46,6 +65,7 @@ export {
   type Data,
   type DataType,
   type ReceivedMessage,
+  type ClientInfo,
 } from "./message";
 
 // Converter exports
@@ -58,6 +78,7 @@ export {
   createPingMessage,
   createPongMessage,
   createPresenceQueryMessage,
+  createPresenceUpdateMessage,
   createSurveyRequestMessage,
   createSubRefreshMessage,
   createSurveyReplyMessage,
@@ -85,4 +106,5 @@ export {
   setReconnectDelay,
   setReconnectBackoff,
   setReconnectMaxAttempts,
+  setDedupeByPosition,
 } from "./client/options";

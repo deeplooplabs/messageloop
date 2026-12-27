@@ -92,11 +92,13 @@ func TestKeyPrefixGeneration_MlNamespaceIsolation(t *testing.T) {
 	require.NotEmpty(t, namespacedKeys, "the ml: namespace must contain this test's keys")
 
 	// Every standalone prefix field (the nine key-space defaults plus the
-	// command-bus trio and the epoch key) lives under ml:.
+	// command-bus trio, the PRR-13 idempotency prefix and the epoch key)
+	// lives under ml:.
 	standalonePrefixes := []string{
 		opts.StreamPrefix,
 		opts.PubSubPrefix,
 		opts.PresencePrefix,
+		opts.IdempotencyKeyPrefix,
 		opts.ClusterPrefix,
 		opts.ClusterNodePrefix,
 		opts.ClusterSessionLeasePrefix,
@@ -121,6 +123,7 @@ func TestKeyPrefixGeneration_MlNamespaceIsolation(t *testing.T) {
 		clusterOpts.StreamPrefix,
 		clusterOpts.PubSubPrefix,
 		clusterOpts.PresencePrefix,
+		clusterOpts.IdempotencyKeyPrefix,
 		clusterOpts.ClusterPrefix,
 		clusterOpts.ClusterNodePrefix,
 		clusterOpts.ClusterSessionLeasePrefix,

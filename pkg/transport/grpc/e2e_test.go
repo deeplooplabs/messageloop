@@ -111,7 +111,7 @@ func TestGRPC_ClientStream_SubscribeUnsubscribe(t *testing.T) {
 		Id: "unsub-1",
 		Envelope: &clientpb.InboundMessage_Unsubscribe{
 			Unsubscribe: &clientpb.Unsubscribe{
-				Subscriptions: []*clientpb.Subscription{{Channel: "temp-ch"}},
+				Channels: []string{"temp-ch"},
 			},
 		},
 	})

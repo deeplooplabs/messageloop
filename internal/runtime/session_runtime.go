@@ -106,8 +106,21 @@ func (r nodeRuntime) PresenceSnapshot(ctx context.Context, ch string) *clientpb.
 	return r.n.presenceSnapshot(ctx, ch)
 }
 
+// PresenceUpdate bridges the PRR-09 member data update into the node: the
+// store record is replaced whole and the UPDATE occupancy event takes the
+// same gen progression as join/leave.
+func (r nodeRuntime) PresenceUpdate(ctx context.Context, ch string, c *session.Session, data map[string]string) error {
+	return r.n.presenceUpdateData(ctx, ch, c, data)
+}
+
 func (r nodeRuntime) Survey(ctx context.Context, channel string, payload []byte, timeout time.Duration) ([]*survey.SurveyResult, error) {
-	return r.n.Survey(ctx, channel, payload, timeout)
+	// The client survey surface has no asked field (PRR-07 scopes asked to
+	// the Server API SurveyResponse), so only the results cross the seam.
+	outcome, err := r.n.Survey(ctx, channel, payload, timeout)
+	if outcome == nil {
+		return nil, err
+	}
+	return outcome.Results, err
 }
 
 func (r nodeRuntime) AddSurveyResponse(ctx context.Context, sessionID, requestID string, payload []byte, err error) {

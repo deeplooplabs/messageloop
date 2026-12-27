@@ -20,6 +20,16 @@ const (
 	messageTypeOccupancy = "occupancy"
 )
 
+// redisClientInfo mirrors the server-stamped publisher identity (PRR-10,
+// stream.ClientInfo) inside the redisMessage JSON envelope. Entries written
+// before PRR-10 lack the "ci" field and decode to nil — the protobuf-default
+// "absent means empty" semantics, no dual read and no migration.
+type redisClientInfo struct {
+	UserID    string `json:"uid,omitempty"`
+	ClientID  string `json:"cid,omitempty"`
+	SessionID string `json:"sid,omitempty"`
+}
+
 // redisMessage is the envelope format for publication messages stored in Redis.
 // Kind mirrors stream.PayloadKind; older entries without a kind field
 // are inferred from IsText during deserialization (rolling-upgrade safe).
@@ -47,6 +57,40 @@ type redisMessage struct {
 	Sid         string             `json:"sid,omitempty"`
 	Seq         uint64             `json:"seq,omitempty"`
 	Epoch       string             `json:"epoch,omitempty"`
+	ClientInfo  *redisClientInfo   `json:"ci,omitempty"`
+	// ExcludeSelf is the PRR-13 fan-out instruction (P2-13): the delivering
+	// hub skips the publishing session's own subscriber entry. It rides the
+	// stream entry and the live envelope because the entry JSON is the live
+	// payload's source (the publish script appends seq/sid to it). Recovery
+	// replay does not consult it — replay is checkpoint-driven, and the
+	// publisher's checkpoint advances past excluded offsets at fan-out time.
+	ExcludeSelf bool `json:"es,omitempty"`
+}
+
+// clientInfoFromPublication maps the stream-level publisher identity into
+// the redisMessage JSON face. Nil stays nil.
+func clientInfoFromPublication(ci *stream.ClientInfo) *redisClientInfo {
+	if ci == nil {
+		return nil
+	}
+	return &redisClientInfo{
+		UserID:    ci.UserID,
+		ClientID:  ci.ClientID,
+		SessionID: ci.SessionID,
+	}
+}
+
+// publication maps the redisMessage JSON face back into the stream-level
+// publisher identity. Nil stays nil.
+func (m *redisMessage) clientInfoToPublication() *stream.ClientInfo {
+	if m.ClientInfo == nil {
+		return nil
+	}
+	return &stream.ClientInfo{
+		UserID:    m.ClientInfo.UserID,
+		ClientID:  m.ClientInfo.ClientID,
+		SessionID: m.ClientInfo.SessionID,
+	}
 }
 
 func serializeMessage(msg *redisMessage) ([]byte, error) {

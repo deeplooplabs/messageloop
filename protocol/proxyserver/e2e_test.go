@@ -30,11 +30,13 @@ func TestBufconnEndToEnd(t *testing.T) {
 	}))
 
 	listener := bufconn.Listen(1024 * 1024)
+	var seenAuthReq *proxypb.AuthenticateRequest
 	grpcServer := grpc.NewServer()
 	New(Options{
 		RPC: mux,
 		Auth: AuthHandlerFunc(func(ctx context.Context, req *proxypb.AuthenticateRequest) (*proxypb.UserInfo, error) {
-			return &proxypb.UserInfo{Id: "u9", Username: req.GetClientId()}, nil
+			seenAuthReq = req
+			return &proxypb.UserInfo{Id: "u9"}, nil
 		}),
 	}).RegisterGRPC(grpcServer)
 	go grpcServer.Serve(listener)
@@ -75,7 +77,18 @@ func TestBufconnEndToEnd(t *testing.T) {
 	assert.Nil(authResp.Error)
 	require.NotNil(t, authResp.UserInfo)
 	assert.Equal("u9", authResp.UserInfo.Id)
-	assert.Equal("alice", authResp.UserInfo.Username)
+
+	// The PRR-06 handshake metadata (headers/query) survives the wire: the
+	// handler sees the exact map and raw query the caller sent.
+	_, err = client.Authenticate(context.Background(), &proxypb.AuthenticateRequest{
+		ClientId: "bob", Token: "t2",
+		Headers: map[string]string{"Cookie": "session=abc", "User-Agent": "ml/1"},
+		Query:   "a=1&b=two",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, seenAuthReq)
+	assert.Equal(map[string]string{"Cookie": "session=abc", "User-Agent": "ml/1"}, seenAuthReq.GetHeaders())
+	assert.Equal("a=1&b=two", seenAuthReq.GetQuery())
 
 	// A capability without a handler answers Unimplemented over the wire.
 	_, err = client.SubscribeAcl(context.Background(), &proxypb.SubscribeAclRequest{Channel: "chat.room1"})

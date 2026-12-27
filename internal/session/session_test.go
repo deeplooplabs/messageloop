@@ -133,7 +133,7 @@ func TestSession_SendQueue_ControlBeforeData(t *testing.T) {
 
 	dataMsg := MakeOutboundMessage(nil, func(out *clientpb.OutboundMessage) {
 		out.Envelope = &clientpb.OutboundMessage_Publication{
-			Publication: &clientpb.Publication{Messages: []*clientpb.Message{{Id: "m1"}}},
+			Publication: &clientpb.MessageBatch{Messages: []*clientpb.Message{{Id: "m1"}}},
 		}
 	})
 	controlMsg := MakeOutboundMessage(nil, func(out *clientpb.OutboundMessage) {
@@ -206,7 +206,7 @@ func TestSession_SendQueue_DataFullClosesSlowConsumer(t *testing.T) {
 
 	dataMsg := MakeOutboundMessage(nil, func(out *clientpb.OutboundMessage) {
 		out.Envelope = &clientpb.OutboundMessage_Publication{
-			Publication: &clientpb.Publication{Messages: []*clientpb.Message{{Id: "m"}}},
+			Publication: &clientpb.MessageBatch{Messages: []*clientpb.Message{{Id: "m"}}},
 		}
 	})
 
@@ -303,7 +303,7 @@ func TestSession_WriteEOF_ClosesWith3000(t *testing.T) {
 
 	dataMsg := MakeOutboundMessage(nil, func(out *clientpb.OutboundMessage) {
 		out.Envelope = &clientpb.OutboundMessage_Publication{
-			Publication: &clientpb.Publication{Messages: []*clientpb.Message{{Id: "m"}}},
+			Publication: &clientpb.MessageBatch{Messages: []*clientpb.Message{{Id: "m"}}},
 		}
 	})
 	require.ErrorIs(t, sess.Send(ctx, dataMsg), io.EOF, "the caller must observe the write error")
@@ -431,7 +431,7 @@ func TestSession_OutboundFrameClass_GapNotice(t *testing.T) {
 	require.True(t, outboundFrameClass(notice), "GapNotice must be a Control frame")
 
 	pub := MakeOutboundMessage(nil, func(out *clientpb.OutboundMessage) {
-		out.Envelope = &clientpb.OutboundMessage_Publication{Publication: &clientpb.Publication{}}
+		out.Envelope = &clientpb.OutboundMessage_Publication{Publication: &clientpb.MessageBatch{}}
 	})
 	require.False(t, outboundFrameClass(pub), "publications stay on the Data lane")
 }

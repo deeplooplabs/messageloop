@@ -23,7 +23,7 @@ func (c *Session) Namespace() string {
 // ("ns:topic", topics.ValidateChannel grammar) whose namespace equals the
 // session's. It runs as step zero before the Authorizer and the proxy on
 // every channel entry point (subscribe, publish, RPC, survey, presence
-// query), so neither an ACL rule nor a proxy approval can leak a
+// query and update), so neither an ACL rule nor a proxy approval can leak a
 // cross-namespace channel.
 //
 // A session without a namespace (test harnesses, sessions created before the
@@ -86,18 +86,28 @@ func namespaceRequiredError() *sharedv2.Error {
 //     proxy notification leaks any requested channel name to backend routes.
 //     Wildcards are checked (a pattern still names foreign channels); an
 //     empty channel names nothing and stays with the handler.
-//   - SubRefresh: one NAMESPACE_MISMATCH error envelope, request not
-//     dispatched — subscribe-class semantics (top-level error envelope,
-//     connection stays up, no SubRefreshAck). This is the review-#4 fix:
-//     SubRefresh was the only channel handler without any namespace guard,
-//     letting a client forge presence leaves on cross-namespace channels and
-//     leak channel names to proxy backends through the subscribe-ACL route.
+//   - SubRefresh: per item, one NAMESPACE_MISMATCH error envelope (with
+//     metadata.channel) per violating item, violating items dropped, the
+//     in-namespace remainder dispatched and still acked — the PRR-12 soft
+//     error semantics (D13-A: the request is always acked), same shape as
+//     Subscribe. The review-#4 fix stands behind the new shape: without the
+//     guard a client could still forge presence leaves on cross-namespace
+//     channels and leak channel names to proxy backends through the
+//     subscribe-ACL route, so wildcards are checked here (a pattern still
+//     names foreign channels) and empty items stay with the handler's
+//     BAD_REQUEST.
 //   - SurveyRequest: one NAMESPACE_MISMATCH survey error envelope, sent
 //     through sendSurveyError so survey_client_total stays in sync with the
 //     handler's own rejection path. Empty and wildcard channels pass through
 //     for the handler's BAD_REQUEST, as with Publish.
 //   - PresenceQuery: one NAMESPACE_MISMATCH error envelope, request not
 //     dispatched. Empty and wildcard channels pass through, as with Publish.
+//   - PresenceUpdate: one NAMESPACE_MISMATCH error envelope, request not
+//     dispatched. Empty and wildcard channels pass through, as with
+//     PresenceQuery (the handler's exact-channel BAD_REQUEST keeps its
+//     precedence). Unlike the sibling types the envelope also carries
+//     metadata.channel: every presence_update rejection names its channel
+//     (PRR-09 / D16).
 //
 // Exemptions (each verified against the handler, not assumed):
 //
@@ -140,8 +150,7 @@ func (c *Session) precheckNamespace(ctx context.Context, in *clientpb.InboundMes
 		// Dispatch the in-namespace remainder: the handler still runs its own
 		// checks on it and owns the SubscribeAck.
 		return &clientpb.InboundMessage{
-			Id:   in.Id,
-			Time: in.Time,
+			Id: in.Id,
 			Envelope: &clientpb.InboundMessage_Subscribe{
 				Subscribe: &clientpb.Subscribe{Subscriptions: kept},
 			},
@@ -151,17 +160,47 @@ func (c *Session) precheckNamespace(ctx context.Context, in *clientpb.InboundMes
 			return nil, c.sendNamespaceMismatch(ctx, in, msg.Publish.Channel, nsErr)
 		}
 	case *clientpb.InboundMessage_Unsubscribe:
-		for _, sub := range msg.Unsubscribe.Subscriptions {
-			if nsErr := c.precheckChannel(sub.Channel); nsErr != nil {
-				return nil, c.sendNamespaceMismatch(ctx, in, sub.Channel, nsErr)
-			}
-		}
-	case *clientpb.InboundMessage_SubRefresh:
-		for _, ch := range msg.SubRefresh.Channels {
+		for _, ch := range msg.Unsubscribe.Channels {
 			if nsErr := c.precheckChannel(ch); nsErr != nil {
 				return nil, c.sendNamespaceMismatch(ctx, in, ch, nsErr)
 			}
 		}
+	case *clientpb.InboundMessage_SubRefresh:
+		// PRR-12 (D13-A): per-item filter, same shape as Subscribe — one
+		// NAMESPACE_MISMATCH error envelope (with metadata.channel, D16) per
+		// violating item, the in-namespace remainder dispatched, and the
+		// handler still acks the request: the PRR-12 input rejections are
+		// soft errors and the request is always acked. The review-#4
+		// wildcard rule is kept: a wildcard item still names foreign
+		// channels, so it is filtered here, before the handler's
+		// exact-channel BAD_REQUEST could run; an empty item channel names
+		// nothing and stays with the handler.
+		filtered := false
+		kept := make([]*clientpb.SubRefreshItem, 0, len(msg.SubRefresh.Items))
+		for _, item := range msg.SubRefresh.Items {
+			if nsErr := c.precheckChannel(item.GetChannel()); nsErr != nil {
+				filtered = true
+				if nsErr.Metadata == nil {
+					nsErr.Metadata = errorChannelMetadata(item.GetChannel())
+				}
+				if err := c.sendNamespaceMismatch(ctx, in, item.GetChannel(), nsErr); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			kept = append(kept, item)
+		}
+		if !filtered {
+			return in, nil
+		}
+		// Dispatch the in-namespace remainder: the handler still runs its own
+		// per-item checks on it and owns the SubRefreshAck.
+		return &clientpb.InboundMessage{
+			Id: in.Id,
+			Envelope: &clientpb.InboundMessage_SubRefresh{
+				SubRefresh: &clientpb.SubRefresh{Items: kept},
+			},
+		}, nil
 	case *clientpb.InboundMessage_SurveyRequest:
 		ch := msg.SurveyRequest.Channel
 		if nsErr := c.precheckExactChannel(ch); nsErr != nil {
@@ -173,6 +212,17 @@ func (c *Session) precheckNamespace(ctx context.Context, in *clientpb.InboundMes
 	case *clientpb.InboundMessage_PresenceQuery:
 		ch := msg.PresenceQuery.Channel
 		if nsErr := c.precheckExactChannel(ch); nsErr != nil {
+			return nil, c.sendNamespaceMismatch(ctx, in, ch, nsErr)
+		}
+	case *clientpb.InboundMessage_PresenceUpdate:
+		ch := msg.PresenceUpdate.Channel
+		if nsErr := c.precheckExactChannel(ch); nsErr != nil {
+			// PRR-09: every presence_update rejection names its channel in
+			// metadata (D16) — including this dispatch-entry rejection, which
+			// is why the envelope differs from the sibling types here.
+			if nsErr.Metadata == nil {
+				nsErr.Metadata = errorChannelMetadata(ch)
+			}
 			return nil, c.sendNamespaceMismatch(ctx, in, ch, nsErr)
 		}
 	default:

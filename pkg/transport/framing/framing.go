@@ -172,7 +172,7 @@ func marshalDisconnect(m shared.Marshaler, disconnect protocol.Disconnect) ([]by
 }
 
 // DisconnectMessage builds the outbound DISCONNECT_ERROR envelope carrying
-// the numeric disconnect code (3500-3514) in metadata: the QUIC/KCP byte
+// the numeric disconnect code (3500-3516) in metadata: the QUIC/KCP byte
 // streams and the gRPC shutdown frame all deliver the close reason through
 // it, because none of those transports has a close frame the way WebSocket
 // does.

@@ -45,6 +45,23 @@ export interface ClientOptions {
    * is ignored.
    */
   allowRedirect: boolean;
+  /**
+   * Deduplicate publications by delivery position (PRR-14, default false):
+   * when true, every publication message that carries a position is keyed by
+   * `(stream_epoch, channel, offset)` — the same key the server's at-least-once
+   * delivery uses, not `Message.id` (ids repeat after an epoch reset, and
+   * transient messages have no position). Within one epoch, a channel offset
+   * at or below the highest offset already delivered is suppressed, so server
+   * re-deliveries and replays of already-seen positions are delivered only
+   * once. Transient messages have no position and are never deduplicated. The
+   * seen set lives in process memory for the client's lifetime (never
+   * persisted across restarts) and holds one high-water entry per
+   * (epoch, channel) — bounded memory. Because the watermark survives
+   * reconnects in memory, a resumed session's replay of already-delivered
+   * offsets is deduplicated too; a deliberate full re-recover (fresh/rewind)
+   * of a channel whose offsets were already seen is suppressed as well.
+   */
+  dedupeByPosition: boolean;
 }
 
 /**
@@ -74,6 +91,7 @@ const defaultOptions: Partial<ClientOptions> = {
   reconnectMaxAttempts: 0,
   reconnectBackoffMultiplier: 2,
   allowRedirect: true,
+  dedupeByPosition: false,
 };
 
 /**
@@ -242,6 +260,17 @@ export function setAllowRedirect(enabled: boolean): ClientOption {
 }
 
 /**
+ * Set the position-deduplication option (PRR-14, Go SDK WithDedupeByPosition
+ * equivalent). The default is false; see ClientOptions.dedupeByPosition for
+ * the exact semantics.
+ */
+export function setDedupeByPosition(enabled: boolean): ClientOption {
+  return (options: ClientOptions) => {
+    options.dedupeByPosition = enabled;
+  };
+}
+
+/**
  * Build client options from option setters.
  */
 export function buildClientOptions(
@@ -265,6 +294,7 @@ export function buildClientOptions(
     reconnectMaxAttempts: defaultOptions.reconnectMaxAttempts!,
     reconnectBackoffMultiplier: defaultOptions.reconnectBackoffMultiplier!,
     allowRedirect: defaultOptions.allowRedirect!,
+    dedupeByPosition: defaultOptions.dedupeByPosition!,
   };
 
   // Generate random client ID if not provided

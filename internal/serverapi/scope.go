@@ -223,8 +223,9 @@ var scopeFieldExempt = map[string]map[string]string{
 		"timeout_ms": "survey timeout, clamped by channel policy in the handler",
 	},
 	"messageloop.server.v2.GetHistoryRequest": {
-		"since": "resume position",
-		"limit": "page size",
+		"since":  "resume position",
+		"limit":  "page size",
+		"latest": "read-mode selector (latest-N vs since paging), not an authorization carrier",
 	},
 	"messageloop.server.v2.GetPresenceRequest":      {},
 	"messageloop.server.v2.GetChannelsRequest":      {},
@@ -238,14 +239,34 @@ var scopeFieldExempt = map[string]map[string]string{
 // (matrix: a publication to a non-existent session counts the attempt and
 // moves on; a removed channel counts as failed).
 type publishScopeResult struct {
-	// erasedSessions counts invisible session IDs removed from the
-	// destinations. The handler adds them to its attempted counter (they
-	// behave exactly like not-found sessions).
-	erasedSessions int
-	// removedChannels counts out-of-namespace channels removed from the
-	// destinations. The handler adds them to attempted AND failed (matrix:
-	// the item counts failed, partial-success continues).
-	removedChannels int
+	// erasedSessions holds, per publication index, the invisible session IDs
+	// removed from that publication's destination (scoped identities only).
+	// The handler reports each as a not-found-shaped TargetResult row
+	// (PRR-07 per-target results), matching the counting fiction.
+	erasedSessions [][]string
+	// removedChannels holds, per publication index, the out-of-namespace
+	// channel names removed from that publication's destination. The handler
+	// reports each as a failed TargetResult row (matrix: removed channels
+	// count as failed deliveries).
+	removedChannels [][]string
+}
+
+// erasedSessionIDs returns the invisible session IDs removed from
+// publication i (nil-safe).
+func (r publishScopeResult) erasedSessionIDs(i int) []string {
+	if i < 0 || i >= len(r.erasedSessions) {
+		return nil
+	}
+	return r.erasedSessions[i]
+}
+
+// removedChannelNames returns the out-of-namespace channel names removed
+// from publication i (nil-safe).
+func (r publishScopeResult) removedChannelNames(i int) []string {
+	if i < 0 || i >= len(r.removedChannels) {
+		return nil
+	}
+	return r.removedChannels[i]
 }
 
 // subscribeScopeResult carries the Subscribe/Unsubscribe scope outcome into
@@ -341,8 +362,12 @@ func (h *apiServiceHandler) scopePublish(ctx context.Context, req *serverv2.Publ
 		return publishScopeResult{}, err
 	}
 	scoped := !identityIsGlobal(id)
-	var out publishScopeResult
-	for _, pub := range req.GetPublications() {
+	pubs := req.GetPublications()
+	out := publishScopeResult{
+		erasedSessions:  make([][]string, len(pubs)),
+		removedChannels: make([][]string, len(pubs)),
+	}
+	for i, pub := range pubs {
 		dest := pub.GetDestination()
 		if dest == nil {
 			continue
@@ -358,7 +383,7 @@ func (h *apiServiceHandler) scopePublish(ctx context.Context, req *serverv2.Publ
 				return publishScopeResult{}, status.Errorf(codes.InvalidArgument, "invalid channel %q: %v", channel, err)
 			}
 			if scoped && !id.AllowsChannel(channel) {
-				out.removedChannels++
+				out.removedChannels[i] = append(out.removedChannels[i], channel)
 				continue
 			}
 			kept = append(kept, channel)
@@ -368,7 +393,7 @@ func (h *apiServiceHandler) scopePublish(ctx context.Context, req *serverv2.Publ
 			keptSessions := make([]string, 0, len(dest.GetSessions()))
 			for _, sessionID := range dest.GetSessions() {
 				if !h.sessionVisibleTo(ctx, id, sessionID) {
-					out.erasedSessions++
+					out.erasedSessions[i] = append(out.erasedSessions[i], sessionID)
 					continue
 				}
 				keptSessions = append(keptSessions, sessionID)

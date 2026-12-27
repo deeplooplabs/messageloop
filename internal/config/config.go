@@ -543,7 +543,6 @@ type ChannelPolicySpec struct {
 	RecoverLimit          *int   `yaml:"recover_limit" json:"recover_limit" mapstructure:"recover_limit"`
 	MaxSurveySubscribers  *int   `yaml:"max_survey_subscribers" json:"max_survey_subscribers" mapstructure:"max_survey_subscribers"`
 	MaxSurveyTimeout      string `yaml:"max_survey_timeout" json:"max_survey_timeout" mapstructure:"max_survey_timeout"`
-	LegacyPresenceChannel *bool  `yaml:"legacy_presence_channel" json:"legacy_presence_channel" mapstructure:"legacy_presence_channel"`
 	PresenceSnapshotLimit *int   `yaml:"presence_snapshot_limit" json:"presence_snapshot_limit" mapstructure:"presence_snapshot_limit"`
 	// Batching overrides the server.broadcast switch for matching channels:
 	// true forces batching on (subject to the subscriber threshold), false
@@ -1864,7 +1863,6 @@ func channelPolicySpecSet(spec ChannelPolicySpec) bool {
 		spec.RecoverLimit != nil ||
 		spec.MaxSurveySubscribers != nil ||
 		spec.MaxSurveyTimeout != "" ||
-		spec.LegacyPresenceChannel != nil ||
 		spec.PresenceSnapshotLimit != nil ||
 		spec.Batching != nil ||
 		spec.PresenceBatching != nil

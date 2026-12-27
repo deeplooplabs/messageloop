@@ -1,43 +1,66 @@
 syntax = "proto3";
 
+// MessageLoop shared protocol types v2
+//
+// Types shared across the client, proxy, and server surfaces: stream
+// positions, gap reasons, payloads, and metadata.
 package messageloop.shared.v2;
 
 import "google/protobuf/struct.proto";
 
 option go_package = "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/shared/v2;sharedv2";
 
-// 流内位置：epoch + 偏移。offset 缺省 = unset（无历史 / transient）；
-// 禁止用 0 表示 unset 或「从头」。
+// Position in a stream: stream epoch plus offset. An unset offset means no
+// position (no history, or a transient publication); offset 0 must not be
+// used to mean unset or "from the beginning".
 message Position {
   string stream_epoch = 1;
   optional uint64 offset = 2;
 }
 
-// 恢复 / 历史读取时的缺口原因
+// Why a gap was encountered during recovery or a history read.
 enum GapReason {
   GAP_REASON_UNSPECIFIED = 0;
   GAP_REASON_NONE = 1;
   GAP_REASON_HEAD_TRIMMED = 2;
   GAP_REASON_EMPTY_EXPIRED = 3;
   GAP_REASON_EPOCH_RESET = 4;
-  // 页内/保留区中间缺条目：相邻条目稠密 seq 不连续（C4）。
+  // Entries are missing in the middle of a page or retention range:
+  // adjacent entries have non-consecutive dense sequence numbers.
   GAP_REASON_MIDDLE = 5;
-  // 重连 catch-up 回放批被 limit 截断：stream 仍有更新条目未送达（C6）。
-  // 历史里还在，客户端可 recover 补齐。
+  // The reconnect catch-up replay batch was truncated by a limit: the
+  // stream still has newer entries that were not delivered. They remain in
+  // history; the client can recover them.
   GAP_REASON_REPLAY_TRUNCATED = 6;
 }
 
-// 统一的数据载荷类型
+// The data payload carried by messages.
 message Payload {
-  string content_type = 1;              // 数据内容类型 (e.g., "application/json", "text/plain", "application/octet-stream")
+  string content_type = 1;            // Content type of the data, e.g. "application/json", "text/plain", "application/octet-stream".
   oneof data {
-    google.protobuf.Struct json = 2;    // JSON 对象，编码时可读
-    bytes binary = 3;                   // 二进制数据
-    string text = 4;                    // 文本数据
+    google.protobuf.Struct json = 2;  // Structured object data; readable in encoded form.
+    bytes binary = 3;                 // Binary data.
+    string text = 4;                  // Text data.
   }
 }
 
-// 统一的元数据类型
+// String-to-string metadata attached to messages.
 message Metadata {
   map<string, string> entries = 1;
+}
+
+// One member of a channel's presence: the session, its authenticated user,
+// the client that owns the session, the connect time, and the member's
+// self-reported custom state. Shared by the client presence snapshot/event
+// surfaces and the Server API GetPresence.
+message PresenceInfo {
+  string session_id = 1;
+  string user_id = 2;
+  // The Connect.client_id (device or client kind), not the session.
+  string client_id = 3;
+  // Connection time, Unix epoch milliseconds.
+  int64 connected_at = 4;
+  // Member-supplied custom state (PRR-09), set through presence_update.
+  // The map is replaced wholesale on every update; empty = unset.
+  map<string, string> data = 5;
 }

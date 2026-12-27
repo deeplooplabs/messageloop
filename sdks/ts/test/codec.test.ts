@@ -56,10 +56,13 @@ describe("Codec", () => {
       expect(decoded.envelope.value.streamEpoch).toBe("e1");
     });
 
-    it("decodes survey_reply", () => {
-      const wire = JSON.stringify({ survey_reply: { id: "1", payload: { text: "ok" } } });
+    it("decodes presence_snapshot", () => {
+      // presence_snapshot is the renamed outbound presence envelope (PRR-08);
+      // the old survey_reply outbound member no longer exists on the wire.
+      const wire = JSON.stringify({ presence_snapshot: { channel: "ch1", occupancy: 2 } });
       const decoded = codec.decode(wire) as any;
-      expect(decoded.envelope.case).toBe("surveyReply");
+      expect(decoded.envelope.case).toBe("presenceSnapshot");
+      expect(decoded.envelope.value.channel).toBe("ch1");
     });
 
     it("parses server golden connected wire payload", () => {

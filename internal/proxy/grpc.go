@@ -181,7 +181,7 @@ func (p *GRPCProxy) OnConnected(ctx context.Context, req *OnConnectedProxyReques
 	log.DebugContext(ctx, "proxying gRPC OnConnected request",
 		"proxy", p.name,
 		"endpoint", p.endpoint,
-		"session_id", req.SessionID,
+		"session_id", req.Identity.SessionID,
 	)
 
 	resp, err := p.client.OnConnected(ctx, protoReq)
@@ -202,7 +202,7 @@ func (p *GRPCProxy) OnSubscribed(ctx context.Context, req *OnSubscribedProxyRequ
 	log.DebugContext(ctx, "proxying gRPC OnSubscribed request",
 		"proxy", p.name,
 		"endpoint", p.endpoint,
-		"session_id", req.SessionID,
+		"session_id", req.Identity.SessionID,
 		"channel", req.Channel,
 	)
 
@@ -224,7 +224,7 @@ func (p *GRPCProxy) OnUnsubscribed(ctx context.Context, req *OnUnsubscribedProxy
 	log.DebugContext(ctx, "proxying gRPC OnUnsubscribed request",
 		"proxy", p.name,
 		"endpoint", p.endpoint,
-		"session_id", req.SessionID,
+		"session_id", req.Identity.SessionID,
 		"channel", req.Channel,
 	)
 
@@ -246,7 +246,7 @@ func (p *GRPCProxy) OnDisconnected(ctx context.Context, req *OnDisconnectedProxy
 	log.DebugContext(ctx, "proxying gRPC OnDisconnected request",
 		"proxy", p.name,
 		"endpoint", p.endpoint,
-		"session_id", req.SessionID,
+		"session_id", req.Identity.SessionID,
 	)
 
 	resp, err := p.client.OnDisconnected(ctx, protoReq)

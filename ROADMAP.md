@@ -79,7 +79,7 @@ flowchart LR
 | 3 | Admin 只认 session | IM 多端、房管踢人 | 扩展现有 Admin 消息加 `users` / `user_id`；Redis user→sessions；展开校验 `lease.UserID` |
 | 4 | 默认 idle 300s，服务端不 ping | 游戏、IoT | 默认仍 300s；可选 `ping_interval`；未应答在 `ping_timeout` 断开；Pong 续 lease/presence |
 | 5 | 客户端 Survey 是 echo | 游戏 ready-check、IoT 查询 | 真调 `Node.Survey`；**异步 worker**（不堵读循环）；默认拒绝 + 全集群人数预检 |
-| 6 | `a.**` 的 `__presence` 被 ValidateTopic 拒绝 | 通配房间/设备群 | **不**放宽 `ValidateTopic`；通配者不写伴生频道；收精确频道上的一等事件 |
+| 6 | 通配订阅收不到在场事件（旧伴生频道方案对通配 pattern 非法） | 通配房间/设备群 | **不**放宽频道语法校验；通配者不写伴生频道；收精确频道上的一等事件。**后续演进（2026-12）**：beta 期的伴生频道机制（对应配置开关与 `<channel>/…` 伴生发布路径）已整体删除——频道语法收紧后 `/` 非法，伴生路径不复存在；所有订阅者（含通配）只消费精确频道上的一等 `presence_event`/`presence_batch` 事件 |
 | 7 | 历史/presence 全局一套容量 | 四场景共用集群 | 前缀 glob 策略（first-match）：如 `im.**` 开历史+presence，`game.tick.**` 强制 transient |
 
 ---
@@ -199,10 +199,10 @@ flowchart LR
 
 | 项 | 预留 |
 | --- | --- |
-| PresenceStats | proto `reserved`；快照已有 `occupancy` |
+| PresenceStats（占用统计） | **原「proto `reserved`」预留已不成立**（2026-12 核对）：旧设计里的专用预留号都被既有信封占用——入站 13 现为 `presence_query`、出站 16 现为 `presence_event`、`PresenceEvent` 4 号现为 `gen`；占用统计的现实形态是快照/查询里的 `occupancy` 字段（`presence_query` 即可取到）。若未来需要专门的聚合事件，按当时代际协同发布新增信封，不再吃旧预留号 |
 | 通配订阅按命中精确频道恢复 | v1.0 跳过并在 `RecoverResult` 可见 |
 | Last will | ChannelPolicy 注释位 |
-| 发布幂等键 | `Publish` 预留字段号，服务端忽略 |
+| 发布幂等键 | **已实现，移出预留**（2026-12，PRR-13）：`Publish.idempotency_key` 按 `(channel, key)` 在 2 分钟窗口内去重，重复发布回首次 position；不再预留字段号 |
 | JWT / 更多 SDK / UI / Helm | 独立里程碑 |
 
 ---

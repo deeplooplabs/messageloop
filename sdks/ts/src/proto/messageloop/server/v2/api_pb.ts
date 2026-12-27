@@ -2,13 +2,17 @@
 // @generated from file messageloop/server/v2/api.proto (package messageloop.server.v2, syntax proto3)
 /* eslint-disable */
 
-// buf:lint:ignore PACKAGE_DIRECTORY_MATCH
+// MessageLoop Server API v2
+//
+// Administrative RPCs for trusted server-side callers: publish, subscribe
+// and unsubscribe management, disconnect, survey, presence, history, and
+// channel listing.
 
 import type { GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv2";
 import { fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv2";
 import type { Error } from "../../shared/v2/errors_pb";
 import { file_messageloop_shared_v2_errors } from "../../shared/v2/errors_pb";
-import type { Metadata, Payload, Position } from "../../shared/v2/types_pb";
+import type { GapReason, Metadata, Payload, Position, PresenceInfo } from "../../shared/v2/types_pb";
 import { file_messageloop_shared_v2_types } from "../../shared/v2/types_pb";
 import type { Message } from "@bufbuild/protobuf";
 
@@ -16,7 +20,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file messageloop/server/v2/api.proto.
  */
 export const file_messageloop_server_v2_api: GenFile = /*@__PURE__*/
-  fileDesc("Ch9tZXNzYWdlbG9vcC9zZXJ2ZXIvdjIvYXBpLnByb3RvEhVtZXNzYWdlbG9vcC5zZXJ2ZXIudjIi9AIKC1B1YmxpY2F0aW9uEgoKAmlkGAEgASgJEkMKC2Rlc3RpbmF0aW9uGAIgASgLMi4ubWVzc2FnZWxvb3Auc2VydmVyLnYyLlB1YmxpY2F0aW9uLkRlc3RpbmF0aW9uEjsKB29wdGlvbnMYAyABKAsyKi5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuUHVibGljYXRpb24uT3B0aW9ucxIvCgdwYXlsb2FkGAQgASgLMh4ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBheWxvYWQSMQoIbWV0YWRhdGEYBSABKAsyHy5tZXNzYWdlbG9vcC5zaGFyZWQudjIuTWV0YWRhdGEaHgoHT3B0aW9ucxITCgthZGRfaGlzdG9yeRgBIAEoCBpTCgtEZXN0aW5hdGlvbhIQCghzZXNzaW9ucxgBIAMoCRIQCghjaGFubmVscxgCIAMoCRINCgV1c2VycxgDIAMoCRIRCgluYW1lc3BhY2UYBCABKAkiXgoOUHVibGlzaFJlcXVlc3QSEgoKcmVxdWVzdF9pZBgBIAEoCRI4CgxwdWJsaWNhdGlvbnMYAiADKAsyIi5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuUHVibGljYXRpb24iEQoPUHVibGlzaFJlc3BvbnNlIqwBCg1TdXJ2ZXlSZXF1ZXN0EhIKCnJlcXVlc3RfaWQYASABKAkSDwoHY2hhbm5lbBgCIAEoCRIvCgdwYXlsb2FkGAMgASgLMh4ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBheWxvYWQSMQoIbWV0YWRhdGEYBCABKAsyHy5tZXNzYWdlbG9vcC5zaGFyZWQudjIuTWV0YWRhdGESEgoKdGltZW91dF9tcxgFIAEoBSJaCg5TdXJ2ZXlSZXNwb25zZRISCgpyZXF1ZXN0X2lkGAEgASgJEjQKB3Jlc3VsdHMYAiADKAsyIy5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuU3VydmV5UmVzdWx0IrMBCgxTdXJ2ZXlSZXN1bHQSEgoKc2Vzc2lvbl9pZBgBIAEoCRIvCgdwYXlsb2FkGAIgASgLMh4ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBheWxvYWQSMQoIbWV0YWRhdGEYAyABKAsyHy5tZXNzYWdlbG9vcC5zaGFyZWQudjIuTWV0YWRhdGESKwoFZXJyb3IYBCABKAsyHC5tZXNzYWdlbG9vcC5zaGFyZWQudjIuRXJyb3IiZQoRRGlzY29ubmVjdFJlcXVlc3QSEAoIc2Vzc2lvbnMYASADKAkSDAoEY29kZRgCIAEoDRIOCgZyZWFzb24YAyABKAkSDQoFdXNlcnMYBCADKAkSEQoJbmFtZXNwYWNlGAUgASgJIo0BChJEaXNjb25uZWN0UmVzcG9uc2USRwoHcmVzdWx0cxgBIAMoCzI2Lm1lc3NhZ2Vsb29wLnNlcnZlci52Mi5EaXNjb25uZWN0UmVzcG9uc2UuUmVzdWx0c0VudHJ5Gi4KDFJlc3VsdHNFbnRyeRILCgNrZXkYASABKAkSDQoFdmFsdWUYAiABKAg6AjgBIlwKEFN1YnNjcmliZVJlcXVlc3QSEgoKc2Vzc2lvbl9pZBgBIAEoCRIQCghjaGFubmVscxgCIAMoCRIPCgd1c2VyX2lkGAMgASgJEhEKCW5hbWVzcGFjZRgEIAEoCSKLAQoRU3Vic2NyaWJlUmVzcG9uc2USRgoHcmVzdWx0cxgBIAMoCzI1Lm1lc3NhZ2Vsb29wLnNlcnZlci52Mi5TdWJzY3JpYmVSZXNwb25zZS5SZXN1bHRzRW50cnkaLgoMUmVzdWx0c0VudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCDoCOAEiXgoSVW5zdWJzY3JpYmVSZXF1ZXN0EhIKCnNlc3Npb25faWQYASABKAkSEAoIY2hhbm5lbHMYAiADKAkSDwoHdXNlcl9pZBgDIAEoCRIRCgluYW1lc3BhY2UYBCABKAkijwEKE1Vuc3Vic2NyaWJlUmVzcG9uc2USSAoHcmVzdWx0cxgBIAMoCzI3Lm1lc3NhZ2Vsb29wLnNlcnZlci52Mi5VbnN1YnNjcmliZVJlc3BvbnNlLlJlc3VsdHNFbnRyeRouCgxSZXN1bHRzRW50cnkSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgIOgI4ASIlChJHZXRQcmVzZW5jZVJlcXVlc3QSDwoHY2hhbm5lbBgBIAEoCSK0AQoTR2V0UHJlc2VuY2VSZXNwb25zZRJICgdjbGllbnRzGAEgAygLMjcubWVzc2FnZWxvb3Auc2VydmVyLnYyLkdldFByZXNlbmNlUmVzcG9uc2UuQ2xpZW50c0VudHJ5GlMKDENsaWVudHNFbnRyeRILCgNrZXkYASABKAkSMgoFdmFsdWUYAiABKAsyIy5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuUHJlc2VuY2VJbmZvOgI4ASJcCgxQcmVzZW5jZUluZm8SEgoKc2Vzc2lvbl9pZBgBIAEoCRIPCgd1c2VyX2lkGAIgASgJEhEKCWNsaWVudF9pZBgDIAEoCRIUCgxjb25uZWN0ZWRfYXQYBCABKAMiYwoRR2V0SGlzdG9yeVJlcXVlc3QSDwoHY2hhbm5lbBgBIAEoCRIuCgVzaW5jZRgCIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5Qb3NpdGlvbhINCgVsaW1pdBgDIAEoBSJVChJHZXRIaXN0b3J5UmVzcG9uc2USPwoMcHVibGljYXRpb25zGAEgAygLMikubWVzc2FnZWxvb3Auc2VydmVyLnYyLkhpc3RvcnlQdWJsaWNhdGlvbiLFAQoSSGlzdG9yeVB1YmxpY2F0aW9uEjEKCHBvc2l0aW9uGAEgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBvc2l0aW9uEi8KB3BheWxvYWQYAiABKAsyHi5tZXNzYWdlbG9vcC5zaGFyZWQudjIuUGF5bG9hZBIMCgR0aW1lGAMgASgDEgoKAmlkGAQgASgJEjEKCG1ldGFkYXRhGAUgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLk1ldGFkYXRhIhQKEkdldENoYW5uZWxzUmVxdWVzdCJLChNHZXRDaGFubmVsc1Jlc3BvbnNlEjQKCGNoYW5uZWxzGAEgAygLMiIubWVzc2FnZWxvb3Auc2VydmVyLnYyLkNoYW5uZWxJbmZvIjAKC0NoYW5uZWxJbmZvEgwKBG5hbWUYASABKAkSEwoLc3Vic2NyaWJlcnMYAiABKAUylQYKCkFQSVNlcnZpY2USWAoHUHVibGlzaBIlLm1lc3NhZ2Vsb29wLnNlcnZlci52Mi5QdWJsaXNoUmVxdWVzdBomLm1lc3NhZ2Vsb29wLnNlcnZlci52Mi5QdWJsaXNoUmVzcG9uc2USYQoKRGlzY29ubmVjdBIoLm1lc3NhZ2Vsb29wLnNlcnZlci52Mi5EaXNjb25uZWN0UmVxdWVzdBopLm1lc3NhZ2Vsb29wLnNlcnZlci52Mi5EaXNjb25uZWN0UmVzcG9uc2USXgoJU3Vic2NyaWJlEicubWVzc2FnZWxvb3Auc2VydmVyLnYyLlN1YnNjcmliZVJlcXVlc3QaKC5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuU3Vic2NyaWJlUmVzcG9uc2USZAoLVW5zdWJzY3JpYmUSKS5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuVW5zdWJzY3JpYmVSZXF1ZXN0GioubWVzc2FnZWxvb3Auc2VydmVyLnYyLlVuc3Vic2NyaWJlUmVzcG9uc2USVQoGU3VydmV5EiQubWVzc2FnZWxvb3Auc2VydmVyLnYyLlN1cnZleVJlcXVlc3QaJS5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuU3VydmV5UmVzcG9uc2USZAoLR2V0UHJlc2VuY2USKS5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuR2V0UHJlc2VuY2VSZXF1ZXN0GioubWVzc2FnZWxvb3Auc2VydmVyLnYyLkdldFByZXNlbmNlUmVzcG9uc2USYQoKR2V0SGlzdG9yeRIoLm1lc3NhZ2Vsb29wLnNlcnZlci52Mi5HZXRIaXN0b3J5UmVxdWVzdBopLm1lc3NhZ2Vsb29wLnNlcnZlci52Mi5HZXRIaXN0b3J5UmVzcG9uc2USZAoLR2V0Q2hhbm5lbHMSKS5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuR2V0Q2hhbm5lbHNSZXF1ZXN0GioubWVzc2FnZWxvb3Auc2VydmVyLnYyLkdldENoYW5uZWxzUmVzcG9uc2VCVlpUZ2l0aHViLmNvbS9kZWVwbG9vcGxhYnMvbWVzc2FnZWxvb3AvcHJvdG9jb2wvZ2VucHJvdG8vbWVzc2FnZWxvb3Avc2VydmVyL3YyO3NlcnZlcnYyYgZwcm90bzM", [file_messageloop_shared_v2_errors, file_messageloop_shared_v2_types]);
+  fileDesc("Ch9tZXNzYWdlbG9vcC9zZXJ2ZXIvdjIvYXBpLnByb3RvEhVtZXNzYWdlbG9vcC5zZXJ2ZXIudjIi9AIKC1B1YmxpY2F0aW9uEgoKAmlkGAEgASgJEkMKC2Rlc3RpbmF0aW9uGAIgASgLMi4ubWVzc2FnZWxvb3Auc2VydmVyLnYyLlB1YmxpY2F0aW9uLkRlc3RpbmF0aW9uEjsKB29wdGlvbnMYAyABKAsyKi5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuUHVibGljYXRpb24uT3B0aW9ucxIvCgdwYXlsb2FkGAQgASgLMh4ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBheWxvYWQSMQoIbWV0YWRhdGEYBSABKAsyHy5tZXNzYWdlbG9vcC5zaGFyZWQudjIuTWV0YWRhdGEaHgoHT3B0aW9ucxITCgthZGRfaGlzdG9yeRgBIAEoCBpTCgtEZXN0aW5hdGlvbhIQCghzZXNzaW9ucxgBIAMoCRIQCghjaGFubmVscxgCIAMoCRINCgV1c2VycxgDIAMoCRIRCgluYW1lc3BhY2UYBCABKAkiXgoOUHVibGlzaFJlcXVlc3QSEgoKcmVxdWVzdF9pZBgBIAEoCRI4CgxwdWJsaWNhdGlvbnMYAiADKAsyIi5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuUHVibGljYXRpb24iTAoPUHVibGlzaFJlc3BvbnNlEjkKB3Jlc3VsdHMYASADKAsyKC5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuUHVibGljYXRpb25SZXN1bHQiVQoRUHVibGljYXRpb25SZXN1bHQSCgoCaWQYASABKAkSNAoHdGFyZ2V0cxgCIAMoCzIjLm1lc3NhZ2Vsb29wLnNlcnZlci52Mi5UYXJnZXRSZXN1bHQioQEKDFRhcmdldFJlc3VsdBIRCgdjaGFubmVsGAEgASgJSAASFAoKc2Vzc2lvbl9pZBgCIAEoCUgAEjEKCHBvc2l0aW9uGAMgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBvc2l0aW9uEisKBWVycm9yGAQgASgLMhwubWVzc2FnZWxvb3Auc2hhcmVkLnYyLkVycm9yQggKBnRhcmdldCKsAQoNU3VydmV5UmVxdWVzdBISCgpyZXF1ZXN0X2lkGAEgASgJEg8KB2NoYW5uZWwYAiABKAkSLwoHcGF5bG9hZBgDIAEoCzIeLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5QYXlsb2FkEjEKCG1ldGFkYXRhGAQgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLk1ldGFkYXRhEhIKCnRpbWVvdXRfbXMYBSABKAUiaQoOU3VydmV5UmVzcG9uc2USEgoKcmVxdWVzdF9pZBgBIAEoCRI0CgdyZXN1bHRzGAIgAygLMiMubWVzc2FnZWxvb3Auc2VydmVyLnYyLlN1cnZleVJlc3VsdBINCgVhc2tlZBgDIAEoBSKzAQoMU3VydmV5UmVzdWx0EhIKCnNlc3Npb25faWQYASABKAkSLwoHcGF5bG9hZBgCIAEoCzIeLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5QYXlsb2FkEjEKCG1ldGFkYXRhGAMgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLk1ldGFkYXRhEisKBWVycm9yGAQgASgLMhwubWVzc2FnZWxvb3Auc2hhcmVkLnYyLkVycm9yImUKEURpc2Nvbm5lY3RSZXF1ZXN0EhAKCHNlc3Npb25zGAEgAygJEgwKBGNvZGUYAiABKA0SDgoGcmVhc29uGAMgASgJEg0KBXVzZXJzGAQgAygJEhEKCW5hbWVzcGFjZRgFIAEoCSKNAQoSRGlzY29ubmVjdFJlc3BvbnNlEkcKB3Jlc3VsdHMYASADKAsyNi5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuRGlzY29ubmVjdFJlc3BvbnNlLlJlc3VsdHNFbnRyeRouCgxSZXN1bHRzRW50cnkSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgIOgI4ASJcChBTdWJzY3JpYmVSZXF1ZXN0EhIKCnNlc3Npb25faWQYASABKAkSEAoIY2hhbm5lbHMYAiADKAkSDwoHdXNlcl9pZBgDIAEoCRIRCgluYW1lc3BhY2UYBCABKAkiiwEKEVN1YnNjcmliZVJlc3BvbnNlEkYKB3Jlc3VsdHMYASADKAsyNS5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuU3Vic2NyaWJlUmVzcG9uc2UuUmVzdWx0c0VudHJ5Gi4KDFJlc3VsdHNFbnRyeRILCgNrZXkYASABKAkSDQoFdmFsdWUYAiABKAg6AjgBIl4KElVuc3Vic2NyaWJlUmVxdWVzdBISCgpzZXNzaW9uX2lkGAEgASgJEhAKCGNoYW5uZWxzGAIgAygJEg8KB3VzZXJfaWQYAyABKAkSEQoJbmFtZXNwYWNlGAQgASgJIo8BChNVbnN1YnNjcmliZVJlc3BvbnNlEkgKB3Jlc3VsdHMYASADKAsyNy5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuVW5zdWJzY3JpYmVSZXNwb25zZS5SZXN1bHRzRW50cnkaLgoMUmVzdWx0c0VudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCDoCOAEiJQoSR2V0UHJlc2VuY2VSZXF1ZXN0Eg8KB2NoYW5uZWwYASABKAki2gEKE0dldFByZXNlbmNlUmVzcG9uc2USSAoHY2xpZW50cxgBIAMoCzI3Lm1lc3NhZ2Vsb29wLnNlcnZlci52Mi5HZXRQcmVzZW5jZVJlc3BvbnNlLkNsaWVudHNFbnRyeRIRCglvY2N1cGFuY3kYAiABKAUSEQoJdHJ1bmNhdGVkGAMgASgIGlMKDENsaWVudHNFbnRyeRILCgNrZXkYASABKAkSMgoFdmFsdWUYAiABKAsyIy5tZXNzYWdlbG9vcC5zaGFyZWQudjIuUHJlc2VuY2VJbmZvOgI4ASJzChFHZXRIaXN0b3J5UmVxdWVzdBIPCgdjaGFubmVsGAEgASgJEi4KBXNpbmNlGAIgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBvc2l0aW9uEg0KBWxpbWl0GAMgASgFEg4KBmxhdGVzdBgEIAEoCCLfAQoSR2V0SGlzdG9yeVJlc3BvbnNlEj8KDHB1YmxpY2F0aW9ucxgBIAMoCzIpLm1lc3NhZ2Vsb29wLnNlcnZlci52Mi5IaXN0b3J5UHVibGljYXRpb24SMwoKbmV4dF9zaW5jZRgCIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5Qb3NpdGlvbhIQCghoYXNfbW9yZRgDIAEoCBILCgNnYXAYBCABKAgSNAoKZ2FwX3JlYXNvbhgFIAEoDjIgLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5HYXBSZWFzb24ivwEKEkhpc3RvcnlQdWJsaWNhdGlvbhIxCghwb3NpdGlvbhgBIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5Qb3NpdGlvbhIvCgdwYXlsb2FkGAIgASgLMh4ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBheWxvYWQSDAoEdGltZRgDIAEoAxIxCghtZXRhZGF0YRgFIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5NZXRhZGF0YUoECAQQBSIUChJHZXRDaGFubmVsc1JlcXVlc3QiSwoTR2V0Q2hhbm5lbHNSZXNwb25zZRI0CghjaGFubmVscxgBIAMoCzIiLm1lc3NhZ2Vsb29wLnNlcnZlci52Mi5DaGFubmVsSW5mbyIwCgtDaGFubmVsSW5mbxIMCgRuYW1lGAEgASgJEhMKC3N1YnNjcmliZXJzGAIgASgFMpUGCgpBUElTZXJ2aWNlElgKB1B1Ymxpc2gSJS5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuUHVibGlzaFJlcXVlc3QaJi5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuUHVibGlzaFJlc3BvbnNlEmEKCkRpc2Nvbm5lY3QSKC5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuRGlzY29ubmVjdFJlcXVlc3QaKS5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuRGlzY29ubmVjdFJlc3BvbnNlEl4KCVN1YnNjcmliZRInLm1lc3NhZ2Vsb29wLnNlcnZlci52Mi5TdWJzY3JpYmVSZXF1ZXN0GigubWVzc2FnZWxvb3Auc2VydmVyLnYyLlN1YnNjcmliZVJlc3BvbnNlEmQKC1Vuc3Vic2NyaWJlEikubWVzc2FnZWxvb3Auc2VydmVyLnYyLlVuc3Vic2NyaWJlUmVxdWVzdBoqLm1lc3NhZ2Vsb29wLnNlcnZlci52Mi5VbnN1YnNjcmliZVJlc3BvbnNlElUKBlN1cnZleRIkLm1lc3NhZ2Vsb29wLnNlcnZlci52Mi5TdXJ2ZXlSZXF1ZXN0GiUubWVzc2FnZWxvb3Auc2VydmVyLnYyLlN1cnZleVJlc3BvbnNlEmQKC0dldFByZXNlbmNlEikubWVzc2FnZWxvb3Auc2VydmVyLnYyLkdldFByZXNlbmNlUmVxdWVzdBoqLm1lc3NhZ2Vsb29wLnNlcnZlci52Mi5HZXRQcmVzZW5jZVJlc3BvbnNlEmEKCkdldEhpc3RvcnkSKC5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuR2V0SGlzdG9yeVJlcXVlc3QaKS5tZXNzYWdlbG9vcC5zZXJ2ZXIudjIuR2V0SGlzdG9yeVJlc3BvbnNlEmQKC0dldENoYW5uZWxzEikubWVzc2FnZWxvb3Auc2VydmVyLnYyLkdldENoYW5uZWxzUmVxdWVzdBoqLm1lc3NhZ2Vsb29wLnNlcnZlci52Mi5HZXRDaGFubmVsc1Jlc3BvbnNlQlZaVGdpdGh1Yi5jb20vZGVlcGxvb3BsYWJzL21lc3NhZ2Vsb29wL3Byb3RvY29sL2dlbnByb3RvL21lc3NhZ2Vsb29wL3NlcnZlci92MjtzZXJ2ZXJ2MmIGcHJvdG8z", [file_messageloop_shared_v2_errors, file_messageloop_shared_v2_types]);
 
 /**
  * @generated from message messageloop.server.v2.Publication
@@ -133,6 +137,12 @@ export const PublishRequestSchema: GenMessage<PublishRequest> = /*@__PURE__*/
  * @generated from message messageloop.server.v2.PublishResponse
  */
 export type PublishResponse = Message<"messageloop.server.v2.PublishResponse"> & {
+  /**
+   * One result per request publication, in request order.
+   *
+   * @generated from field: repeated messageloop.server.v2.PublicationResult results = 1;
+   */
+  results: PublicationResult[];
 };
 
 /**
@@ -141,6 +151,86 @@ export type PublishResponse = Message<"messageloop.server.v2.PublishResponse"> &
  */
 export const PublishResponseSchema: GenMessage<PublishResponse> = /*@__PURE__*/
   messageDesc(file_messageloop_server_v2_api, 2);
+
+/**
+ * Outcome of one PublishRequest publication: the caller's id echoed back
+ * plus one TargetResult per attempted target.
+ *
+ * @generated from message messageloop.server.v2.PublicationResult
+ */
+export type PublicationResult = Message<"messageloop.server.v2.PublicationResult"> & {
+  /**
+   * Echo of the corresponding Publication.id (the caller's correlation key).
+   *
+   * @generated from field: string id = 1;
+   */
+  id: string;
+
+  /**
+   * One entry per target (session targets from the explicit list and user
+   * fan-out, then channel targets, in request order). Out-of-scope targets
+   * report their erasure; a publication whose payload cannot be encoded
+   * reports every named target with the encode failure; a publication with
+   * no destination attempts nothing and carries no targets.
+   *
+   * @generated from field: repeated messageloop.server.v2.TargetResult targets = 2;
+   */
+  targets: TargetResult[];
+};
+
+/**
+ * Describes the message messageloop.server.v2.PublicationResult.
+ * Use `create(PublicationResultSchema)` to create a new message.
+ */
+export const PublicationResultSchema: GenMessage<PublicationResult> = /*@__PURE__*/
+  messageDesc(file_messageloop_server_v2_api, 3);
+
+/**
+ * Outcome of one publish target.
+ *
+ * @generated from message messageloop.server.v2.TargetResult
+ */
+export type TargetResult = Message<"messageloop.server.v2.TargetResult"> & {
+  /**
+   * @generated from oneof messageloop.server.v2.TargetResult.target
+   */
+  target: {
+    /**
+     * @generated from field: string channel = 1;
+     */
+    value: string;
+    case: "channel";
+  } | {
+    /**
+     * @generated from field: string session_id = 2;
+     */
+    value: string;
+    case: "sessionId";
+  } | { case: undefined; value?: undefined };
+
+  /**
+   * Stream position when the publication entered the channel's history.
+   * Unset for session-directed deliveries (no channel position) and for
+   * transient publications (add_history=false or a transient-only channel).
+   *
+   * @generated from field: messageloop.shared.v2.Position position = 3;
+   */
+  position?: Position;
+
+  /**
+   * Failure reason; unset on success.
+   *
+   * @generated from field: messageloop.shared.v2.Error error = 4;
+   */
+  error?: Error;
+};
+
+/**
+ * Describes the message messageloop.server.v2.TargetResult.
+ * Use `create(TargetResultSchema)` to create a new message.
+ */
+export const TargetResultSchema: GenMessage<TargetResult> = /*@__PURE__*/
+  messageDesc(file_messageloop_server_v2_api, 4);
 
 /**
  * @generated from message messageloop.server.v2.SurveyRequest
@@ -177,7 +267,7 @@ export type SurveyRequest = Message<"messageloop.server.v2.SurveyRequest"> & {
  * Use `create(SurveyRequestSchema)` to create a new message.
  */
 export const SurveyRequestSchema: GenMessage<SurveyRequest> = /*@__PURE__*/
-  messageDesc(file_messageloop_server_v2_api, 3);
+  messageDesc(file_messageloop_server_v2_api, 5);
 
 /**
  * @generated from message messageloop.server.v2.SurveyResponse
@@ -192,6 +282,15 @@ export type SurveyResponse = Message<"messageloop.server.v2.SurveyResponse"> & {
    * @generated from field: repeated messageloop.server.v2.SurveyResult results = 2;
    */
   results: SurveyResult[];
+
+  /**
+   * Number of sessions that actually received the survey request: local
+   * sends plus every cluster node's sends. A node that failed contributes 0
+   * (and reports its failure as an empty-session_id result row).
+   *
+   * @generated from field: int32 asked = 3;
+   */
+  asked: number;
 };
 
 /**
@@ -199,7 +298,7 @@ export type SurveyResponse = Message<"messageloop.server.v2.SurveyResponse"> & {
  * Use `create(SurveyResponseSchema)` to create a new message.
  */
 export const SurveyResponseSchema: GenMessage<SurveyResponse> = /*@__PURE__*/
-  messageDesc(file_messageloop_server_v2_api, 4);
+  messageDesc(file_messageloop_server_v2_api, 6);
 
 /**
  * @generated from message messageloop.server.v2.SurveyResult
@@ -231,7 +330,7 @@ export type SurveyResult = Message<"messageloop.server.v2.SurveyResult"> & {
  * Use `create(SurveyResultSchema)` to create a new message.
  */
 export const SurveyResultSchema: GenMessage<SurveyResult> = /*@__PURE__*/
-  messageDesc(file_messageloop_server_v2_api, 5);
+  messageDesc(file_messageloop_server_v2_api, 7);
 
 /**
  * @generated from message messageloop.server.v2.DisconnectRequest
@@ -243,6 +342,10 @@ export type DisconnectRequest = Message<"messageloop.server.v2.DisconnectRequest
   sessions: string[];
 
   /**
+   * Disconnect code delivered to the sessions. Valid values: 0 (unspecified),
+   * 3000 (normal closure), and 3500-3516; anything else is rejected with
+   * InvalidArgument. WebSocket close frames carry the code in 16 bits.
+   *
    * @generated from field: uint32 code = 2;
    */
   code: number;
@@ -270,7 +373,7 @@ export type DisconnectRequest = Message<"messageloop.server.v2.DisconnectRequest
  * Use `create(DisconnectRequestSchema)` to create a new message.
  */
 export const DisconnectRequestSchema: GenMessage<DisconnectRequest> = /*@__PURE__*/
-  messageDesc(file_messageloop_server_v2_api, 6);
+  messageDesc(file_messageloop_server_v2_api, 8);
 
 /**
  * @generated from message messageloop.server.v2.DisconnectResponse
@@ -287,7 +390,7 @@ export type DisconnectResponse = Message<"messageloop.server.v2.DisconnectRespon
  * Use `create(DisconnectResponseSchema)` to create a new message.
  */
 export const DisconnectResponseSchema: GenMessage<DisconnectResponse> = /*@__PURE__*/
-  messageDesc(file_messageloop_server_v2_api, 7);
+  messageDesc(file_messageloop_server_v2_api, 9);
 
 /**
  * @generated from message messageloop.server.v2.SubscribeRequest
@@ -321,7 +424,7 @@ export type SubscribeRequest = Message<"messageloop.server.v2.SubscribeRequest">
  * Use `create(SubscribeRequestSchema)` to create a new message.
  */
 export const SubscribeRequestSchema: GenMessage<SubscribeRequest> = /*@__PURE__*/
-  messageDesc(file_messageloop_server_v2_api, 8);
+  messageDesc(file_messageloop_server_v2_api, 10);
 
 /**
  * @generated from message messageloop.server.v2.SubscribeResponse
@@ -338,7 +441,7 @@ export type SubscribeResponse = Message<"messageloop.server.v2.SubscribeResponse
  * Use `create(SubscribeResponseSchema)` to create a new message.
  */
 export const SubscribeResponseSchema: GenMessage<SubscribeResponse> = /*@__PURE__*/
-  messageDesc(file_messageloop_server_v2_api, 9);
+  messageDesc(file_messageloop_server_v2_api, 11);
 
 /**
  * @generated from message messageloop.server.v2.UnsubscribeRequest
@@ -372,7 +475,7 @@ export type UnsubscribeRequest = Message<"messageloop.server.v2.UnsubscribeReque
  * Use `create(UnsubscribeRequestSchema)` to create a new message.
  */
 export const UnsubscribeRequestSchema: GenMessage<UnsubscribeRequest> = /*@__PURE__*/
-  messageDesc(file_messageloop_server_v2_api, 10);
+  messageDesc(file_messageloop_server_v2_api, 12);
 
 /**
  * @generated from message messageloop.server.v2.UnsubscribeResponse
@@ -389,7 +492,7 @@ export type UnsubscribeResponse = Message<"messageloop.server.v2.UnsubscribeResp
  * Use `create(UnsubscribeResponseSchema)` to create a new message.
  */
 export const UnsubscribeResponseSchema: GenMessage<UnsubscribeResponse> = /*@__PURE__*/
-  messageDesc(file_messageloop_server_v2_api, 11);
+  messageDesc(file_messageloop_server_v2_api, 13);
 
 /**
  * @generated from message messageloop.server.v2.GetPresenceRequest
@@ -406,16 +509,34 @@ export type GetPresenceRequest = Message<"messageloop.server.v2.GetPresenceReque
  * Use `create(GetPresenceRequestSchema)` to create a new message.
  */
 export const GetPresenceRequestSchema: GenMessage<GetPresenceRequest> = /*@__PURE__*/
-  messageDesc(file_messageloop_server_v2_api, 12);
+  messageDesc(file_messageloop_server_v2_api, 14);
 
 /**
  * @generated from message messageloop.server.v2.GetPresenceResponse
  */
 export type GetPresenceResponse = Message<"messageloop.server.v2.GetPresenceResponse"> & {
   /**
-   * @generated from field: map<string, messageloop.server.v2.PresenceInfo> clients = 1;
+   * Channel members keyed by session ID.
+   *
+   * @generated from field: map<string, messageloop.shared.v2.PresenceInfo> clients = 1;
    */
   clients: { [key: string]: PresenceInfo };
+
+  /**
+   * Total channel occupancy, including clients dropped from clients by the
+   * snapshot truncation policy.
+   *
+   * @generated from field: int32 occupancy = 2;
+   */
+  occupancy: number;
+
+  /**
+   * True when clients was truncated to the snapshot policy limit (callers
+   * without presence.large_snapshot).
+   *
+   * @generated from field: bool truncated = 3;
+   */
+  truncated: boolean;
 };
 
 /**
@@ -423,41 +544,7 @@ export type GetPresenceResponse = Message<"messageloop.server.v2.GetPresenceResp
  * Use `create(GetPresenceResponseSchema)` to create a new message.
  */
 export const GetPresenceResponseSchema: GenMessage<GetPresenceResponse> = /*@__PURE__*/
-  messageDesc(file_messageloop_server_v2_api, 13);
-
-/**
- * @generated from message messageloop.server.v2.PresenceInfo
- */
-export type PresenceInfo = Message<"messageloop.server.v2.PresenceInfo"> & {
-  /**
-   * @generated from field: string session_id = 1;
-   */
-  sessionId: string;
-
-  /**
-   * @generated from field: string user_id = 2;
-   */
-  userId: string;
-
-  /**
-   * Connect.client_id（设备/端），不是 session
-   *
-   * @generated from field: string client_id = 3;
-   */
-  clientId: string;
-
-  /**
-   * @generated from field: int64 connected_at = 4;
-   */
-  connectedAt: bigint;
-};
-
-/**
- * Describes the message messageloop.server.v2.PresenceInfo.
- * Use `create(PresenceInfoSchema)` to create a new message.
- */
-export const PresenceInfoSchema: GenMessage<PresenceInfo> = /*@__PURE__*/
-  messageDesc(file_messageloop_server_v2_api, 14);
+  messageDesc(file_messageloop_server_v2_api, 15);
 
 /**
  * @generated from message messageloop.server.v2.GetHistoryRequest
@@ -477,6 +564,15 @@ export type GetHistoryRequest = Message<"messageloop.server.v2.GetHistoryRequest
    * @generated from field: int32 limit = 3;
    */
   limit: number;
+
+  /**
+   * Latest-N read mode: ignore since and return the newest limit retained
+   * publications in ascending order. Publications are always returned in
+   * ascending offset order in both modes.
+   *
+   * @generated from field: bool latest = 4;
+   */
+  latest: boolean;
 };
 
 /**
@@ -484,7 +580,7 @@ export type GetHistoryRequest = Message<"messageloop.server.v2.GetHistoryRequest
  * Use `create(GetHistoryRequestSchema)` to create a new message.
  */
 export const GetHistoryRequestSchema: GenMessage<GetHistoryRequest> = /*@__PURE__*/
-  messageDesc(file_messageloop_server_v2_api, 15);
+  messageDesc(file_messageloop_server_v2_api, 16);
 
 /**
  * @generated from message messageloop.server.v2.GetHistoryResponse
@@ -494,6 +590,38 @@ export type GetHistoryResponse = Message<"messageloop.server.v2.GetHistoryRespon
    * @generated from field: repeated messageloop.server.v2.HistoryPublication publications = 1;
    */
   publications: HistoryPublication[];
+
+  /**
+   * Cursor for the next since-mode page: the last returned publication's
+   * offset + 1 (same epoch), or the requested since offset when the page is
+   * empty. Unset in latest mode — to keep reading forward (newer) from a
+   * latest page, pass its oldest publication's offset + 1 as since.
+   *
+   * @generated from field: messageloop.shared.v2.Position next_since = 2;
+   */
+  nextSince?: Position;
+
+  /**
+   * True when the retained history still has entries beyond this page:
+   * newer than the page in since mode, older than the page's oldest entry
+   * in latest mode.
+   *
+   * @generated from field: bool has_more = 3;
+   */
+  hasMore: boolean;
+
+  /**
+   * True when the page cannot prove full coverage of the retained range
+   * (reported truthfully in both modes).
+   *
+   * @generated from field: bool gap = 4;
+   */
+  gap: boolean;
+
+  /**
+   * @generated from field: messageloop.shared.v2.GapReason gap_reason = 5;
+   */
+  gapReason: GapReason;
 };
 
 /**
@@ -501,7 +629,7 @@ export type GetHistoryResponse = Message<"messageloop.server.v2.GetHistoryRespon
  * Use `create(GetHistoryResponseSchema)` to create a new message.
  */
 export const GetHistoryResponseSchema: GenMessage<GetHistoryResponse> = /*@__PURE__*/
-  messageDesc(file_messageloop_server_v2_api, 16);
+  messageDesc(file_messageloop_server_v2_api, 17);
 
 /**
  * @generated from message messageloop.server.v2.HistoryPublication
@@ -523,11 +651,6 @@ export type HistoryPublication = Message<"messageloop.server.v2.HistoryPublicati
   time: bigint;
 
   /**
-   * @generated from field: string id = 4;
-   */
-  id: string;
-
-  /**
    * @generated from field: messageloop.shared.v2.Metadata metadata = 5;
    */
   metadata?: Metadata;
@@ -538,7 +661,7 @@ export type HistoryPublication = Message<"messageloop.server.v2.HistoryPublicati
  * Use `create(HistoryPublicationSchema)` to create a new message.
  */
 export const HistoryPublicationSchema: GenMessage<HistoryPublication> = /*@__PURE__*/
-  messageDesc(file_messageloop_server_v2_api, 17);
+  messageDesc(file_messageloop_server_v2_api, 18);
 
 /**
  * @generated from message messageloop.server.v2.GetChannelsRequest
@@ -551,7 +674,7 @@ export type GetChannelsRequest = Message<"messageloop.server.v2.GetChannelsReque
  * Use `create(GetChannelsRequestSchema)` to create a new message.
  */
 export const GetChannelsRequestSchema: GenMessage<GetChannelsRequest> = /*@__PURE__*/
-  messageDesc(file_messageloop_server_v2_api, 18);
+  messageDesc(file_messageloop_server_v2_api, 19);
 
 /**
  * @generated from message messageloop.server.v2.GetChannelsResponse
@@ -568,7 +691,7 @@ export type GetChannelsResponse = Message<"messageloop.server.v2.GetChannelsResp
  * Use `create(GetChannelsResponseSchema)` to create a new message.
  */
 export const GetChannelsResponseSchema: GenMessage<GetChannelsResponse> = /*@__PURE__*/
-  messageDesc(file_messageloop_server_v2_api, 19);
+  messageDesc(file_messageloop_server_v2_api, 20);
 
 /**
  * @generated from message messageloop.server.v2.ChannelInfo
@@ -590,7 +713,7 @@ export type ChannelInfo = Message<"messageloop.server.v2.ChannelInfo"> & {
  * Use `create(ChannelInfoSchema)` to create a new message.
  */
 export const ChannelInfoSchema: GenMessage<ChannelInfo> = /*@__PURE__*/
-  messageDesc(file_messageloop_server_v2_api, 20);
+  messageDesc(file_messageloop_server_v2_api, 21);
 
 /**
  * @generated from service messageloop.server.v2.APIService

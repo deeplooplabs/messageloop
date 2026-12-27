@@ -294,6 +294,20 @@ export function payloadToMessage(payload: Payload, id: string, type: string = "m
 }
 
 /**
+ * Server-stamped publisher identity of a received message (PRR-10). The
+ * server fills it from the publishing session's identity; server-side
+ * publications (Server API) carry null.
+ */
+export interface ClientInfo {
+  /** Authenticated user ID of the publishing session. */
+  userId: string;
+  /** Connect.client_id (device/endpoint) of the publishing session. */
+  clientId: string;
+  /** Server-assigned session ID of the publishing session. */
+  sessionId: string;
+}
+
+/**
  * Received message from a subscribed channel.
  */
 export interface ReceivedMessage {
@@ -310,6 +324,15 @@ export interface ReceivedMessage {
   offsetSet: boolean;
   /** True when the message was delivered by a recovery replay. */
   replay: boolean;
+  /**
+   * Original server-stamped publish time, Unix epoch milliseconds (PRR-10).
+   * Persisted with history, so replays carry the original time; 0n when the
+   * server did not stamp one.
+   */
+  publishTime: bigint;
+  /** Server-stamped publisher identity (PRR-10); null for server-side
+   * publications (Server API) and absent stamps. */
+  clientInfo: ClientInfo | null;
   /** The decoded message */
   message: Message;
 }
@@ -322,6 +345,8 @@ export function protoToReceivedMessage(msg: {
   channel: string;
   position?: { streamEpoch: string; offset?: bigint };
   replay?: boolean;
+  publishTime?: bigint;
+  clientInfo?: ClientInfo | null;
   payload?: Payload;
 }): ReceivedMessage {
   return {
@@ -330,6 +355,8 @@ export function protoToReceivedMessage(msg: {
     offset: msg.position?.offset ?? 0n,
     offsetSet: msg.position?.offset !== undefined,
     replay: msg.replay || false,
+    publishTime: msg.publishTime ?? 0n,
+    clientInfo: msg.clientInfo ?? null,
     message: payloadToMessage(msg.payload || null as any, msg.id),
   };
 }

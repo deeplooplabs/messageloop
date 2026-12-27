@@ -448,10 +448,21 @@ func TestClientSession_HandleMessage_Publish_BeforeAuth(t *testing.T) {
 		t.Error("Transport should be closed after publish before auth")
 	}
 
+	// D19: the close is 3501 (bad request) and the BAD_REQUEST envelope went
+	// out first.
 	reason := transport.getCloseReason()
-	if reason.Code != DisconnectInvalidToken.Code {
-		t.Errorf("Close code should be %d (invalid token), got %d", DisconnectInvalidToken.Code, reason.Code)
+	if reason.Code != DisconnectBadRequest.Code {
+		t.Errorf("Close code should be %d (bad request), got %d", DisconnectBadRequest.Code, reason.Code)
 	}
+	require.Equal(t, 1, transport.getMessageCount(), "exactly one error envelope before the close")
+	var out clientpb.OutboundMessage
+	require.NoError(t, (JSONMarshaler{}).Unmarshal(transport.getLastMessage(), &out))
+	errEnv := out.GetError()
+	require.NotNil(t, errEnv, "the pre-close frame must be an error envelope")
+	require.Equal(t, "BAD_REQUEST", errEnv.GetCode())
+	require.Equal(t, "client_error", errEnv.GetType())
+	require.Equal(t, "frame received before connect", errEnv.GetMessage())
+	require.Equal(t, msg.Id, out.Id, "the error envelope must echo the request ID")
 }
 
 func TestClientSession_HandleMessage_Publish_AfterAuth(t *testing.T) {
@@ -845,7 +856,8 @@ func TestClientSession_Send_TransportError(t *testing.T) {
 }
 
 // assertDisconnectBeforeAuth handles a message before Connect and asserts the
-// client is disconnected with DisconnectInvalidToken.
+// D19 sequence: a BAD_REQUEST error envelope first ("frame received before
+// connect", echoing the request's envelope ID), then the coded 3501 close.
 func assertDisconnectBeforeAuth(t *testing.T, msg *clientpb.InboundMessage) {
 	t.Helper()
 	ctx := context.Background()
@@ -867,9 +879,20 @@ func assertDisconnectBeforeAuth(t *testing.T, msg *clientpb.InboundMessage) {
 	}
 
 	reason := transport.getCloseReason()
-	if reason.Code != DisconnectInvalidToken.Code {
-		t.Errorf("Close code should be %d (invalid token), got %d", DisconnectInvalidToken.Code, reason.Code)
+	if reason.Code != DisconnectBadRequest.Code {
+		t.Errorf("Close code should be %d (bad request), got %d", DisconnectBadRequest.Code, reason.Code)
 	}
+
+	// The error frame precedes the close and answers the offending request.
+	require.Equal(t, 1, transport.getMessageCount(), "exactly one error envelope before the close")
+	var out clientpb.OutboundMessage
+	require.NoError(t, (JSONMarshaler{}).Unmarshal(transport.getLastMessage(), &out))
+	errEnv := out.GetError()
+	require.NotNil(t, errEnv, "the pre-close frame must be an error envelope")
+	require.Equal(t, "BAD_REQUEST", errEnv.GetCode())
+	require.Equal(t, "client_error", errEnv.GetType())
+	require.Equal(t, "frame received before connect", errEnv.GetMessage())
+	require.Equal(t, msg.Id, out.Id, "the error envelope must echo the request ID")
 }
 
 func TestClientSession_HandleMessage_Subscribe_BeforeAuth(t *testing.T) {
@@ -897,7 +920,7 @@ func TestClientSession_HandleMessage_Unsubscribe_BeforeAuth(t *testing.T) {
 		Id: "msg-1",
 		Envelope: &clientpb.InboundMessage_Unsubscribe{
 			Unsubscribe: &clientpb.Unsubscribe{
-				Subscriptions: []*clientpb.Subscription{{Channel: "channel-1"}},
+				Channels: []string{"channel-1"},
 			},
 		},
 	})
@@ -942,14 +965,14 @@ func TestClientSession_HandleMessage_Unsupported(t *testing.T) {
 	// Reset transport messages
 	transport.messages = nil
 
-	// Try unsubscribe (returns TODO error)
+	// Try unsubscribe for a channel the session does not hold: PRR-08 reports
+	// the per-channel failure as its own error envelope (naming the channel)
+	// and still acks the request with an empty channel list.
 	unsubMsg := &clientpb.InboundMessage{
 		Id: "msg-2",
 		Envelope: &clientpb.InboundMessage_Unsubscribe{
 			Unsubscribe: &clientpb.Unsubscribe{
-				Subscriptions: []*clientpb.Subscription{
-					{Channel: "channel-1"},
-				},
+				Channels: []string{"channel-1"},
 			},
 		},
 	}
@@ -959,9 +982,27 @@ func TestClientSession_HandleMessage_Unsupported(t *testing.T) {
 		t.Errorf("HandleMessage() Unsubscribe should not return error, got %v", err)
 	}
 
-	// Should send UnsubscribeAck response
-	if transport.getMessageCount() != 1 {
-		t.Errorf("Transport should have 1 message, got %d", transport.getMessageCount())
+	// The per-channel error is followed by the UnsubscribeAck response.
+	if transport.getMessageCount() != 2 {
+		t.Fatalf("Transport should have 2 messages (error + ack), got %d", transport.getMessageCount())
+	}
+	var errEnv clientpb.OutboundMessage
+	decoder := JSONMarshaler{}
+	if err := decoder.Unmarshal(transport.getMessage(0), &errEnv); err != nil {
+		t.Fatalf("decode error envelope: %v", err)
+	}
+	if e := errEnv.GetError(); e == nil || e.GetCode() != "BAD_REQUEST" || e.GetMetadata().GetFields()["channel"].GetStringValue() != "channel-1" {
+		t.Errorf("first frame = %v, want BAD_REQUEST naming channel-1 in metadata", errEnv.GetError())
+	}
+	var ack clientpb.OutboundMessage
+	if err := decoder.Unmarshal(transport.getMessage(1), &ack); err != nil {
+		t.Fatalf("decode ack: %v", err)
+	}
+	if ack.GetUnsubscribeAck() == nil {
+		t.Errorf("second frame = %v, want UnsubscribeAck", ack.GetUnsubscribeAck())
+	}
+	if got := ack.GetUnsubscribeAck().GetChannels(); len(got) != 0 {
+		t.Errorf("ack channels = %v, want empty", got)
 	}
 }
 
@@ -1315,6 +1356,14 @@ func (f *fakeHistoryBroker) History(ch string, sinceOffset uint64, limit int) (*
 	return &HistoryPage{Publications: result}, nil
 }
 
+func (f *fakeHistoryBroker) HistoryLatest(ch string, limit int) (*HistoryPage, error) {
+	start := 0
+	if limit > 0 && len(f.pubs) > limit {
+		start = len(f.pubs) - limit
+	}
+	return &HistoryPage{Publications: f.pubs[start:]}, nil
+}
+
 func TestNode_Connect_RecoveryIDsMatchRealtime(t *testing.T) {
 	ctx := context.Background()
 	node := NewNode(nil)
@@ -1606,3 +1655,7 @@ func BenchmarkClientSession_Marshal_Protobuf(b *testing.B) {
 
 // Epoch satisfies the Broker interface epoch capability (no epoch concept).
 func (b *fakeHistoryBroker) Epoch() string { return "" }
+
+func (f *fakeHistoryBroker) HistorySinceTime(ch string, sinceTimeMs int64, limit int) (*HistoryPage, error) {
+	return nil, nil
+}

@@ -998,7 +998,9 @@ func transportHasPublishAck(t *testing.T, transport *takeoverTransport, id strin
 func transportHasRPCReply(t *testing.T, transport *takeoverTransport, id string) bool {
 	t.Helper()
 	for _, message := range decodeTransportMessages(t, transport) {
-		if reply := message.GetRpcReply(); reply != nil && reply.RequestId == id {
+		// The reply is correlated by the envelope ID echoing the request id;
+		// the wire RpcReply itself carries no request id anymore.
+		if message.GetRpcReply() != nil && message.GetId() == id {
 			return true
 		}
 	}

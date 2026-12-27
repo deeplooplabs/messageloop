@@ -411,12 +411,15 @@ func runPhase06Transient(ctx context.Context, api *chatroom.APIClient) {
 	})
 	check(alice.hasText("invisible whisper"), "transient message delivered to online subscriber")
 
-	// ...but they never enter the persisted history.
+	// ...but they never enter the persisted history. HistoryPublication has
+	// no publisher id (D14), so the check reads the JSON payload's text
+	// field instead.
 	history, err := api.History(ctx, chatroom.Lobby, 0, 100)
 	check(err == nil, "server API GetHistory ok (err=%v)", err)
 	transientInHistory := false
 	for _, pub := range history {
-		if strings.Contains(pub.Id, "invisible-whisper") {
+		text := pub.GetPayload().GetJson().GetFields()["text"].GetStringValue()
+		if strings.Contains(text, "invisible whisper") {
 			transientInHistory = true
 		}
 	}

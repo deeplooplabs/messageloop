@@ -11,13 +11,16 @@ import type {
   IClient,
   PresenceEvent,
   PresenceSnapshot,
+  SubRefreshAck,
+  SubRefreshItem,
   SurveyAnswer,
   GapNotice,
   RecoveryCompleteInfo,
+  SubscriptionChange,
 } from "./types";
 
 import { WebSocketTransport } from "../transport/websocket";
-import { DisconnectError } from "./disconnect";
+import { DisconnectError, disconnectFromErrorEnvelope } from "./disconnect";
 import { jsonCodec, protobufCodec } from "../transport/codec";
 import {
   createConnectMessage,
@@ -28,6 +31,7 @@ import {
   createPingMessage,
   createPongMessage,
   createPresenceQueryMessage,
+  createPresenceUpdateMessage,
   createSurveyRequestMessage,
   createSubRefreshMessage,
   createSurveyReplyMessage,
@@ -40,6 +44,8 @@ import {
   surveyAnswerFromPB,
   gapNoticeFromPB,
   recoveryCompleteFromPB,
+  subscribedChangeFromPB,
+  unsubscribedChangeFromPB,
 } from "../message";
 
 /**
@@ -159,7 +165,9 @@ export class MessageLoopClient implements IClient {
   // Legacy handlers (for backward compatibility)
   private messageHandler: ((messages: ReceivedMessage[]) => void) | null = null;
   private errorHandler: ((error: Error) => void) | null = null;
-  private connectedHandler: ((sessionId: string) => void) | null = null;
+  private connectedHandler:
+    | ((sessionId: string, resumed: boolean) => void)
+    | null = null;
   private closedHandler: (() => void) | null = null;
 
   // Subscriptions: channel -> optional subscription token
@@ -220,10 +228,23 @@ export class MessageLoopClient implements IClient {
   private recoveryHandler: ((info: RecoveryCompleteInfo) => void) | null =
     null;
 
+  // Server-initiated subscription change handler (PRR-11)
+  private subscribedChangeHandler:
+    | ((change: SubscriptionChange) => void)
+    | null = null;
+
   // Presence query pending replies, keyed by the inbound message id
   private pendingPresence: Map<
     string,
     { resolve: (snap: PresenceSnapshot) => void; reject: (err: Error) => void }
+  > = new Map();
+
+  // SubRefresh pending replies (PRR-12), keyed by the inbound message id.
+  // Per-item failures travel as separate error frames (onError), so the ack
+  // is always the call's completion.
+  private pendingSubRefresh: Map<
+    string,
+    { resolve: (ack: SubRefreshAck) => void; reject: (err: Error) => void }
   > = new Map();
 
   // Client-initiated surveys, keyed by the inbound message id; resolved by a
@@ -276,6 +297,20 @@ export class MessageLoopClient implements IClient {
   // Session resumption state
   private epoch: string = "";
   private channelOffsets: Map<string, bigint> = new Map();
+
+  /**
+   * Position-deduplication state (PRR-14, used only when
+   * `dedupeByPosition` is on): the highest delivered offset per
+   * `(stream_epoch, channel)` — the dedupe key is the delivery-position
+   * triple, not Message.id (ids repeat after an epoch reset; transient
+   * messages carry no position and are never deduplicated). Same-channel
+   * publications are ordered (P1-19), so "at or below the high-water mark"
+   * is exactly "already delivered once". The map lives in process memory for
+   * the client's lifetime and is deliberately not reset on reconnect: a
+   * resumed session's replay of already-seen offsets is deduplicated too.
+   * One entry per (epoch, channel) — bounded, and never persisted.
+   */
+  private dedupeWatermarks: Map<string, bigint> = new Map();
 
   /**
    * Create a new MessageLoop client.
@@ -475,7 +510,7 @@ export class MessageLoopClient implements IClient {
         );
 
         // v2 delivers no recovery batches on Connected: any recovery replay
-        // arrives as streamed Publication envelopes (replay=true) followed by
+        // arrives as streamed publication envelopes (MessageBatch, replay=true) followed by
         // one RecoverComplete per channel after the bare Connected frame.
         // Presence snapshots ride separate Presence envelopes.
 
@@ -493,7 +528,7 @@ export class MessageLoopClient implements IClient {
 
         // Notify connected handler
         if (this.connectedHandler && this.sessionId) {
-          this.connectedHandler(this.sessionId);
+          this.connectedHandler(this.sessionId, resumed);
         }
         break;
       }
@@ -532,7 +567,7 @@ export class MessageLoopClient implements IClient {
         }
 
         // v2 delivers no recovery batches on SubscribeAck: the per-channel
-        // replay stream (Publication replay=true + RecoverComplete) follows
+        // replay stream (publication frames replay=true + RecoverComplete) follows
         // the bare ack. Presence snapshots still ride the ack; dispatch them
         // after the subscription write-back above.
         for (const snap of parsed.data.presence || []) {
@@ -543,7 +578,8 @@ export class MessageLoopClient implements IClient {
 
       case "unsubscribeAck": {
         // Same contract as the subscribeAck above, for unsubscribe(): the
-        // ack's envelope id echoes the request id.
+        // ack's envelope id echoes the request id, and its channels list the
+        // channels of the request that were successfully unsubscribed.
         const pendingUnsub = this.pendingSubAck.get(parsed.id);
         if (pendingUnsub) {
           this.pendingSubAck.delete(parsed.id);
@@ -555,8 +591,7 @@ export class MessageLoopClient implements IClient {
         // channels and their recovery offsets are dropped only once the
         // server confirmed the removal, so a later resubscribe + reconnect
         // cannot replay stale history.
-        for (const sub of parsed.data.subscriptions || []) {
-          const channel = sub?.channel;
+        for (const channel of parsed.data.channels || []) {
           if (typeof channel === "string" && channel.length > 0) {
             this.subscribedChannels.delete(channel);
             this.channelOffsets.delete(channel);
@@ -625,7 +660,7 @@ export class MessageLoopClient implements IClient {
         break;
       }
 
-      case "presence": {
+      case "presenceSnapshot": {
         // A same-id snapshot resolves a pending PresenceQuery; snapshot
         // replies without a pending match (pushed after Connected) are simply
         // dispatched to onPresenceSnapshot.
@@ -678,6 +713,36 @@ export class MessageLoopClient implements IClient {
         break;
       }
 
+      case "subscribed": {
+        // Server-initiated subscription addition (PRR-11): the Server API
+        // subscribed this session. The entries enter the local bookkeeping
+        // (a later reconnect resubscribes to them) before the handler runs.
+        this.handleSubscribed(parsed.data);
+        break;
+      }
+
+      case "unsubscribed": {
+        // Server-initiated subscription removal (PRR-11): a Server API
+        // unsubscribe or a SubRefresh ACL revocation. The channels leave the
+        // local bookkeeping (mirroring the unsubscribeAck case) before the
+        // handler runs.
+        this.handleUnsubscribed(parsed.data);
+        break;
+      }
+
+      case "subRefreshAck": {
+        // A same-id ack resolves a pending SubRefresh with the revoked list
+        // (PRR-12); acks without a pending match (stale, or after a
+        // close/disconnect cleanup) are dropped. Per-item failures traveled
+        // as separate error frames, so the ack is the call's completion.
+        const pending = this.pendingSubRefresh.get(parsed.id);
+        if (pending) {
+          this.pendingSubRefresh.delete(parsed.id);
+          pending.resolve({ revoked: parsed.data?.revoked ?? [] });
+        }
+        break;
+      }
+
       case "ping": {
         // The server probes us: answer with a Pong carrying the same id
         // (an empty id still gets a Pong) and treat the exchange as
@@ -713,9 +778,25 @@ export class MessageLoopClient implements IClient {
       }
 
       case "error": {
-        const error = new Error(parsed.data.message || "Server error");
-        (error as any).code = parsed.data.code;
-        (error as any).type = parsed.data.type;
+        // DISCONNECT_ERROR envelope (PRR-14, P1-21): on transports without a
+        // close frame the server explains the hangup with an error envelope
+        // carrying the numeric disconnect code in metadata.disconnect_code.
+        // Unify it into the same DisconnectError the WebSocket close-frame
+        // path produces (numeric code + reason) so the reconnect policy
+        // (terminal / rejectsResume) and the application see one error shape.
+        // Every other error envelope — and a DISCONNECT_ERROR with missing or
+        // malformed metadata — keeps the plain-error behavior below.
+        const disconnect = disconnectFromErrorEnvelope(parsed.data);
+        const error: Error = disconnect ?? new Error(parsed.data.message || "Server error");
+        if (!disconnect) {
+          (error as any).code = parsed.data.code;
+          (error as any).type = parsed.data.type;
+        } else {
+          // Record the verdict before routing so both the connecting
+          // fail-fast below (which bypasses handleError) and the reconnect
+          // policy can read it.
+          this.lastDisconnect = disconnect;
+        }
 
         // The server echoes the request id on error envelopes: route to the
         // pending RPC so the caller fails fast instead of waiting for the
@@ -792,6 +873,16 @@ export class MessageLoopClient implements IClient {
           break;
         }
 
+        if (disconnect) {
+          // Connected state, disconnect verdict: the server is hanging up
+          // (the transport close follows). Feed it through the same path a
+          // transport-level DisconnectError takes — notify the handler and
+          // run the reconnect flow — instead of treating it as a benign
+          // application-level error.
+          this.handleError(disconnect);
+          break;
+        }
+
         // Connected state: this is an application-level error (ACL denial,
         // server-side RPC failure, ...). Notify the handler but do not tear
         // down the connection.
@@ -813,6 +904,8 @@ export class MessageLoopClient implements IClient {
     channel: string;
     position?: { streamEpoch: string; offset?: bigint };
     replay?: boolean;
+    publishTime?: bigint;
+    clientInfo?: { userId: string; clientId: string; sessionId: string } | null;
     payload?: any;
   }>): void {
     const messages: ReceivedMessage[] = [];
@@ -822,12 +915,28 @@ export class MessageLoopClient implements IClient {
       if (!m.replay && m.position?.offset !== undefined && m.channel) {
         this.channelOffsets.set(m.channel, m.position.offset);
       }
+      // Position dedupe (PRR-14, dedupeByPosition): evaluated per message so
+      // a batched publication frame is deduplicated entry by entry. Messages
+      // without a position (transient) are never deduplicated.
+      if (
+        this.options.dedupeByPosition &&
+        m.channel &&
+        m.position?.offset !== undefined
+      ) {
+        if (!this.shouldDeliverPosition(m.position.streamEpoch || "", m.channel, m.position.offset)) {
+          continue;
+        }
+      }
       messages.push({
         id: m.id,
         channel: m.channel,
         offset: m.position?.offset ?? 0n,
         offsetSet: m.position?.offset !== undefined,
         replay: m.replay || false,
+        publishTime: m.publishTime ?? 0n,
+        clientInfo: m.clientInfo
+          ? { userId: m.clientInfo.userId, clientId: m.clientInfo.clientId, sessionId: m.clientInfo.sessionId }
+          : null,
         message: m.payload ? payloadToMessage(m.payload, m.id) : createMessage("messageloop.message", { contentType: "", type: "binary" }),
       });
     }
@@ -865,6 +974,31 @@ export class MessageLoopClient implements IClient {
   }
 
   /**
+   * Position-deduplication gate (PRR-14, only called when
+   * `dedupeByPosition` is on): true when the message at
+   * `(epoch, channel, offset)` should be delivered. The seen set is a
+   * high-water mark per (epoch, channel): within one broker epoch,
+   * same-channel publications are ordered (P1-19), so an offset at or below
+   * the mark was already delivered once — a server re-delivery or a replay
+   * of a seen position — and is suppressed; a higher offset (or a new epoch,
+   * whose key differs) is delivered and raises the mark. Memory stays
+   * bounded at one entry per (epoch, channel); nothing is persisted.
+   */
+  private shouldDeliverPosition(
+    epoch: string,
+    channel: string,
+    offset: bigint
+  ): boolean {
+    const key = `${epoch}\u0000${channel}`;
+    const seen = this.dedupeWatermarks.get(key);
+    if (seen !== undefined && offset <= seen) {
+      return false;
+    }
+    this.dedupeWatermarks.set(key, offset);
+    return true;
+  }
+
+  /**
    * Route a SurveyResult envelope to the pending survey with the matching
    * request id, if any, and remove the entry. Results that arrive after the
    * pending survey was cleaned up (close, disconnect) are dropped. When the
@@ -892,8 +1026,8 @@ export class MessageLoopClient implements IClient {
   }
 
   /**
-   * Reject all pending presence queries and surveys: the connection is gone,
-   * no reply will arrive.
+   * Reject all pending presence queries, surveys and SubRefresh calls: the
+   * connection is gone, no reply will arrive.
    */
   private rejectPendingPresenceAndSurveys(): void {
     for (const [_, pending] of this.pendingPresence) {
@@ -904,6 +1038,10 @@ export class MessageLoopClient implements IClient {
       pending.reject(new Error("Connection closed"));
     }
     this.pendingSurvey.clear();
+    for (const [_, pending] of this.pendingSubRefresh) {
+      pending.reject(new Error("Connection closed"));
+    }
+    this.pendingSubRefresh.clear();
   }
 
   /**
@@ -1505,12 +1643,15 @@ export class MessageLoopClient implements IClient {
    * subscriptions. Timeout / disconnect / close semantics match subscribe().
    * The local bookkeeping (subscribedChannels and the per-channel recovery
    * offsets) is dropped from the ack, mirroring the Go SDK, so a later
-   * resubscribe + reconnect cannot replay stale history.
+   * resubscribe + reconnect cannot replay stale history. The ack lists only
+   * the channels that were really unsubscribed; a channel the session does
+   * not hold is rejected with a per-channel error.
    * unsubscribeAsync() is the non-blocking variant.
    *
-   * @param channels - Channel names, or SubscriptionSpec objects.
+   * @param channels - Exact channel names (or wildcard patterns exactly as
+   * subscribed). The wire message carries no per-channel tokens or flags.
    */
-  async unsubscribe(...channels: ChannelOrSpec[]): Promise<void> {
+  async unsubscribe(...channels: string[]): Promise<void> {
     const msg = createUnsubscribeMessage(channels);
     const id = msg.id;
 
@@ -1548,16 +1689,16 @@ export class MessageLoopClient implements IClient {
    * Unsubscribe from one or more channels without waiting for the server's
    * UnsubscribeAck (best-effort).
    *
-   * @param channels - Channel names, or SubscriptionSpec objects.
+   * @param channels - Exact channel names (or wildcard patterns exactly as
+   * subscribed).
    */
-  async unsubscribeAsync(...channels: ChannelOrSpec[]): Promise<void> {
+  async unsubscribeAsync(...channels: string[]): Promise<void> {
     const msg = createUnsubscribeMessage(channels);
     await this.send(msg);
 
     // Remove from subscribed channels and clear per-channel offsets so a
     // later resubscribe + reconnect does not replay stale history.
-    for (const channel of channels) {
-      const name = typeof channel === "string" ? channel : channel.channel;
+    for (const name of channels) {
       this.subscribedChannels.delete(name);
       this.channelOffsets.delete(name);
     }
@@ -1566,28 +1707,46 @@ export class MessageLoopClient implements IClient {
   /**
    * Publish a message to a channel.
    * @param transient - When true, skip persistence and only deliver to currently connected subscribers.
+   * @param options.excludeSelf - Skip delivering this publication back to the
+   *   publishing session's own subscription; history and other subscribers
+   *   are unaffected (PRR-13).
+   * @param options.idempotencyKey - Same (channel, key) publishes once inside
+   *   the server's 2-minute window; a duplicate still acks with the first
+   *   publication's position (PRR-13).
+   * @param options.token - Per-publish authorization token forwarded to the
+   *   publish ACL proxy (PRR-14, Go SDK WithPublishToken parity).
    */
   async publish(
     channel: string,
     msg: Message,
-    transient: boolean = false
+    transient: boolean = false,
+    options?: { excludeSelf?: boolean; idempotencyKey?: string; token?: string }
   ): Promise<void> {
-    const pbMsg = createPublishMessage(channel, msg, transient);
+    const pbMsg = createPublishMessage(channel, msg, transient, options);
     await this.send(pbMsg);
   }
 
   /**
    * Publish a message and await the server's PublishAck.
    * @param options.transient - When true, skip persistence and only deliver to currently connected subscribers.
+   * @param options.excludeSelf - Skip delivering this publication back to the publishing session's own subscription (PRR-13).
+   * @param options.idempotencyKey - Deduplicate by (channel, key) inside the server's 2-minute window (PRR-13).
+   * @param options.token - Per-publish authorization token forwarded to the publish ACL proxy (PRR-14).
    * @param options.timeout - Ack timeout in milliseconds (defaults to the RPC timeout).
    * @returns The publish message id and the channel offset at which it was stored.
    */
   async publishWithAck(
     channel: string,
     msg: Message,
-    options?: { transient?: boolean; timeout?: number }
+    options?: {
+      transient?: boolean;
+      excludeSelf?: boolean;
+      idempotencyKey?: string;
+      token?: string;
+      timeout?: number;
+    }
   ): Promise<{ id: string; offset: bigint }> {
-    const pbMsg = createPublishMessage(channel, msg, options?.transient ?? false);
+    const pbMsg = createPublishMessage(channel, msg, options?.transient ?? false, options);
     const id = pbMsg.id;
 
     return new Promise((resolve, reject) => {
@@ -1671,13 +1830,37 @@ export class MessageLoopClient implements IClient {
   }
 
   /**
-   * Ask the server to re-validate the subscriptions for the given channels
-   * (e.g. after an ACL change on the backend). subRefreshAck needs no
-   * special handling, mirroring the Go SDK.
+   * Ask the server to re-validate the subscriptions for the given
+   * channel/token items (e.g. after an ACL change on the backend) and wait
+   * for the ack (PRR-12). Each item's refreshed token is re-checked by the
+   * authorization backend. Resolves with the ack whose revoked list names
+   * the channels the server revoked (proxy ACL denials) — those also arrive
+   * as an unsubscribed notification with reason ACL_REVOKED (PRR-11). A
+   * backend failure keeps the subscription and is reported as a top-level
+   * PROXY_ERROR frame on onError, never as revocation. Per-item input
+   * rejections (empty, wildcard, cross-namespace, not held) are error frames
+   * too; the promise always resolves on the ack. The wait happens on the
+   * caller's promise, so it must not be invoked synchronously from
+   * receive-loop callbacks. Close and disconnect reject the pending refresh.
    */
-  async subRefresh(...channels: string[]): Promise<void> {
-    const msg = createSubRefreshMessage(channels);
-    await this.send(msg);
+  async subRefresh(items: SubRefreshItem[]): Promise<SubRefreshAck> {
+    if (!this.transport || !this.isConnectedFlag) {
+      throw new Error("Not connected");
+    }
+
+    const msg = createSubRefreshMessage(items);
+    const id = msg.id;
+
+    return new Promise<SubRefreshAck>((resolve, reject) => {
+      // Register the pending refresh before sending so the ack can never be
+      // missed between the send and the registration.
+      this.pendingSubRefresh.set(id, { resolve, reject });
+
+      this.send(msg).catch((err) => {
+        this.pendingSubRefresh.delete(id);
+        reject(err);
+      });
+    });
   }
 
   /**
@@ -1701,6 +1884,38 @@ export class MessageLoopClient implements IClient {
 
     return new Promise((resolve, reject) => {
       // Register the pending query before sending so the reply can never be
+      // missed between the send and the registration.
+      this.pendingPresence.set(id, { resolve, reject });
+
+      this.send(msg).catch((err) => {
+        this.pendingPresence.delete(id);
+        reject(err);
+      });
+    });
+  }
+
+  /**
+   * Replace this client's own presence data on an exact channel (PRR-09) via
+   * the inbound presence_update envelope, without leaving and rejoining. The
+   * map replaces the member data wholesale; an empty map clears it. The
+   * server replies with the channel's fresh post-update snapshot matched by
+   * this call's id, which resolves the promise and is also dispatched to the
+   * onPresenceSnapshot handler; rejections surface as a rejected promise
+   * carrying the server error, with the connection kept up. The wait happens
+   * on the caller's promise, so it must not be awaited synchronously from
+   * receive-loop callbacks (onMessage, onPresence, onSurvey*,
+   * onPresenceSnapshot). Close and disconnect reject the pending update.
+   */
+  updatePresence(channel: string, data: { [key: string]: string }): Promise<PresenceSnapshot> {
+    if (!this.transport || !this.isConnectedFlag) {
+      return Promise.reject(new Error("Not connected"));
+    }
+
+    const msg = createPresenceUpdateMessage(channel, data);
+    const id = msg.id;
+
+    return new Promise((resolve, reject) => {
+      // Register the pending update before sending so the reply can never be
       // missed between the send and the registration.
       this.pendingPresence.set(id, { resolve, reject });
 
@@ -1831,6 +2046,60 @@ export class MessageLoopClient implements IClient {
   }
 
   /**
+   * Register the handler for server-initiated subscription changes (PRR-11):
+   * the Server API subscribed or unsubscribed this session, or a SubRefresh
+   * re-validation revoked a subscription. Client-initiated subscribe and
+   * unsubscribe never produce one — their own acks cover them. Without a
+   * handler the change is silently ignored (the local subscription
+   * bookkeeping still stays in sync).
+   */
+  onSubscribedChange(handler: (change: SubscriptionChange) => void): void {
+    this.subscribedChangeHandler = handler;
+  }
+
+  /**
+   * Process a server-initiated Subscribed envelope (PRR-11): the added
+   * subscriptions enter the local bookkeeping before the handler runs, so a
+   * later reconnect resubscribes to them like to any held subscription.
+   */
+  private handleSubscribed(data: {
+    subscriptions?: { channel?: string; ephemeral?: boolean }[] | null;
+    reason?: SubscriptionChange["reason"];
+  }): void {
+    for (const sub of data.subscriptions || []) {
+      if (sub && typeof sub.channel === "string" && sub.channel.length > 0) {
+        // The local map tracks channel → token; a server-side entry carries
+        // no token, so keep the locally known one (same rule as the ack
+        // path).
+        this.subscribedChannels.set(
+          sub.channel,
+          this.subscribedChannels.get(sub.channel) || ""
+        );
+      }
+    }
+    if (this.subscribedChangeHandler) {
+      this.subscribedChangeHandler(subscribedChangeFromPB(data));
+    }
+  }
+
+  /**
+   * Process a server-initiated Unsubscribed envelope (PRR-11): a Server API
+   * unsubscribe or a SubRefresh ACL revocation. The channels leave the local
+   * bookkeeping (mirroring the unsubscribeAck case) before the handler runs.
+   */
+  private handleUnsubscribed(data: {
+    channels?: string[] | null;
+    reason?: SubscriptionChange["reason"];
+  }): void {
+    for (const channel of data.channels || []) {
+      this.subscribedChannels.delete(channel);
+    }
+    if (this.subscribedChangeHandler) {
+      this.subscribedChangeHandler(unsubscribedChangeFromPB(data));
+    }
+  }
+
+  /**
    * Set the message handler.
    * Convenience alias for a single message slot: prefer addMessageHandler,
    * and do not mix both on the same client (messages would be delivered to
@@ -1848,9 +2117,12 @@ export class MessageLoopClient implements IClient {
   }
 
   /**
-   * Set the connected handler.
+   * Set the connected handler. `resumed` reports whether the server resumed
+   * the previous session (Connected.resumed, PRR-14): true means the
+   * session's subscriptions and recovery state carried over, false means a
+   * fresh session was created.
    */
-  onConnected(handler: (sessionId: string) => void): void {
+  onConnected(handler: (sessionId: string, resumed: boolean) => void): void {
     this.connectedHandler = handler;
   }
 
@@ -1968,6 +2240,7 @@ function buildClientOptions(setters: ClientOption[]): ClientOptions {
     reconnectMaxAttempts: 0,
     reconnectBackoffMultiplier: 2,
     allowRedirect: true,
+    dedupeByPosition: false,
   };
 
   for (const setter of setters) {

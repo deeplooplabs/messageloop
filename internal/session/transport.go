@@ -18,6 +18,17 @@ type Transport interface {
 	Healthy() error
 }
 
+// RequestMetadata is implemented by transports that carry an HTTP handshake
+// (currently the WebSocket transport only). The connect path asserts it
+// optionally: transports that do not implement it (gRPC, QUIC, KCP) simply
+// contribute empty metadata to the AuthenticateProxyRequest. Header keys are
+// canonical; repeated headers take the first value. Query is the raw query
+// string without the leading '?'.
+type RequestMetadata interface {
+	RequestHeaders() map[string]string
+	RequestQuery() string
+}
+
 // ErrPeerGone marks a transport write error whose shape means the peer went
 // away (WebSocket normal/going-away close, gRPC Canceled/Unavailable). The
 // adapter that produces such errors wraps them with this sentinel at the

@@ -9,6 +9,7 @@ import { OutboundMessageSchema } from "../src/proto/messageloop/client/v2/servic
 import { MessageLoopClient } from "../src/client/client";
 import { buildClientOptions } from "../src/client/options";
 import { parseOutboundMessage } from "../src/message/converters";
+import { PresenceAction } from "../src/proto/messageloop/client/v2/service_pb";
 
 function makeClient(): MessageLoopClient {
   return new (MessageLoopClient as any)(
@@ -31,13 +32,13 @@ function batchFrame(events: any[]) {
   });
 }
 
-function presenceEvent(sessionId: string, action: string) {
+function presenceEvent(sessionId: string, action: PresenceAction) {
   return { info: { sessionId }, action };
 }
 
 describe("S1M-22: presence batch", () => {
   it("parseOutboundMessage maps presenceBatch instead of the unknown-type error", () => {
-    const msg = batchFrame([presenceEvent("s1", "join")]);
+    const msg = batchFrame([presenceEvent("s1", PresenceAction.JOIN)]);
     const parsed = parseOutboundMessage(msg);
     expect(parsed.type).toBe("presenceBatch");
     expect(parsed.data.events).toHaveLength(1);
@@ -52,9 +53,9 @@ describe("S1M-22: presence batch", () => {
 
     (client as any).handleMessage(
       batchFrame([
-        presenceEvent("s1", "join"),
-        presenceEvent("s2", "join"),
-        presenceEvent("s3", "leave"),
+        presenceEvent("s1", PresenceAction.JOIN),
+        presenceEvent("s2", PresenceAction.JOIN),
+        presenceEvent("s3", PresenceAction.LEAVE),
       ])
     );
 
@@ -62,7 +63,7 @@ describe("S1M-22: presence batch", () => {
     const sessions = handler.mock.calls.map((c: any) => c[0].info.sessionId);
     expect(sessions).toEqual(["s1", "s2", "s3"]);
     const actions = handler.mock.calls.map((c: any) => c[0].action);
-    expect(actions).toEqual(["join", "join", "leave"]);
+    expect(actions).toEqual([PresenceAction.JOIN, PresenceAction.JOIN, PresenceAction.LEAVE]);
     expect(errorHandler).not.toHaveBeenCalled();
 
     // An empty batch calls nothing.
@@ -77,18 +78,18 @@ describe("S1M-22: presence batch", () => {
     client.onPresence(handler);
 
     (client as any).handleMessage(
-      batchFrame([presenceEvent("s1", "join"), presenceEvent("s2", "join")])
+      batchFrame([presenceEvent("s1", PresenceAction.JOIN), presenceEvent("s2", PresenceAction.JOIN)])
     );
     (client as any).handleMessage(
       create(OutboundMessageSchema, {
         envelope: {
           case: "presenceEvent",
-          value: presenceEvent("s3", "join"),
+          value: presenceEvent("s3", PresenceAction.JOIN),
         },
       })
     );
     (client as any).handleMessage(
-      batchFrame([presenceEvent("s4", "leave")])
+      batchFrame([presenceEvent("s4", PresenceAction.LEAVE)])
     );
 
     expect(handler).toHaveBeenCalledTimes(4);
@@ -102,7 +103,7 @@ describe("S1M-22: presence batch", () => {
     client.onPresence(handler);
 
     (client as any).handleMessage(
-      batchFrame([null, presenceEvent("s9", "join"), undefined])
+      batchFrame([null, presenceEvent("s9", PresenceAction.JOIN), undefined])
     );
 
     expect(handler).toHaveBeenCalledTimes(1);

@@ -10,13 +10,17 @@
 // | Presence 事件  | OnPresence                                  | onPresence                                                    |
 // | Presence 快照  | OnPresenceSnapshot                          | onPresenceSnapshot (独立 Presence 信封)                        |
 // | Presence 查询  | Presence(ctx, ch)                           | presence(ch): Promise<PresenceSnapshot>                        |
+// | 更新成员数据 (PRR-09) | UpdatePresence(ctx, ch, data)               | updatePresence(ch, data): Promise<PresenceSnapshot>            |
 // | 发起 Survey    | Survey(ctx, ch, payload, timeout)           | survey(ch, payload, timeoutMs?): Promise<SurveyAnswer[]>       |
 // | 应答 Survey    | OnSurvey / OnSurveyRequest                  | onSurvey / onSurveyRequest                                    |
 // | 服务端 Ping    | 同 id Inbound Pong + lastPong               | 同 id Pong + 清 pingTimeoutTimer                               |
 // | user_id        | metadata.entries["user_id"]                 | 同                                                             |
 
 import { create } from "@bufbuild/protobuf";
-import { OutboundMessageSchema } from "../src/proto/messageloop/client/v2/service_pb";
+import {
+  OutboundMessageSchema,
+  PresenceAction,
+} from "../src/proto/messageloop/client/v2/service_pb";
 import { MessageLoopClient } from "../src/client/client";
 import { buildClientOptions } from "../src/client/options";
 import { createTextMessage } from "../src/message";
@@ -208,7 +212,7 @@ describe("PR-09: presence", () => {
         case: "presenceEvent",
         value: {
           channel: "ch1",
-          action: "join",
+          action: PresenceAction.JOIN,
           info: {
             sessionId: "s1",
             userId: "u1",
@@ -223,11 +227,111 @@ describe("PR-09: presence", () => {
     expect(handler).toHaveBeenCalledTimes(1);
     const event = handler.mock.calls[0][0];
     expect(event.channel).toBe("ch1");
-    expect(event.action).toBe("join");
+    expect(event.action).toBe(PresenceAction.JOIN);
     expect(event.info.sessionId).toBe("s1");
     expect(event.info.userId).toBe("u1");
     expect(event.info.clientId).toBe("c1");
     expect(event.info.connectedAt).toBe(1234567890n);
+    expect(event.info.data).toEqual({});
+  });
+
+  it("PRR-09: UPDATE action and member data reach onPresence", () => {
+    const client = connectedClient();
+    const handler = jest.fn();
+    client.onPresence(handler);
+
+    const ev = create(OutboundMessageSchema, {
+      envelope: {
+        case: "presenceEvent",
+        value: {
+          channel: "ch1",
+          action: PresenceAction.UPDATE,
+          info: {
+            sessionId: "s1",
+            userId: "u1",
+            clientId: "c1",
+            connectedAt: 1234567890n,
+            data: { status: "typing" },
+          },
+        },
+      },
+    });
+    (client as any).handleMessage(ev);
+
+    expect(handler).toHaveBeenCalledTimes(1);
+    const event = handler.mock.calls[0][0];
+    expect(event.action).toBe(PresenceAction.UPDATE);
+    expect(event.info.data).toEqual({ status: "typing" });
+  });
+
+  it("PRR-09: updatePresence sends presence_update and resolves with the id-matched snapshot reply", async () => {
+    const client = connectedClient();
+    const sent: any[] = [];
+    (client as any).transport.send = jest.fn(async (msg: any) => {
+      sent.push(msg);
+    });
+    const snapHandler = jest.fn();
+    client.onPresenceSnapshot(snapHandler);
+
+    const pending = client.updatePresence("ch1", { status: "busy" });
+
+    // The inbound frame carries the presence_update envelope and the data map.
+    expect(sent).toHaveLength(1);
+    expect(sent[0].envelope.case).toBe("presenceUpdate");
+    expect(sent[0].envelope.value.channel).toBe("ch1");
+    expect(sent[0].envelope.value.data).toEqual({ status: "busy" });
+
+    // The server's id-correlated snapshot reply resolves the promise and is
+    // dispatched to onPresenceSnapshot.
+    const id = sent[0].id;
+    const reply = create(OutboundMessageSchema, {
+      id,
+      envelope: {
+        case: "presenceSnapshot",
+        value: {
+          channel: "ch1",
+          clients: [
+            {
+              sessionId: "s-self",
+              userId: "u1",
+              clientId: "c1",
+              connectedAt: 42n,
+              data: { status: "busy" },
+            },
+          ],
+          occupancy: 1,
+        },
+      },
+    });
+    (client as any).handleMessage(reply);
+
+    const snap = await pending;
+    expect(snap.channel).toBe("ch1");
+    expect(snap.occupancy).toBe(1);
+    expect(snap.clients[0].sessionId).toBe("s-self");
+    expect(snap.clients[0].data).toEqual({ status: "busy" });
+    expect(snapHandler).toHaveBeenCalledTimes(1);
+  });
+
+  it("PRR-09: updatePresence rejects on the id-matched soft error envelope", async () => {
+    const client = connectedClient();
+    const sent: any[] = [];
+    (client as any).transport.send = jest.fn(async (msg: any) => {
+      sent.push(msg);
+    });
+
+    const pending = client.updatePresence("ch1", {});
+    const id = sent[0].id;
+    const reply = create(OutboundMessageSchema, {
+      id,
+      envelope: {
+        case: "error",
+        value: { code: "BAD_REQUEST", type: "request_error", message: "not tracked" },
+      },
+    });
+    (client as any).handleMessage(reply);
+
+    await expect(pending).rejects.toThrow("not tracked");
   });
 
   it("presence snapshot after connected dispatches one onPresenceSnapshot", () => {
@@ -253,7 +357,7 @@ describe("PR-09: presence", () => {
     // v2: presence snapshots are separate Presence envelopes after Connected.
     const presence = create(OutboundMessageSchema, {
       envelope: {
-        case: "presence",
+        case: "presenceSnapshot",
         value: {
           channel: "ch1",
           clients: [{ sessionId: "s1", userId: "u1", clientId: "c1", connectedAt: 1n }],
@@ -327,7 +431,7 @@ describe("PR-09: presence", () => {
     const reply = create(OutboundMessageSchema, {
       id: query.id,
       envelope: {
-        case: "presence",
+        case: "presenceSnapshot",
         value: {
           channel: "ch1",
           clients: [{ sessionId: "s1", userId: "u1", clientId: "c1", connectedAt: 1n }],

@@ -46,7 +46,7 @@ function unsubscribeAck(id: string, channels: string[]): any {
     id,
     envelope: {
       case: "unsubscribeAck",
-      value: { subscriptions: channels.map((channel) => ({ channel })) },
+      value: { channels },
     },
   });
 }

@@ -386,7 +386,7 @@ func TestClientUnsubscribeClearsOffsets(t *testing.T) {
 	c.offsetMu.Unlock()
 
 	c.handleUnsubscribeAck(&clientpb.UnsubscribeAck{
-		Subscriptions: []*clientpb.Subscription{{Channel: "ch"}},
+		Channels: []string{"ch"},
 	})
 
 	c.offsetMu.RLock()
@@ -549,24 +549,56 @@ func TestClientSurveyCustomHandlerAndSubRefresh(t *testing.T) {
 		t.Fatalf("error reply = %v, want survey boom", last.GetSurveyReply().GetError())
 	}
 
-	// SubRefreshAck and SurveyReply envelopes must not crash the dispatcher.
+	// SubRefreshAck and Redirect envelopes must not crash the dispatcher.
+	// This ack carries no pending request id, so it is simply dropped.
 	c.handleMessage(&clientpb.OutboundMessage{
 		Envelope: &clientpb.OutboundMessage_SubRefreshAck{SubRefreshAck: &clientpb.SubRefreshAck{}},
 	}, 0)
 	c.handleMessage(&clientpb.OutboundMessage{
-		Envelope: &clientpb.OutboundMessage_SurveyReply{SurveyReply: &clientpb.SurveyReply{RequestId: "x"}},
+		Envelope: &clientpb.OutboundMessage_Redirect{Redirect: &clientpb.Redirect{Reason: clientpb.RedirectReason_REDIRECT_REASON_DRAIN}},
 	}, 0)
 
-	// SubRefresh sends a SubRefresh message.
-	if err := c.SubRefresh(ctx, "ch1", "ch2"); err != nil {
-		t.Fatalf("SubRefresh failed: %v", err)
+	// SubRefresh sends a SubRefresh message with channel/token items (PRR-12)
+	// and waits for the ack. Drive the ack through the dispatcher once the
+	// request is on the wire.
+	ackCh := make(chan *SubRefreshAck, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		ack, err := c.SubRefresh(ctx, []SubRefreshItem{{Channel: "ch1", Token: "t1"}, {Channel: "ch2"}})
+		ackCh <- ack
+		errCh <- err
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if last := trans.lastSent(); last != nil && last.GetSubRefresh() != nil {
+			break
+		}
+		time.Sleep(time.Millisecond)
 	}
 	last := trans.lastSent()
 	if last.GetSubRefresh() == nil {
 		t.Fatal("SubRefresh did not send a SubRefresh envelope")
 	}
-	if len(last.GetSubRefresh().GetChannels()) != 2 || last.GetSubRefresh().GetChannels()[0] != "ch1" {
-		t.Fatalf("sub refresh channels = %v, want [ch1 ch2]", last.GetSubRefresh().GetChannels())
+	items := last.GetSubRefresh().GetItems()
+	if len(items) != 2 || items[0].GetChannel() != "ch1" || items[0].GetToken() != "t1" || items[1].GetChannel() != "ch2" {
+		t.Fatalf("sub refresh items = %v, want [{ch1 t1} {ch2}]", items)
+	}
+	c.handleMessage(&clientpb.OutboundMessage{
+		Id: last.GetId(),
+		Envelope: &clientpb.OutboundMessage_SubRefreshAck{SubRefreshAck: &clientpb.SubRefreshAck{
+			Revoked: []string{"ch2"},
+		}},
+	}, 0)
+	select {
+	case ack := <-ackCh:
+		if ack == nil || len(ack.Revoked) != 1 || ack.Revoked[0] != "ch2" {
+			t.Fatalf("SubRefreshAck revoked = %v, want [ch2]", ack)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("SubRefresh did not resolve on the ack")
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("SubRefresh failed: %v", err)
 	}
 }
 

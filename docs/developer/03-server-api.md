@@ -311,21 +311,41 @@ proxyserver.New(proxyserver.Options{
 - `true`：写入 broker 历史，后续可通过 `GetHistory` 补拉。
 - `false` 或未设置：以 transient 方式发布，不写历史。
 - 会话目标与用户目标不受该选项影响，始终直接投递到会话。
-- 频道的授权策略（`Authorizer` Effects）可以否决该选项：策略禁历史（`transient_only` 或 `history=false`）时 `add_history=true` 被拒绝——该条投递计为失败、不发布（避免误以为写入了历史）；`APICanPublish` 授权拒绝同样计为失败。
+- 频道的授权策略（`Authorizer` Effects）可以否决该选项：策略禁历史（`transient_only` 或 `history=false`）时 `add_history=true` 被拒绝——该目标返回 `POLICY_DENIED`（`policy_error`，"add_history denied by channel policy"）、不发布（避免误以为写入了历史）；`APICanPublish` 授权拒绝计为 `PERMISSION_DENIED`。
 
-响应消息 `PublishResponse`：空消息，不返回任何字段。单条出版物的投递结果（例如 broker 分配的 offset）不会暴露给调用方。
+响应消息 `PublishResponse`：逐条逐目标的完整结果（部分失败对调用方可见）。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `results` | `repeated PublicationResult` | 与 `publications` 一一对应（按请求顺序） |
+
+`PublicationResult`：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | `string` | 回显对应 `Publication.id`（调用方的关联键） |
+| `targets` | `repeated TargetResult` | 每个实际尝试的目标一条（session/user 展开目标在前，channel 目标在后，均按请求顺序）；无 destination 的出版物不尝试任何目标、无 targets |
+
+`TargetResult`：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `channel` / `session_id` | `oneof string` | 该结果对应的目标 |
+| `position` | `shared.v2.Position` | 出版物进入该频道历史时的流位置；会话定向投递（无频道位点）与 transient 发布（未入历史）不带 |
+| `error` | `shared.v2.Error` | 失败原因；成功为空。`message` 是固定文案（不属于契约），失败码：`PERMISSION_DENIED`（ACL 拒绝）、`POLICY_DENIED`（add_history 被频道策略拒绝）、`BAD_REQUEST`（目标会话不存在）、`INTERNAL_ERROR`（投递失败）、载荷无法编码（每个具名目标都带该失败） |
 
 语义：
 
 - 载荷转换：`binary` 直接使用原始字节；`text` 按 UTF-8 字节发送；`json` 会被序列化为 JSON 字节后按文本发送。载荷为 nil 时发送空载荷。`metadata.entries` 随消息透传。
 - 频道投递：默认以 transient 方式发布，不写历史；仅当 `options.add_history` 为 `true` 且频道策略允许时通过 broker 的 `Publish` 路径发布并写入历史，与客户端发布走同一管道（见[《架构指南》](01-architecture.md)）。
-- 会话投递：向目标会话直接发送一条 `publication` 信封，消息的 `channel` 字段为空字符串（会话定向消息没有频道），`id` 为 `Publication.id`。目标会话不存在时跳过该投递，不报错、不计入失败（仅记录 debug 日志）。
+- 会话投递：向目标会话直接发送一条 `publication` 信封，消息的 `channel` 字段为空字符串（会话定向消息没有频道）、无 `position`，`id` 为 `Publication.id`；带 `publish_time`（服务端盖章）与 `metadata`，不带 `client_info`。目标会话不存在时该目标返回 `BAD_REQUEST`（计入尝试），RPC 不因个别目标失败而失败。
 - 用户投递：`destination.users` 里的每个用户先展开为该用户在 `destination.namespace` 下的全部 session（单节点来自本地 hub 的 user 索引；集群下并上 Redis user 索引），展开结果与 `destination.sessions` 取并集（去重）后走会话投递。`users` 非空时 `namespace` 必填，否则 `InvalidArgument`；`users` 含空字符串也是 `InvalidArgument`，且不做任何扫描（匿名连接不可按 user 寻址）。展开时始终校验 session lease 的 `UserID`：索引里的陈旧/投毒条目会被跳过；索引 miss 不做全集群扫描，靠周期 repair 收敛。
-- 部分失败语义：由于 `PublishResponse` 没有按条目返回的字段，失败只能通过整体结果表达。每条失败投递（目标会话发送失败、目标频道发布失败或被策略/授权拒绝、载荷序列化失败、缺少 destination）都会记录错误日志；仅当所有投递尝试全部失败时，RPC 返回状态码 `Internal`（错误信息形如 `all N delivery attempt(s) failed`）；只要有一条成功，RPC 就返回空响应。
-- destination 为 nil 或 `sessions`、`channels`、`users` 均为空时，该条出版物视为失败。
+- 部分失败语义：结果全在 `results` 里——每个目标各自带 position 或 error，RPC 本身只在请求非法时出错（不因全部目标失败返回 `Internal`）。
+- destination 为 nil 或 `sessions`、`channels`、`users` 均为空时，该条出版物视为失败（result 无 targets）。
 - 受限身份（如 API Key）的越界目标在进 handler 前已被 scope 层改写：越界 channel 该条计 failed、不可见 session 跳过（计入尝试），见[命名空间](#命名空间)的拒绝语义矩阵。
+- 服务端发布不参与客户端发布面的幂等去重（`Publication` 没有 idempotency 选项），也不做 `exclude_self`。
 
-返回的错误码：`PermissionDenied`（能力位缺失——带 `sessions` 需 `session.act`、带 `users` 需 `user.fanout` + `session.act`；namespace 参数越界）、`InvalidArgument`（非法 channel 语法、users 含空 ID、按 user 寻址缺 `namespace`）、`Internal`（全部投递尝试失败）。
+返回的错误码：`PermissionDenied`（能力位缺失——带 `sessions` 需 `session.act`、带 `users` 需 `user.fanout` + `session.act`；namespace 参数越界）、`InvalidArgument`（非法 channel 语法、users 含空 ID、按 user 寻址缺 `namespace`）。
 
 集群感知：见 [集群感知行为](#集群感知行为)。
 
@@ -338,7 +358,7 @@ proxyserver.New(proxyserver.Options{
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `sessions` | `repeated string` | 要断开的会话 ID 列表 |
-| `code` | `uint32` | 断开码（disconnect code），原样传给客户端 |
+| `code` | `uint32` | 断开码（disconnect code）。**经校验**：合法取值为 0（未指定，客户端看到正常关闭）、3000、3500–3516；其余值返回 `InvalidArgument`（WebSocket 关闭帧只有 16 位，码表止于 3516） |
 | `reason` | `string` | 人类可读的断开原因，原样传给客户端 |
 | `users` | `repeated string` | 要断开的用户 ID 列表；每个用户展开为其命名空间下的全部 session，与 `sessions` 取并集（去重）后逐个断开 |
 | `namespace` | `string` | user 展开的作用域；`users` 非空时必填 |
@@ -353,7 +373,7 @@ proxyserver.New(proxyserver.Options{
 
 - 对展开后的每个会话逐一执行断开。每个会话独立得到一个布尔结果：会话存在且断开成功为 `true`；会话不存在或断开过程出错为 `false`。RPC 本身不会因为个别会话失败而返回错误。
 - 按 user 展开与 Publish 相同：始终校验 session lease 的 `UserID`，索引陈旧条目被跳过；`users` 中的空字符串或缺失 `namespace` 返回 `InvalidArgument` 且不扫描。
-- 服务端会以指定的 `code` 与 `reason` 构造 `Disconnect` 并关闭客户端连接，客户端在协议层收到对应的断开通知（见[《客户端协议参考》](../protocol.md) 中的 Disconnect Codes 一节）。`code` 由调用方决定，服务端不做合法性校验；源码中内置的常量定义于 internal/wire/disconnect.go，例如：
+- 服务端会以指定的 `code` 与 `reason` 构造 `Disconnect` 并关闭客户端连接，客户端在协议层收到对应的断开通知（见[《客户端协议参考》](../protocol.md) 中的 Disconnect Codes 一节）。`code` 是 3503 的唯一到达面——服务端内部没有任何路径发出它（停机排空走 3516）；要表达"禁止重连"就在这里显式指定 3503。源码中内置的常量定义于 internal/wire/disconnect.go：
 
 | 常量 | code | reason |
 | --- | --- | --- |
@@ -369,6 +389,8 @@ proxyserver.New(proxyserver.Options{
 | `DisconnectSlowConsumer` | 3512 | `slow consumer` |
 | `DisconnectInternal` | 3513 | `internal error` |
 | `DisconnectUnsupportedVersion` | 3514 | `unsupported version` |
+| `DisconnectServerBusy` | 3515 | `server busy` |
+| `DisconnectServerDraining` | 3516 | `server draining` |
 
 受限身份的不可见 session 在进 handler 前已被 scope 层抹除，响应 `results` 中不出现该键（失败形态，不泄露存在性），见[命名空间](#命名空间)。
 
@@ -397,9 +419,9 @@ proxyserver.New(proxyserver.Options{
 
 语义：
 
-- 订阅以单个会话为目标（会话级Server API 操作，不是广播订阅），实际调用的是与客户端主动订阅等价的完整订阅路径（`AddSubscription`），包括 broker 订阅注册、在线状态（presence）登记与集群状态同步。
-- 按 `user_id` 展开后逐会话执行：对每个频道，任一 session 订阅成功即记 `true` 并停止尝试其余 session（早停）；全部失败才为 `false`。会话不存在或订阅过程出错时对应频道为 `false`。RPC 本身不因个别频道失败而返回错误。
-- 订阅已存在的频道是幂等的，重复订阅返回 `true` 且不产生副作用。
+- 订阅以单个会话为目标（会话级Server API 操作，不是广播订阅），实际调用的是与客户端主动订阅一致的完整校验链（PRR-11 对齐）：频道命名空间检查（越权频道拒绝，与客户端路径同码）、每客户端订阅数上限（超限拒绝该频道）、broker 订阅注册、在线状态（presence）登记与集群状态同步；订阅成功会触发 `$on_subscribed` 代理钩子，并且**目标会话会收到一条 `subscribed { reason: SERVER_API }` 通知**（客户端协议面 PRR-11 的信封；客户端自己发起的订阅不重复发该通知）。
+- 按 `user_id` 展开后逐会话执行：对每个频道，任一 session 订阅成功即记 `true` 并停止尝试其余 session（早停）；全部失败才为 `false`。会话不存在或订阅过程出错（含命名空间拒绝、超限）时对应频道为 `false`。RPC 本身不因个别频道失败而返回错误。
+- 订阅已存在的频道是幂等的，重复订阅返回 `true` 且不产生副作用（也不重复发通知）。
 - `user_id` 的展开与 Publish/Disconnect 相同：校验 lease 的 `UserID`；`namespace` 缺失或 `session_id` 与 `user_id` 都为空时 `InvalidArgument` 且不扫描。
 - 受限身份的越界 channel 在进 handler 前已被 scope 层移除并记 `results=false`；不可见 session 视同不存在（仅剩越界 session 且无 `user_id` 时 scope 层短路合成全部 `false` 的 not-found 响应），见[命名空间](#命名空间)。
 
@@ -426,7 +448,7 @@ proxyserver.New(proxyserver.Options{
 | --- | --- | --- |
 | `results` | `map<string, bool>` | 以频道名为键、是否取消订阅成功为值 |
 
-语义：与 `Subscribe` 对称（多 session 时任一成功即早停）。对每个频道独立执行取消订阅，包括从 hub 移除订阅、broker 反注册、在线状态清除与集群状态同步。会话不存在、频道未被该会话订阅或操作出错时对应结果为 `false`。受限身份的越界 channel 记 `results=false`，不可见 session 视同不存在（scope 层处理，见[命名空间](#命名空间)）。
+语义：与 `Subscribe` 对称（多 session 时任一成功即早停）。对每个频道独立执行取消订阅，包括从 hub 移除订阅、broker 反注册、在线状态清除与集群状态同步；成功退订会触发 `$on_unsubscribed` 钩子，并且**目标会话会收到一条 `unsubscribed { reason: SERVER_API }` 通知**。会话不存在、频道未被该会话订阅或操作出错时对应结果为 `false`。受限身份的越界 channel 记 `results=false`，不可见 session 视同不存在（scope 层处理，见[命名空间](#命名空间)）。
 
 返回的错误码：`PermissionDenied`（能力位缺失——`session_id` 需 `session.act`、`user_id` 需 `user.fanout` + `session.act`；namespace 参数越界）、`InvalidArgument`（非法 channel 语法、寻址字段缺失）。
 
@@ -452,6 +474,7 @@ proxyserver.New(proxyserver.Options{
 | --- | --- | --- |
 | `request_id` | `string` | 回显请求标识 |
 | `results` | `repeated SurveyResult` | 收集到的应答列表 |
+| `asked` | `int32` | 实际收到 survey_request 的 session 数（本地实发 + 集群各节点实发之和）；某节点执行失败计 0，并以一条空 `session_id` 的 error 应答行表示（见 [集群感知行为](#集群感知行为)） |
 
 `SurveyResult`：
 
@@ -464,9 +487,9 @@ proxyserver.New(proxyserver.Options{
 
 语义：
 
-- 调查只发送给目标频道的订阅者。发送前会记录被调查的会话集合，只有这些会话的应答才会被接受，来自其他会话的应答视为伪造并被丢弃。
+- 调查只发送给目标频道的订阅者。发送前会记录被调查的会话集合，只有这些会话的应答才会被接受，来自其他会话的应答视为伪造并被丢弃。**未应答的会话不出现在 `results` 里**——用 `asked` 与 `len(results)` 的差值识别未应答者（集群内某节点失败时该节点贡献一条空 `session_id` 的失败行，计 0）。
 - **载荷按原始字节读写**：发起时 `payload` 的任何变体（text/json/binary）到达客户端都是二进制载荷（客户端 SDK 以 `octet-stream` 呈现）；调用方读取 `SurveyResult.payload` 时应使用 binary 变体（如 Go 的 `GetBinary()`）——读 text/json 变体会得到空值。
-- **门限制**：调用方不持 `survey.bypass_gate` 能力位时，与客户端发起的 Survey 走相同的门——Authorizer `Decide(Survey)` 拒绝（`SURVEY_DISABLED` / `PERMISSION_DENIED`）或订阅者总数超过频道策略 `max_survey_subscribers`（默认 256）时返回 `ResourceExhausted`，零条请求下发。
+- **门限制**：调用方不持 `survey.bypass_gate` 能力位时，与客户端发起的 Survey 走相同的门——Authorizer `Decide(Survey)` 拒绝（`SURVEY_DISABLED` / `PERMISSION_DENIED`）或订阅者总数超过频道策略 `max_survey_subscribers`（默认 256）时返回 `ResourceExhausted`，零条请求下发（PRR-07 起 Server API 与客户端同门，除非持该能力位）。
 - 超时取值：`timeout_ms` 被钳制在 `[100ms, min(频道策略 max_survey_timeout, 10s)]`；`<= 0` 用策略默认（5s）。
 - 每个订阅者的调查请求发送受独立超时约束（10 秒）：发送失败的会话会以一条 `error` 应答记录失败，不会阻塞整个调查。
 - 应答按会话 ID 去重，同一会话的多次应答以最后一次为准。
@@ -492,7 +515,9 @@ proxyserver.New(proxyserver.Options{
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `clients` | `map<string, PresenceInfo>` | 在线客户端列表，键为客户端标识 |
+| `clients` | `map<string, PresenceInfo>` | 在线客户端列表，键为会话 ID |
+| `occupancy` | `int32` | 频道总占用——**含被截断者**（截断前计数） |
+| `truncated` | `bool` | `clients` 被策略上限截断时为 true |
 
 `PresenceInfo`：
 
@@ -502,12 +527,13 @@ proxyserver.New(proxyserver.Options{
 | `user_id` | `string` | 连接时声明的用户 ID，可为空 |
 | `client_id` | `string` | Connect 的 `client_id`（设备/端标识），不是会话 ID；未声明时为空 |
 | `connected_at` | `int64` | 该客户端在频道中登记的 Unix 毫秒时间戳 |
+| `data` | `map<string, string>` | 成员自定义状态（PRR-09，经客户端 `presence_update` 设置）；未设置即缺省。整体覆盖语义，无逐键合并 |
 
 语义：
 
 - 只返回订阅该频道时登记的在线客户端（订阅与在线状态登记见 [../protocol.md](../protocol.md)）。临时订阅（ephemeral）不登记在线状态。
-- **快照截断**：调用方不持 `presence.large_snapshot` 能力位时，快照按频道策略 `presence_snapshot_limit`（默认 256）截断，`truncated` 语义经 `occupancy` 计数表达。
-- 频道无在线数据时返回空映射，不报错。
+- **快照截断**：调用方不持 `presence.large_snapshot` 能力位时，快照按频道策略 `presence_snapshot_limit`（默认 256）截断，被截去的成员仍计入 `occupancy`，并以 `truncated=true` 如实上报（与客户端快照同形；PRR-07 起）。
+- 频道无在线数据时返回空映射（`occupancy=0`），不报错。
 - 受限身份（API Key）的越界 channel 在进 handler 前已被 scope 层拒绝（见[命名空间](#命名空间)）。
 
 返回的错误码：`PermissionDenied`（`presence.read` 能力位缺失、channel 越界、Authorizer 规则拒绝）、`InvalidArgument`（非法 channel 语法）。
@@ -523,14 +549,26 @@ proxyserver.New(proxyserver.Options{
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `channel` | `string` | 目标频道 |
-| `since` | `shared.v2.Position` | 起始位置（`stream_epoch` + 可选 `offset`），语义见下文；缺省（nil）表示从头读取 |
+| `since` | `shared.v2.Position` | 起始位置（`stream_epoch` + 可选 `offset`），仅 since 模式使用；缺省（nil）表示从头读取 |
 | `limit` | `int32` | 返回条数上限；`<= 0` 时使用默认上限 1000 |
+| `latest` | `bool` | 最近 N 条读法（PRR-07）：忽略 `since`，取留存中最新的 `limit` 条。两种模式的返回一律升序 |
 
 响应消息 `GetHistoryResponse`：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `publications` | `repeated HistoryPublication` | 命中的历史消息列表 |
+| `publications` | `repeated HistoryPublication` | 命中的历史消息列表（升序） |
+| `next_since` | `shared.v2.Position` | since 模式的下一页游标；latest 模式不设置（见分页契约） |
+| `has_more` | `bool` | 留存中仍有超出本页的条目（since 模式指更新方向，latest 模式指更旧方向） |
+| `gap` | `bool` | 本页无法证明覆盖留存全范围（头被裁、中段有洞等） |
+| `gap_reason` | `shared.v2.GapReason` | `gap=true` 时的原因 |
+
+**分页契约（PRR-07 §2.2，两种模式的权威语义）**：
+
+- **since 模式**（`latest=false`）：自 `since.offset`（含）起升序取 `limit` 条。`next_since` = 最后一条返回消息的 offset + 1（同 epoch；空页时原样回传入参 `since`）。`has_more` = 留存中仍存在比本页更新的条目。
+- **latest 模式**（`latest=true`）：忽略 `since`，取留存中最新的 `limit` 条，升序返回。`has_more` = 留存中仍存在比本页最旧一条更旧的条目。`next_since` 不设置（留空）——往回持续翻页不是本 API 的诉求；调用方要继续向前（更新方向）分页时，从返回的最旧一条起用 since 模式（其 offset + 1 作为 `since`）。
+- `gap` / `gap_reason` 两种模式都如实上报（留存头被裁、中段有洞）。
+- 两种读法、一个返回方向：`latest` 与 `since` 是两种读法，返回一律升序。
 
 `HistoryPublication`：
 
@@ -538,16 +576,16 @@ proxyserver.New(proxyserver.Options{
 | --- | --- | --- |
 | `position` | `shared.v2.Position` | 该条消息在频道历史中的位置（`stream_epoch` + `offset`） |
 | `payload` | `shared.v2.Payload` | 消息载荷；按原始 oneof 变体返回（`text` / `binary` / `json`） |
-| `time` | `int64` | 消息时间（Unix 毫秒） |
-| `id` | `string` | 发布方提供的消息标识，可为空 |
+| `time` | `int64` | 消息的原始发布时间（Unix 毫秒，服务端发布路径盖章；与客户端协议 `Message.publish_time` 同源） |
 | `metadata` | `shared.v2.Metadata` | 发布方提供的元数据，无元数据时缺省 |
+
+注意：`HistoryPublication` **没有 `id` 字段**——`Publication.id` 是调用方的关联键，只在 `PublicationResult.id` 回显，从不进入历史读取面（PRR-07）。
 
 语义：
 
 - 查询直接落到 broker 的历史存储。`since` 缺省（nil）表示从头读取（`limit` 以内）；`since.offset` 有值时从该偏移继续，两种实现下均为包含（inclusive）语义：返回 `offset >= since.offset` 的消息（`Broker.History` 契约；内存实现与 Redis 实现一致）。
-- `since.stream_epoch` 非空时会与 broker 当前的 epoch 比对：不匹配说明调用方的游标属于上一代日志，RPC 返回 `FailedPrecondition`（`stream epoch mismatch: history belongs to a previous log generation`），且不读取 broker。
-- 两种实现下，`limit <= 0` 都使用默认上限 `DefaultHistoryLimit`（1000 条）。
-- 没有分页游标：`limit` 就是单次返回的硬上限，`since` 是唯一的前进指针。
+- `since.stream_epoch` 非空时会与 broker 当前的 epoch 比对：不匹配说明调用方的游标属于上一代日志，RPC 返回 `FailedPrecondition`（`stream epoch mismatch: history belongs to a previous log generation`），且不读取 broker。latest 模式不校验 epoch（页窗按留存现状取，没有可校验的游标）。
+- 两种实现下，`limit <= 0` 都使用默认上限 1000 条。
 - 历史被禁用（transient 消息）或频道无历史时返回空列表，不报错。
 - 受限身份（API Key）的越界 channel 在进 handler 前已被 scope 层拒绝（见[命名空间](#命名空间)）。
 
@@ -599,7 +637,7 @@ message Error {
 
 `code`、`type` 都是自由字符串（free-form string），`metadata` 为任意结构化数据；`errors.proto` 的注释将该表定位为全仓唯一的错误码表（客户端协议的错误信封取同一词汇表，见[《客户端协议参考》](../protocol.md) 的 Error Codes 一节）。
 
-`Error` 消息在当前 Server API 中只出现于 `SurveyResult.error`，且 `code` 固定为 `SURVEY_FAILED`；`type` 与 `metadata` 未被填充。其余 Server API RPC 不通过 `Error` 消息报告失败，而是直接使用 gRPC 状态码。
+`Error` 消息在当前 Server API 中出现于两处：`SurveyResult.error`（`code` 固定为 `SURVEY_FAILED`，`type` 与 `metadata` 未填充）与 `PublicationResult` 的 `TargetResult.error`（PRR-07：逐目标失败原因，`code` 取客户端错误码表的词汇——`PERMISSION_DENIED` / `POLICY_DENIED` / `BAD_REQUEST` / `INTERNAL_ERROR`，`message` 为固定文案）。其余 Server API RPC 不通过 `Error` 消息报告失败，而是直接使用 gRPC 状态码；所有 gRPC 状态错误（以及 TargetResult.error）的 `message` 一律为固定英文文案——**不属于契约**，原文只进服务端日志，调用方按状态码/错误码分派。
 
 ### gRPC 状态码映射
 
@@ -609,11 +647,11 @@ Server API 处理器返回失败时使用的状态码如下：
 | --- | --- |
 | `Unauthenticated` | 认证拦截器拒绝：缺少凭证且未配置 `allow_insecure`、静态 `auth_tokens` 不匹配、无 `api_auth` 指派、Key 长度不足 20 字符、被 proxy 明确拒绝、proxy 不可用（fail-closed + fail-fast，见[API Key 鉴权](#api-key-鉴权proxy-托管)） |
 | `PermissionDenied` | scope 层能力位缺失（声明式能力表）、namespace 参数越界、单 channel 越界（Survey/GetPresence/GetHistory）、Authorizer 规则拒绝（Publish/Survey/GetPresence/GetHistory） |
-| `InvalidArgument` | 按 user 字段中出现空字符串、按 user 寻址缺失 `namespace`、`Subscribe`/`Unsubscribe` 的 `session_id` 与 `user_id` 同时为空——均不做任何扫描；另：channel 引用语法不合法（G4 全局面语法门，对全体身份生效） |
+| `InvalidArgument` | 按 user 字段中出现空字符串、按 user 寻址缺失 `namespace`、`Subscribe`/`Unsubscribe` 的 `session_id` 与 `user_id` 同时为空——均不做任何扫描；`Disconnect` 的 `code` 不在合法取值内（0、3000、3500–3516，固定文案不回显原值）；另：channel 引用语法不合法（G4 全局面语法门，对全体身份生效） |
 | `ResourceExhausted` | 无 `survey.bypass_gate` 时频道订阅者数超过 `max_survey_subscribers` |
 | `FailedPrecondition` | `GetHistory` 的 `since.stream_epoch` 与 broker 当前 epoch 不匹配（游标属于上一代日志） |
-| `Internal` | `Publish` 请求中的所有投递尝试全部失败 |
-| `Unknown` | 其余错误：来自 Node 内部方法的错误（例如 `Survey` 调查注册表已满、presence/history 存储错误）原样透传，gRPC 框架将其映射为 `Unknown` |
+| `Internal` | 存储面失败（PRR-02 起为固定文案，原文只进日志）：`Survey` 执行失败、`GetPresence` presence 查询失败、`GetHistory` 历史读取失败、survey 订阅者计数失败、`GetChannels` 失败 |
+| `Unknown` | 其余错误：来自 Node 内部方法的错误（例如 `Survey` 调查注册表已满）原样透传，gRPC 框架将其映射为 `Unknown` |
 
 Server API 不定义自定义状态码（自定义 code 仅存在于 `shared.v2.Error` 的自由字符串 `code` 字段中）。调用方应同时处理 gRPC 状态码（区分错误类别）与 `SurveyResult.error`（区分单个会话的失败）。
 
@@ -623,7 +661,7 @@ Server API 不定义自定义状态码（自定义 code 仅存在于 `shared.v2.
 
 ### Publish
 
-发布到频道：
+发布到频道（响应逐条逐目标：每个 `PublicationResult` 回显 `id`，每个目标带 `position` 或 `error`）：
 
 ```bash
 grpcurl \
@@ -775,6 +813,8 @@ grpcurl \
 
 ### GetHistory
 
+since 模式（自 offset 42 起取 100 条，含 42；响应带 `nextSince` / `hasMore`）：
+
 ```bash
 grpcurl \
   -import-path ./proto \
@@ -782,6 +822,19 @@ grpcurl \
   -H "authorization: Bearer <token>" \
   -plaintext \
   -d '{"channel": "dev:chat.general", "since": {"offset": 42}, "limit": 100}' \
+  127.0.0.1:9091 \
+  messageloop.server.v2.APIService/GetHistory
+```
+
+latest 模式（最近 20 条，忽略 `since`，升序返回；`nextSince` 不设置——继续向前读用返回最旧一条的 offset+1 作为 `since`）：
+
+```bash
+grpcurl \
+  -import-path ./proto \
+  -proto messageloop/server/v2/api.proto \
+  -H "authorization: Bearer <token>" \
+  -plaintext \
+  -d '{"channel": "dev:chat.general", "latest": true, "limit": 20}' \
   127.0.0.1:9091 \
   messageloop.server.v2.APIService/GetHistory
 ```

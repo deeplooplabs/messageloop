@@ -54,7 +54,11 @@ func TestClusterRedis_SurveyDefaultTimeoutReturnsRemoteResults(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		results, surveyErr = nodeA.Survey(ctx, channel, []byte("cluster survey"), 5*time.Second)
+		outcome, err := nodeA.Survey(ctx, channel, []byte("cluster survey"), 5*time.Second)
+		if outcome != nil {
+			results = outcome.Results
+		}
+		surveyErr = err
 	}()
 
 	respondToSurvey(t, ctx, clientA, transportA, []byte("reply-a"))

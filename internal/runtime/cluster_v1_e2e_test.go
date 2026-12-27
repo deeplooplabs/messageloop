@@ -84,7 +84,7 @@ func TestPresence_OccupancyWildcardAcrossNodes(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		events := integrationPresenceEventsOf(transportA)
-		return len(events) == 1 && events[0].GetChannel() == exact && events[0].GetAction() == "join" &&
+		return len(events) == 1 && events[0].GetChannel() == exact && events[0].GetAction() == runtime.PresenceActionJoin &&
 			events[0].GetInfo().GetSessionId() == clientB.SessionID()
 	}, 5*time.Second, 25*time.Millisecond, "A's wildcard subscription must receive the exact-channel join")
 
@@ -107,17 +107,119 @@ func TestPresence_OccupancyWildcardAcrossNodes(t *testing.T) {
 	require.NoError(t, clientB.HandleMessage(ctx, &clientpb.InboundMessage{
 		Id: "unsubscribe-b",
 		Envelope: &clientpb.InboundMessage_Unsubscribe{
-			Unsubscribe: &clientpb.Unsubscribe{Subscriptions: []*clientpb.Subscription{{Channel: exact}}},
+			Unsubscribe: &clientpb.Unsubscribe{Channels: []string{exact}},
 		},
 	}))
 	require.Eventually(t, func() bool {
 		events := integrationPresenceEventsOf(transportA)
-		return len(events) == 2 && events[1].GetAction() == "leave"
+		return len(events) == 2 && events[1].GetAction() == runtime.PresenceActionLeave
 	}, 5*time.Second, 25*time.Millisecond, "A must receive B's exact-channel leave")
 	require.Never(t, func() bool {
 		return len(integrationPresenceEventsOf(uninterestedTransport)) > 0
 	}, 300*time.Millisecond, 50*time.Millisecond,
 		"a node subscribed only to chat.1 must not receive im.room.1 occupancy")
+}
+
+// TestPresence_UpdateVisibleAcrossNodes proves the PRR-09 cross-node face:
+// B updates its member data on nodeB, and A — subscribed to the exact
+// channel on nodeA over the shared Redis live bus — receives the UPDATE
+// event carrying the new data with a gen greater than B's join gen. B never
+// receives its own update. The local TestPresence_UpdateEventCarriesDataAndGen
+// cannot cover this: cross-node fan-out needs the Redis broker pipe.
+func TestPresence_UpdateVisibleAcrossNodes(t *testing.T) {
+	redisCfg := requireClusterRedis(t, clusterRedisIntegrationDB)
+	ctx := context.Background()
+
+	newNode := func() *runtime.Node {
+		node := runtime.NewNode(nil)
+		node.SetBroker(redisbroker.New(redisCfg))
+		node.SetPresenceStore(redisbroker.NewPresenceStore(redisCfg))
+		nodeCtx, cancel := context.WithCancel(ctx)
+		t.Cleanup(func() { cancel(); node.Shutdown() })
+		require.NoError(t, node.Run(nodeCtx))
+		return node
+	}
+	nodeA := newNode()
+	nodeB := newNode()
+
+	const ch = "im.room.upd"
+
+	connect := func(t *testing.T, node *runtime.Node, clientID, channel string) (*session.Client, *integrationCapturingTransport) {
+		t.Helper()
+		transport := &integrationCapturingTransport{}
+		client, _, err := runtime.NewClient(ctx, node, transport, shared.JSONMarshaler{})
+		require.NoError(t, err)
+		require.NoError(t, client.HandleMessage(ctx, &clientpb.InboundMessage{
+			Id:       "connect-" + clientID,
+			Envelope: &clientpb.InboundMessage_Connect{Connect: &clientpb.Connect{Version: "2.0.0", ClientId: clientID}},
+		}))
+		require.NoError(t, client.HandleMessage(ctx, &clientpb.InboundMessage{
+			Id: "subscribe-" + clientID,
+			Envelope: &clientpb.InboundMessage_Subscribe{
+				Subscribe: &clientpb.Subscribe{Subscriptions: []*clientpb.Subscription{{Channel: channel}}},
+			},
+		}))
+		return client, transport
+	}
+
+	_, transportA := connect(t, nodeA, "client-a", ch)
+	transportA.clearMessages()
+	clientB, transportB := connect(t, nodeB, "client-b", ch)
+
+	// Wait for A to observe B's cross-node join first (pins the baseline gen).
+	var joinGen uint64
+	require.Eventually(t, func() bool {
+		events := integrationPresenceEventsOf(transportA)
+		for _, evt := range events {
+			if evt.GetAction() == runtime.PresenceActionJoin && evt.GetInfo().GetSessionId() == clientB.SessionID() {
+				joinGen = evt.GetGen()
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 25*time.Millisecond, "A must receive B's join across nodes")
+	transportA.clearMessages()
+
+	// B updates its member data on nodeB: the UPDATE event crosses the bus.
+	require.NoError(t, clientB.HandleMessage(ctx, &clientpb.InboundMessage{
+		Id: "update-b",
+		Envelope: &clientpb.InboundMessage_PresenceUpdate{
+			PresenceUpdate: &clientpb.PresenceUpdate{
+				Channel: ch,
+				Data:    map[string]string{"status": "typing"},
+			},
+		},
+	}))
+	require.Eventually(t, func() bool {
+		events := integrationPresenceEventsOf(transportA)
+		for _, evt := range events {
+			if evt.GetAction() == runtime.PresenceActionUpdate &&
+				evt.GetInfo().GetSessionId() == clientB.SessionID() &&
+				evt.GetInfo().GetData()["status"] == "typing" {
+				require.Greater(t, evt.GetGen(), joinGen,
+					"the UPDATE gen must advance past the join even across the bus")
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 25*time.Millisecond, "A must receive B's cross-node UPDATE with the new data")
+
+	// The updater itself stays excluded from its own event.
+	require.Never(t, func() bool {
+		return len(integrationPresenceEventsOf(transportB)) > 0
+	}, 300*time.Millisecond, 50*time.Millisecond,
+		"B must not receive its own UPDATE")
+
+	// The store face: the shared presence record carries the data, so a
+	// snapshot pulled from either node heals a client that missed the event.
+	for _, node := range []*runtime.Node{nodeA, nodeB} {
+		present, err := node.Presence(ctx, ch)
+		require.NoError(t, err)
+		info, ok := present[clientB.SessionID()]
+		require.True(t, ok, "B must be present as seen by the other node")
+		require.Equal(t, map[string]string{"status": "typing"}, info.Data,
+			"the shared record carries the data on both nodes")
+	}
 }
 
 // TestSubscribe_RecoverRedisHistory proves the PR-03 Subscribe recovery on
@@ -351,9 +453,9 @@ func answerPayloadOf(answer *clientpb.SurveyAnswer) []byte {
 
 // integrationReplaysOf decodes every captured frame and returns the replay
 // Publications (every message carries replay=true) in write order.
-func integrationReplaysOf(t *testing.T, transport *integrationCapturingTransport) []*clientpb.Publication {
+func integrationReplaysOf(t *testing.T, transport *integrationCapturingTransport) []*clientpb.MessageBatch {
 	t.Helper()
-	var replays []*clientpb.Publication
+	var replays []*clientpb.MessageBatch
 	transport.mu.Lock()
 	frames := append([][]byte(nil), transport.messages...)
 	transport.mu.Unlock()

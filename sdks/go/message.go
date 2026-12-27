@@ -207,6 +207,29 @@ type Message struct {
 	Data Data
 	// Metadata contains additional key-value pairs
 	Metadata map[string]string
+	// PublishTime is the original server-stamped publish time, Unix epoch
+	// milliseconds (PRR-10). It is persisted with history, so replayed
+	// messages carry the original publish time rather than the replay
+	// send time; 0 when the server did not stamp one. The publishing client
+	// cannot set it; it is filled only on received messages.
+	PublishTime int64
+	// ClientInfo is the server-stamped publisher identity (PRR-10). The
+	// server fills it from the publishing session's identity; server-side
+	// publications (Server API) carry nil. The publishing client cannot set
+	// it; it is filled only on received messages.
+	ClientInfo *ClientInfo
+}
+
+// ClientInfo is the publisher identity the server stamps onto a published
+// message (PRR-10). It mirrors the client.v2 ClientInfo wire message.
+type ClientInfo struct {
+	// UserID is the authenticated user ID of the publishing session.
+	UserID string
+	// ClientID is the Connect.client_id (device/endpoint) of the publishing
+	// session.
+	ClientID string
+	// SessionID is the server-assigned session ID of the publishing session.
+	SessionID string
 }
 
 // NewMessage creates a new message with auto-generated ID.
@@ -348,11 +371,19 @@ type ReceivedMessage struct {
 	Replay bool
 	// Message is the decoded message
 	Message *Message
+	// PublishTime is the original server-stamped publish time, Unix epoch
+	// milliseconds (PRR-10); 0 when absent.
+	PublishTime int64
+	// ClientInfo is the server-stamped publisher identity (PRR-10); nil for
+	// server-side publications.
+	ClientInfo *ClientInfo
 }
 
 // messageFromEnv converts one client-v2 Message envelope into the SDK Message
 // type, tagging the channel and (when set) the position offset in metadata.
-// Replay and live messages share this single consumer path (§5).
+// Replay and live messages share this single consumer path (§5). The
+// server-stamped publish_time and client_info (PRR-10) surface as the
+// PublishTime and ClientInfo fields.
 func messageFromEnv(env *clientpb.Message) *Message {
 	if env == nil {
 		return nil
@@ -362,6 +393,14 @@ func messageFromEnv(env *clientpb.Message) *Message {
 	msg.SetMetadata("channel", env.GetChannel())
 	if off, set := posOffset(env.GetPosition()); set {
 		msg.SetMetadata("offset", fmt.Sprintf("%d", off))
+	}
+	msg.PublishTime = env.GetPublishTime()
+	if ci := env.GetClientInfo(); ci != nil {
+		msg.ClientInfo = &ClientInfo{
+			UserID:    ci.GetUserId(),
+			ClientID:  ci.GetClientId(),
+			SessionID: ci.GetSessionId(),
+		}
 	}
 	return msg
 }

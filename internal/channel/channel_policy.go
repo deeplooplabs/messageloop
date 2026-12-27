@@ -35,7 +35,6 @@ type ChannelPolicy struct {
 	RecoverLimit          int
 	MaxSurveySubscribers  int
 	MaxSurveyTimeout      time.Duration
-	LegacyPresenceChannel bool
 	PresenceSnapshotLimit int
 	// Batching overrides the server.broadcast switch for this channel:
 	// nil inherits the global setting, true forces batching on (subject to
@@ -85,7 +84,6 @@ type CompiledPolicySpec struct {
 	maxSurveySubscribers  *int
 	maxSurveyTimeout      time.Duration
 	maxSurveyTimeoutSet   bool
-	legacyPresenceChannel *bool
 	presenceSnapshotLimit *int
 	batching              *bool
 	presenceBatching      *bool
@@ -104,7 +102,6 @@ func CompilePolicySpec(spec config.ChannelPolicySpec) CompiledPolicySpec {
 		transientOnly:         spec.TransientOnly,
 		recoverLimit:          spec.RecoverLimit,
 		maxSurveySubscribers:  spec.MaxSurveySubscribers,
-		legacyPresenceChannel: spec.LegacyPresenceChannel,
 		presenceSnapshotLimit: spec.PresenceSnapshotLimit,
 		batching:              spec.Batching,
 		presenceBatching:      spec.PresenceBatching,
@@ -156,9 +153,6 @@ func Overlay(pol ChannelPolicy, spec CompiledPolicySpec) ChannelPolicy {
 	}
 	if spec.maxSurveyTimeoutSet {
 		pol.MaxSurveyTimeout = spec.maxSurveyTimeout
-	}
-	if spec.legacyPresenceChannel != nil {
-		pol.LegacyPresenceChannel = *spec.legacyPresenceChannel
 	}
 	if spec.presenceSnapshotLimit != nil {
 		pol.PresenceSnapshotLimit = *spec.presenceSnapshotLimit

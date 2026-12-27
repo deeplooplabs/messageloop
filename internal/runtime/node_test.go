@@ -190,80 +190,29 @@ func TestNode_Publish_WithOptions(t *testing.T) {
 	}
 }
 
-// TestNode_PresenceEventsNotInHistory verifies P2-19: presence join/leave
-// events are delivered transiently and never appear in the History recovery
-// stream, while regular publications on the same channel still do.
-func TestNode_PresenceEventsNotInHistory(t *testing.T) {
+// TestNode_TransientAndOccupancyNotInHistory verifies P2-19: transient
+// publications and occupancy events are delivered in real time and never
+// appear in the History recovery stream, while regular publications on the
+// same channel still do.
+func TestNode_TransientAndOccupancyNotInHistory(t *testing.T) {
 	node := NewNode(nil)
 	require.NoError(t, node.Run(context.Background()))
 
-	ch := presenceChannel("presence-hist.ch")
-	node.publishPresenceJoin("presence-hist.ch", "client-1", "user-1")
-	node.publishPresenceLeave("presence-hist.ch", "client-1", "user-1")
+	const ch = "presence-hist.ch"
+	require.NoError(t, node.PublishTransient(ch, &Publication{Payload: []byte("join"), Kind: PayloadKindText}))
+	require.NoError(t, node.Broker().PublishOccupancy(ch, OccupancyEvent{
+		Event: &clientpb.PresenceEvent{Channel: ch, Action: PresenceActionJoin},
+	}))
 
 	page, err := node.Broker().History(ch, 0, 0)
 	require.NoError(t, err)
-	require.Empty(t, page.Pubs(), "presence join/leave events must not appear in history")
+	require.Empty(t, page.Pubs(), "transient and occupancy events must not appear in history")
 
 	_, err = node.Broker().Publish(ch, publishPub([]byte("normal"), true))
 	require.NoError(t, err)
 	page, err = node.Broker().History(ch, 0, 0)
 	require.NoError(t, err)
 	require.Len(t, page.Pubs(), 1, "a regular publish on the same channel must still be recorded")
-}
-
-// TestNode_LegacyPresenceJoin_DistinctMessageIDs verifies the final-review
-// fix for the presence message ID collision: transient presence events
-// (offset 0) must not all share the "channel-0" ID — every event delivered
-// on the presence channel gets a unique message ID.
-func TestNode_LegacyPresenceJoin_DistinctMessageIDs(t *testing.T) {
-	node := NewNode(nil)
-	require.NoError(t, node.Run(context.Background()))
-	transport := &capturingTransport{}
-	ctx := context.Background()
-
-	client, _, err := NewClient(ctx, node, transport, JSONMarshaler{})
-	require.NoError(t, err)
-
-	connectMsg := &clientpb.InboundMessage{
-		Id: "msg-1",
-		Envelope: &clientpb.InboundMessage_Connect{
-			Connect: &clientpb.Connect{Version: testProtocolVersion, ClientId: "client-1"},
-		},
-	}
-	require.NoError(t, client.HandleMessage(ctx, connectMsg))
-
-	subMsg := &clientpb.InboundMessage{
-		Id: "msg-2",
-		Envelope: &clientpb.InboundMessage_Subscribe{
-			Subscribe: &clientpb.Subscribe{
-				Subscriptions: []*clientpb.Subscription{{Channel: presenceChannel("presence-id.ch")}},
-			},
-		},
-	}
-	require.NoError(t, client.HandleMessage(ctx, subMsg))
-	transport.messages = nil
-
-	node.publishPresenceJoin("presence-id.ch", "client-1", "user-1")
-	node.publishPresenceJoin("presence-id.ch", "client-2", "user-2")
-
-	waitMessageCount(t, transport, 2)
-	msgs := transport.snapshotMessages()
-	id1 := capturedPublicationID(t, msgs[0])
-	id2 := capturedPublicationID(t, msgs[1])
-	assert.NotEqual(t, id1, id2, "each presence event must carry a distinct message ID")
-	assert.NotEqual(t, presenceChannel("presence-id.ch")+"-0", id1,
-		"transient events must not reuse the channel-0 ID")
-}
-
-func capturedPublicationID(t *testing.T, data []byte) string {
-	t.Helper()
-	var out clientpb.OutboundMessage
-	require.NoError(t, JSONMarshaler{}.Unmarshal(data, &out))
-	pub := out.GetPublication()
-	require.NotNil(t, pub)
-	require.Len(t, pub.GetMessages(), 1)
-	return pub.GetMessages()[0].GetId()
 }
 
 func TestNode_AddClient(t *testing.T) {
@@ -959,45 +908,3 @@ func TestNode_ClusterPublishCommand_MessagesDeliveredMetric(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, float64(1), testutil.ToFloat64(metrics.MessagesDelivered))
 }
-
-// failTransientBroker fails every transient publish so presence events fail.
-type failTransientBroker struct{}
-
-func (failTransientBroker) Start(context.Context, PublicationHandler) error { return nil }
-func (failTransientBroker) Subscribe(string) error                          { return nil }
-func (failTransientBroker) Unsubscribe(string) error                        { return nil }
-func (failTransientBroker) Publish(string, *Publication) (uint64, error)    { return 0, nil }
-func (failTransientBroker) PublishOccupancy(string, OccupancyEvent) error   { return nil }
-func (failTransientBroker) SetOccupancyHandler(OccupancyHandler) error      { return nil }
-func (failTransientBroker) SetGapHandler(GapHandler)                        {}
-func (failTransientBroker) PublishTransient(string, *Publication) error {
-	return errors.New("injected transient failure")
-}
-func (failTransientBroker) History(string, uint64, int) (*HistoryPage, error) { return nil, nil }
-
-// Task 13d follow-up (P1): presence publish failures must increment the
-// PresencePublishFailures gauge, and successful publishes must not.
-func TestNode_PublishPresenceFailure_IncrementsMetric(t *testing.T) {
-	reg := prometheus.NewRegistry()
-	metrics := NewMetrics(reg)
-	node := NewNode(nil)
-	node.SetMetrics(metrics)
-	node.SetBroker(failTransientBroker{})
-
-	node.publishPresenceJoin("chat", "c1", "u1")
-	node.publishPresenceLeave("chat", "c1", "u1")
-	require.Equal(t, float64(2), testutil.ToFloat64(metrics.PresencePublishFailures),
-		"failed presence publishes must be counted")
-
-	// Successful publishes (memory broker, no handler) must not count.
-	okReg := prometheus.NewRegistry()
-	okMetrics := NewMetrics(okReg)
-	okNode := NewNode(nil)
-	okNode.SetMetrics(okMetrics)
-	okNode.publishPresenceJoin("chat", "c2", "u2")
-	okNode.publishPresenceLeave("chat", "c2", "u2")
-	require.Equal(t, float64(0), testutil.ToFloat64(okMetrics.PresencePublishFailures))
-}
-
-// Epoch satisfies the Broker interface epoch capability (no epoch concept).
-func (failTransientBroker) Epoch() string { return "" }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/deeplooplabs/messageloop/internal/authz"
+	"github.com/deeplooplabs/messageloop/internal/channel"
 	"github.com/deeplooplabs/messageloop/internal/config"
 	"github.com/deeplooplabs/messageloop/internal/occupancy"
 	"github.com/deeplooplabs/messageloop/internal/runtime"
@@ -104,6 +106,10 @@ func (b *failPublishBroker) History(ch string, sinceOffset uint64, limit int) (*
 	return nil, nil
 }
 
+func (b *failPublishBroker) HistoryLatest(ch string, limit int) (*stream.HistoryPage, error) {
+	return nil, nil
+}
+
 // mockTransport is a simple transport for testing
 type mockTransport struct {
 	closed bool
@@ -140,6 +146,8 @@ type probeBroker struct {
 	publishChannel string
 	historyCalls   int
 	historyChannel string
+	latestCalls    int
+	latestChannel  string
 }
 
 func (b *probeBroker) Start(ctx context.Context, handler stream.PublicationHandler) error {
@@ -168,6 +176,12 @@ func (b *probeBroker) SetGapHandler(stream.GapHandler)                   {}
 func (b *probeBroker) History(ch string, sinceOffset uint64, limit int) (*stream.HistoryPage, error) {
 	b.historyCalls++
 	b.historyChannel = ch
+	return &stream.HistoryPage{}, nil
+}
+
+func (b *probeBroker) HistoryLatest(ch string, limit int) (*stream.HistoryPage, error) {
+	b.latestCalls++
+	b.latestChannel = ch
 	return &stream.HistoryPage{}, nil
 }
 
@@ -252,10 +266,24 @@ func TestAPIServiceHandler_AddHistoryDeniedByPolicy(t *testing.T) {
 	require.NotNil(t, resp)
 	require.Equal(t, 1, probe.publishCalls, "broker.Publish must be called only for the allowed channel")
 	require.Equal(t, "dev:ok-channel", probe.publishChannel)
+	// PRR-07: the per-target results expose the refusals (PRR-02-era
+	// all-failed-Internal semantics are gone — target failures live in
+	// results).
+	require.Len(t, resp.Results, 1)
+	result := resp.Results[0]
+	require.Equal(t, "admin-tick", result.Id, "the publication id must be echoed")
+	require.Len(t, result.Targets, 3)
+	require.Nil(t, result.Targets[0].Error, "the allowed channel succeeded")
+	require.NotNil(t, result.Targets[0].Position, "the history-writing channel reports its offset")
+	require.NotNil(t, result.Targets[1].Error, "the transient-only channel reports the policy refusal")
+	require.Equal(t, "POLICY_DENIED", result.Targets[1].Error.Code)
+	require.Equal(t, "dev:game.tick.fps", result.Targets[1].GetChannel())
+	require.NotNil(t, result.Targets[2].Error, "the history-disabled channel reports the policy refusal")
+	require.Equal(t, "POLICY_DENIED", result.Targets[2].Error.Code)
 
-	// A single add_history publication on a disabled channel: all attempts
-	// fail, so the RPC itself reports an error (existing all-failed
-	// semantics), and the broker is still never called.
+	// A single add_history publication on a disabled channel: the RPC still
+	// succeeds — every target failure is visible in results (PRR-07 removed
+	// the all-failed Internal), and the broker is still never called.
 	probe2 := &probeBroker{}
 	node2 := runtime.NewNode(&config.Server{
 		Authorizer: config.AuthorizerConfig{
@@ -266,7 +294,7 @@ func TestAPIServiceHandler_AddHistoryDeniedByPolicy(t *testing.T) {
 	})
 	node2.SetBroker(probe2)
 	handler2 := NewAPIServiceHandler(node2)
-	_, err = handler2.Publish(ctx, &serverv2.PublishRequest{
+	resp2, err := handler2.Publish(ctx, &serverv2.PublishRequest{
 		RequestId: uuid.NewString(),
 		Publications: []*serverv2.Publication{
 			{
@@ -279,8 +307,11 @@ func TestAPIServiceHandler_AddHistoryDeniedByPolicy(t *testing.T) {
 			},
 		},
 	})
-	require.Error(t, err, "when every attempt fails the RPC must report the failure")
-	require.Equal(t, codes.Internal, status.Code(err))
+	require.NoError(t, err, "target-level failures must not fail the RPC itself (PRR-07)")
+	require.Len(t, resp2.Results, 1)
+	require.Len(t, resp2.Results[0].Targets, 1)
+	require.Equal(t, "POLICY_DENIED", resp2.Results[0].Targets[0].Error.Code)
+	require.Nil(t, resp2.Results[0].Targets[0].Position)
 	require.Equal(t, 0, probe2.publishCalls, "the history-writing broker must not be called")
 }
 
@@ -564,7 +595,10 @@ func TestAPIServiceHandler_PublishSessionWithAddHistoryStaysSession(t *testing.T
 	require.Len(t, history.Publications, 0)
 }
 
-func TestAPIServiceHandler_PublishBrokerFailureReturnsError(t *testing.T) {
+// TestAPIServiceHandler_PublishBrokerFailureReportsPerTarget pins PRR-07
+// (P0-8): a broker failure is a target-level failure inside results — the
+// RPC itself still succeeds (the all-failed Internal rule is gone).
+func TestAPIServiceHandler_PublishBrokerFailureReportsPerTarget(t *testing.T) {
 	node := runtime.NewNode(nil)
 	ctx := apiTestContext(node)
 	node.SetBroker(&failPublishBroker{})
@@ -574,7 +608,7 @@ func TestAPIServiceHandler_PublishBrokerFailureReturnsError(t *testing.T) {
 		RequestId: uuid.NewString(),
 		Publications: []*serverv2.Publication{
 			{
-				Id: uuid.NewString(),
+				Id: "broken-target",
 				Destination: &serverv2.Publication_Destination{
 					Channels: []string{"dev:broken-channel"},
 				},
@@ -587,9 +621,14 @@ func TestAPIServiceHandler_PublishBrokerFailureReturnsError(t *testing.T) {
 	}
 
 	resp, err := handler.Publish(ctx, req)
-	require.Error(t, err)
-	require.Equal(t, codes.Internal, status.Code(err))
-	require.Nil(t, resp)
+	require.NoError(t, err, "a broker failure is reported per target, not as an RPC error")
+	require.NotNil(t, resp)
+	require.Len(t, resp.Results, 1)
+	require.Equal(t, "broken-target", resp.Results[0].Id)
+	require.Len(t, resp.Results[0].Targets, 1)
+	require.Equal(t, "dev:broken-channel", resp.Results[0].Targets[0].GetChannel())
+	require.Equal(t, "INTERNAL_ERROR", resp.Results[0].Targets[0].Error.Code)
+	require.Nil(t, resp.Results[0].Targets[0].Position)
 }
 
 func TestAPIServiceHandler_PublishPartialFailureSucceeds(t *testing.T) {
@@ -759,8 +798,10 @@ func TestAPIServiceHandler_UnsubscribeNonExistentSession(t *testing.T) {
 	require.False(t, resp.Results["dev:test-channel-1"])
 }
 
-// Task 12: admin Publish propagates id/metadata/content_type and GetHistory
-// returns them intact.
+// Task 12 + PRR-07: admin Publish propagates id/metadata/content_type; the
+// publish result echoes the id (PRR-07) and GetHistory returns the rest —
+// with no id field (D14: the publisher id never enters the history read
+// surface).
 func TestAPIServiceHandler_GetHistory_ReturnsContentTypeAndId(t *testing.T) {
 	node := runtime.NewNode(nil)
 	ctx := apiTestContext(node)
@@ -784,14 +825,16 @@ func TestAPIServiceHandler_GetHistory_ReturnsContentTypeAndId(t *testing.T) {
 			},
 		},
 	}
-	_, err := handler.Publish(ctx, req)
+	pubResp, err := handler.Publish(ctx, req)
 	require.NoError(t, err)
+	require.Len(t, pubResp.Results, 1)
+	require.Equal(t, "admin-m-1", pubResp.Results[0].Id, "the publication id must be echoed in the publish result")
+	require.NotNil(t, pubResp.Results[0].Targets[0].Position, "the history-writing target reports its offset")
 
 	resp, err := handler.GetHistory(ctx, &serverv2.GetHistoryRequest{Channel: "dev:history-meta"})
 	require.NoError(t, err)
 	require.Len(t, resp.Publications, 1)
 	p := resp.Publications[0]
-	require.Equal(t, "admin-m-1", p.Id)
 	require.Equal(t, map[string]string{"origin": "admin"}, p.Metadata.GetEntries())
 	require.NotNil(t, p.Payload)
 	require.Equal(t, "application/json", p.Payload.ContentType)
@@ -908,7 +951,7 @@ func TestAPIServiceHandler_Publish_ACLDenied(t *testing.T) {
 	ctx := apiTestContext(node)
 	handler := NewAPIServiceHandler(node)
 
-	_, err := handler.Publish(ctx, &serverv2.PublishRequest{
+	resp, err := handler.Publish(ctx, &serverv2.PublishRequest{
 		RequestId: uuid.NewString(),
 		Publications: []*serverv2.Publication{
 			{
@@ -920,16 +963,25 @@ func TestAPIServiceHandler_Publish_ACLDenied(t *testing.T) {
 			},
 		},
 	})
-	require.Error(t, err, "admin publish to an ACL-denied channel must fail")
+	require.NoError(t, err, "an ACL refusal is a target-level result since PRR-07")
+	require.Len(t, resp.Results, 1)
+	require.Len(t, resp.Results[0].Targets, 1)
+	require.Equal(t, "PERMISSION_DENIED", resp.Results[0].Targets[0].Error.Code, "admin publish to an ACL-denied channel must report the refusal per target")
 }
 
 // TestAPI_GetPresenceFillsNewFields verifies the server.v2 PresenceInfo
 // semantics (D6): session_id is the formal session ID (falling back to the
-// legacy client_id key) and client_id is the Connect.client_id.
+// legacy client_id key) and client_id is the Connect.client_id. PRR-09: the
+// member's self-reported data rides the response too.
 func TestAPI_GetPresenceFillsNewFields(t *testing.T) {
 	node := runtime.NewNode(nil)
 	ctx := apiTestContext(node)
 	require.NoError(t, node.Run(ctx))
+
+	// A held store reference lets the test seed the member's PRR-09 data
+	// after the subscribe join wrote the record.
+	store := occupancy.NewMemoryPresenceStore()
+	node.SetPresenceStore(store)
 
 	transport := &mockTransport{}
 	client, _, err := runtime.NewClient(ctx, node, transport, shared.JSONMarshaler{})
@@ -953,6 +1005,9 @@ func TestAPI_GetPresenceFillsNewFields(t *testing.T) {
 	}
 	require.NoError(t, client.HandleMessage(ctx, sub))
 
+	require.NoError(t, store.UpdateData(ctx, "dev:admin.presence.ch", client.SessionID(),
+		map[string]string{"status": "typing"}), "the member must be tracked after the subscribe")
+
 	handler := NewAPIServiceHandler(node)
 	resp, err := handler.GetPresence(ctx, &serverv2.GetPresenceRequest{Channel: "dev:admin.presence.ch"})
 	require.NoError(t, err)
@@ -962,6 +1017,8 @@ func TestAPI_GetPresenceFillsNewFields(t *testing.T) {
 	require.Equal(t, client.SessionID(), info.GetSessionId(), "session_id is the formal session ID")
 	require.Equal(t, "device-42", info.GetClientId(), "client_id is the Connect.client_id (device endpoint)")
 	require.NotZero(t, info.GetConnectedAt())
+	require.Equal(t, map[string]string{"status": "typing"}, info.GetData(),
+		"the member's PRR-09 data must be visible in the GetPresence response")
 }
 
 // TestAPI_GetPresence_LegacyKeyFallsBackToClientID verifies that a store
@@ -1300,3 +1357,476 @@ func (b *probeBroker) Epoch() string { return "" }
 
 // Epoch satisfies the Broker interface epoch capability (no epoch concept).
 func (b *failPublishBroker) Epoch() string { return "" }
+
+// --- PRR-02 / D8: the five bare Go-error paths map to gRPC status codes ---
+// The raw error stays in the server log (Warn) and the RPC answers with a
+// fixed status message; the existing PermissionDenied / ResourceExhausted /
+// FailedPrecondition / InvalidArgument mappings are untouched.
+
+// surveyProbeRuntime pins the Survey handler's error mapping against the
+// ServerAPIRuntime seam: only the Survey path's methods are stubbed, every
+// other call would hit the embedded nil interface (and fail the test loudly).
+type surveyProbeRuntime struct {
+	runtime.ServerAPIRuntime
+
+	gateAllow bool
+	count     int
+	countErr  error
+	surveyErr error
+	asked     int
+}
+
+func (f *surveyProbeRuntime) APIDecide(authz.Principal, authz.Action, string) authz.Decision {
+	pol := channel.DefaultChannelPolicy()
+	pol.Survey = true
+	pol.Presence = true
+	return authz.Decision{Allow: f.gateAllow, Effects: pol}
+}
+
+func (f *surveyProbeRuntime) CountMatchingSubscribers(context.Context, string) (int, error) {
+	return f.count, f.countErr
+}
+
+func (f *surveyProbeRuntime) Survey(context.Context, string, []byte, time.Duration) (*runtime.SurveyOutcome, error) {
+	if f.surveyErr != nil {
+		return nil, f.surveyErr
+	}
+	return &runtime.SurveyOutcome{Asked: f.asked}, nil
+}
+
+func (f *surveyProbeRuntime) ChannelPolicy(string) channel.ChannelPolicy {
+	return channel.DefaultChannelPolicy()
+}
+
+// probeIdentity builds a superadmin-scope identity like apiTestContext, with
+// an explicit capability override (dropping survey.bypass_gate sends Survey
+// through the gated path).
+func probeIdentity(caps authz.Capability) context.Context {
+	return WithAPIIdentity(context.Background(), authz.APIIdentity{
+		KeyID:      "probe-key",
+		Namespaces: []string{"*"},
+		Caps:       caps,
+	})
+}
+
+func TestAPI_Survey_CountFailureMapsToInternal(t *testing.T) {
+	handler := NewAPIServiceHandler(&surveyProbeRuntime{
+		gateAllow: true,
+		countErr:  errors.New("cluster bus down"),
+	})
+	// Without survey.bypass_gate the Survey takes the gated path, whose count
+	// preflight fails here.
+	ctx := probeIdentity(authz.DefaultCapabilityCeiling &^ authz.CapSurveyBypassGate)
+
+	_, err := handler.Survey(ctx, &serverv2.SurveyRequest{Channel: "dev:survey.ch"})
+	require.Equal(t, codes.Internal, status.Code(err))
+	require.Contains(t, status.Convert(err).Message(), "survey subscriber count failed")
+	require.NotContains(t, status.Convert(err).Message(), "cluster bus down",
+		"the raw error must stay in the server log")
+}
+
+// NOTE on the payloadBytes → codes.InvalidArgument mapping (added in the
+// handler per PRR-02): the branch is defensive — structpb.AsInterface renders
+// NaN/Inf as the strings "NaN"/"Infinity" (protobuf v1.36), so
+// stream.PublicationFromPayloadV2 cannot be made to fail from any
+// wire-constructible Payload, and there is no test for this mapping. The
+// other four D8 mappings are pinned below.
+
+func TestAPI_Survey_ExecutionFailureMapsToInternal(t *testing.T) {
+	handler := NewAPIServiceHandler(&surveyProbeRuntime{
+		gateAllow: true,
+		count:     3,
+		surveyErr: errors.New("survey registry full"),
+	})
+	ctx := probeIdentity(authz.DefaultCapabilityCeiling)
+
+	_, err := handler.Survey(ctx, &serverv2.SurveyRequest{Channel: "dev:survey.ch"})
+	require.Equal(t, codes.Internal, status.Code(err))
+	require.Contains(t, status.Convert(err).Message(), "survey execution failed")
+	require.NotContains(t, status.Convert(err).Message(), "registry full",
+		"the raw error must stay in the server log")
+}
+
+// failingPresenceStore makes Get fail so the handler's Presence mapping runs.
+type failingPresenceStore struct{}
+
+func (failingPresenceStore) Add(context.Context, string, *occupancy.PresenceInfo) error {
+	return nil
+}
+func (failingPresenceStore) Remove(context.Context, string, string) error { return nil }
+func (failingPresenceStore) Get(context.Context, string) (map[string]*occupancy.PresenceInfo, error) {
+	return nil, errors.New("presence backend unavailable")
+}
+func (failingPresenceStore) UpdateData(context.Context, string, string, map[string]string) error {
+	return errors.New("presence backend unavailable")
+}
+
+func TestAPI_GetPresence_StoreFailureMapsToInternal(t *testing.T) {
+	node := runtime.NewNode(nil)
+	node.SetPresenceStore(failingPresenceStore{})
+	ctx := apiTestContext(node)
+
+	handler := NewAPIServiceHandler(node)
+	_, err := handler.GetPresence(ctx, &serverv2.GetPresenceRequest{Channel: "dev:presence.ch"})
+	require.Equal(t, codes.Internal, status.Code(err))
+	require.Contains(t, status.Convert(err).Message(), "presence query failed")
+	require.NotContains(t, status.Convert(err).Message(), "presence backend unavailable",
+		"the raw error must stay in the server log")
+}
+
+// failHistoryBroker fails every History read.
+type failHistoryBroker struct {
+	failPublishBroker
+}
+
+func (b *failHistoryBroker) History(ch string, sinceOffset uint64, limit int) (*stream.HistoryPage, error) {
+	return nil, errors.New("history backend unavailable")
+}
+
+func TestAPI_GetHistory_BrokerFailureMapsToInternal(t *testing.T) {
+	node := runtime.NewNode(nil)
+	node.SetBroker(&failHistoryBroker{})
+	ctx := apiTestContext(node)
+
+	handler := NewAPIServiceHandler(node)
+	_, err := handler.GetHistory(ctx, &serverv2.GetHistoryRequest{Channel: "dev:history.ch", Limit: 10})
+	require.Equal(t, codes.Internal, status.Code(err))
+	require.Contains(t, status.Convert(err).Message(), "history read failed")
+	require.NotContains(t, status.Convert(err).Message(), "history backend unavailable",
+		"the raw error must stay in the server log")
+}
+
+// --- PRR-07: Server API result integrity ---
+
+// TestAPI_Publish_ResultsMixedSuccessAndFailure pins the P0-8 shape end to
+// end: one publication with a live session target, an unknown session target,
+// and a channel target — one result row per target, the id echoed, the
+// position backfilled on the history channel hit, and metadata carried on the
+// direct delivery (P1-8).
+func TestAPI_Publish_ResultsMixedSuccessAndFailure(t *testing.T) {
+	node := runtime.NewNode(nil)
+	ctx := apiTestContext(node)
+	require.NoError(t, node.Run(ctx))
+	handler := NewAPIServiceHandler(node)
+
+	transport := &captureTransport{}
+	client, _, err := runtime.NewClient(ctx, node, transport, shared.JSONMarshaler{})
+	require.NoError(t, err)
+	require.NoError(t, client.HandleMessage(ctx, &clientpb.InboundMessage{
+		Id:       "connect-mixed",
+		Envelope: &clientpb.InboundMessage_Connect{Connect: &clientpb.Connect{Version: "2.0.0"}},
+	}))
+
+	resp, err := handler.Publish(ctx, &serverv2.PublishRequest{
+		RequestId: uuid.NewString(),
+		Publications: []*serverv2.Publication{{
+			Id: "mixed-pub",
+			Destination: &serverv2.Publication_Destination{
+				Sessions: []string{"no-such-session", client.SessionID()},
+				Channels: []string{"dev:mixed.results.ch"},
+			},
+			Payload:  &sharedv2.Payload{Data: &sharedv2.Payload_Text{Text: "mixed"}},
+			Metadata: &sharedv2.Metadata{Entries: map[string]string{"origin": "admin"}},
+			Options:  &serverv2.Publication_Options{AddHistory: true},
+		}},
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.Results, 1, "one result per publication, in request order")
+	result := resp.Results[0]
+	require.Equal(t, "mixed-pub", result.Id, "the publication id must be echoed")
+
+	var live, gone, channel *serverv2.TargetResult
+	for _, row := range result.Targets {
+		switch {
+		case row.GetSessionId() == client.SessionID():
+			live = row
+		case row.GetSessionId() == "no-such-session":
+			gone = row
+		case row.GetChannel() == "dev:mixed.results.ch":
+			channel = row
+		}
+	}
+	require.NotNil(t, live, "the live session target must have a row")
+	require.NotNil(t, gone, "the unknown session target must have a row")
+	require.NotNil(t, channel, "the channel target must have a row")
+
+	// The live session succeeds without a position (session-directed
+	// deliveries have no channel position — P1-8's documented shape).
+	require.Nil(t, live.Error)
+	require.Nil(t, live.Position)
+	// The unknown session reports not-found without failing the RPC.
+	require.Equal(t, "BAD_REQUEST", gone.Error.Code)
+	// The channel hit carries the history position.
+	require.Nil(t, channel.Error)
+	require.NotNil(t, channel.Position)
+	require.Equal(t, uint64(1), channel.Position.GetOffset())
+	require.Equal(t, node.StreamEpoch(), channel.Position.GetStreamEpoch())
+
+	// P1-8: the direct delivery carries the publication metadata.
+	require.Eventually(t, func() bool {
+		return transportContainsText(transport, "mixed")
+	}, 2*time.Second, 20*time.Millisecond, "the session must receive the publication")
+	require.True(t, transportContainsText(transport, `"origin":"admin"`),
+		"the session-directed Message must carry the metadata")
+}
+
+// TestAPI_Publish_EmptyDestinationEchoesId pins the empty-destination row:
+// the publication result echoes the id and attempts nothing.
+func TestAPI_Publish_EmptyDestinationEchoesId(t *testing.T) {
+	node := runtime.NewNode(nil)
+	ctx := apiTestContext(node)
+	handler := NewAPIServiceHandler(node)
+
+	resp, err := handler.Publish(ctx, &serverv2.PublishRequest{
+		RequestId: uuid.NewString(),
+		Publications: []*serverv2.Publication{{
+			Id:          "no-targets",
+			Destination: nil,
+			Payload:     &sharedv2.Payload{Data: &sharedv2.Payload_Text{Text: "x"}},
+		}},
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.Results, 1)
+	require.Equal(t, "no-targets", resp.Results[0].Id)
+	require.Empty(t, resp.Results[0].Targets, "an empty destination attempts nothing")
+}
+
+// TestAPI_GetHistory_PagingAndLatest covers the PRR-07 §2.2 contract through
+// the handler: since-mode paging with the +1 cursor and empty-page echo,
+// latest-mode tail windows without a cursor, and latest ignoring since (no
+// epoch check).
+func TestAPI_GetHistory_PagingAndLatest(t *testing.T) {
+	node := runtime.NewNode(nil)
+	ctx := apiTestContext(node)
+	require.NoError(t, node.Run(ctx))
+	handler := NewAPIServiceHandler(node)
+
+	for _, text := range []string{"m1", "m2", "m3", "m4", "m5"} {
+		_, err := node.Publish("dev:page.ch", &stream.Publication{Payload: []byte(text), Kind: stream.PayloadKindText})
+		require.NoError(t, err)
+	}
+
+	// since page 1: o1,o2 with the exact cursor (last offset + 1) and has_more.
+	resp, err := handler.GetHistory(ctx, &serverv2.GetHistoryRequest{Channel: "dev:page.ch", Limit: 2})
+	require.NoError(t, err)
+	require.Len(t, resp.Publications, 2)
+	require.Equal(t, "m1", resp.Publications[0].Payload.GetText())
+	require.Equal(t, uint64(3), resp.NextSince.GetOffset())
+	require.Equal(t, node.StreamEpoch(), resp.NextSince.GetStreamEpoch())
+	require.True(t, resp.HasMore)
+	require.False(t, resp.Gap)
+
+	// next page from the cursor: o3,o4.
+	off := resp.NextSince.GetOffset()
+	resp, err = handler.GetHistory(ctx, &serverv2.GetHistoryRequest{
+		Channel: "dev:page.ch", Since: &sharedv2.Position{Offset: &off}, Limit: 2,
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.Publications, 2)
+	require.Equal(t, "m3", resp.Publications[0].Payload.GetText())
+	require.Equal(t, uint64(5), resp.NextSince.GetOffset())
+	require.True(t, resp.HasMore)
+
+	// the tail page: o5 only, nothing newer.
+	off = resp.NextSince.GetOffset()
+	resp, err = handler.GetHistory(ctx, &serverv2.GetHistoryRequest{
+		Channel: "dev:page.ch", Since: &sharedv2.Position{Offset: &off}, Limit: 2,
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.Publications, 1)
+	require.Equal(t, "m5", resp.Publications[0].Payload.GetText())
+	require.False(t, resp.HasMore)
+	require.Equal(t, uint64(6), resp.NextSince.GetOffset())
+
+	// an empty page echoes the cursor.
+	off = resp.NextSince.GetOffset()
+	resp, err = handler.GetHistory(ctx, &serverv2.GetHistoryRequest{
+		Channel: "dev:page.ch", Since: &sharedv2.Position{Offset: &off}, Limit: 2,
+	})
+	require.NoError(t, err)
+	require.Empty(t, resp.Publications)
+	require.False(t, resp.HasMore)
+	require.Equal(t, uint64(6), resp.NextSince.GetOffset(), "an empty page echoes the requested offset")
+
+	// latest mode: the newest 2 in ascending order, no cursor set, older
+	// entries exist.
+	respL, err := handler.GetHistory(ctx, &serverv2.GetHistoryRequest{Channel: "dev:page.ch", Limit: 2, Latest: true})
+	require.NoError(t, err)
+	require.Len(t, respL.Publications, 2)
+	require.Equal(t, "m4", respL.Publications[0].Payload.GetText())
+	require.Equal(t, "m5", respL.Publications[1].Payload.GetText())
+	require.Nil(t, respL.NextSince, "latest mode never sets a forward cursor")
+	require.True(t, respL.HasMore, "older retained entries exist")
+
+	// latest with a limit beyond the retained range: everything, nothing
+	// older.
+	respL, err = handler.GetHistory(ctx, &serverv2.GetHistoryRequest{Channel: "dev:page.ch", Limit: 10, Latest: true})
+	require.NoError(t, err)
+	require.Len(t, respL.Publications, 5)
+	require.False(t, respL.HasMore)
+
+	// latest ignores since: a stale epoch is not validated in this mode.
+	_, err = handler.GetHistory(ctx, &serverv2.GetHistoryRequest{
+		Channel: "dev:page.ch", Limit: 2, Latest: true, Since: &sharedv2.Position{StreamEpoch: "stale-epoch"},
+	})
+	require.NoError(t, err, "latest mode ignores since and skips the epoch check")
+}
+
+// TestAPI_GetHistory_GapExposed pins the gap fields on the response: a head
+// that was trimmed reports HEAD_TRIMMED and an unverifiable positive offset
+// on an empty channel reports EMPTY_EXPIRED. D14 is pinned by compilation:
+// HistoryPublication carries no id field at all.
+func TestAPI_GetHistory_GapExposed(t *testing.T) {
+	node := runtime.NewNode(nil)
+	ctx := apiTestContext(node)
+	require.NoError(t, node.Run(ctx))
+	handler := NewAPIServiceHandler(node)
+
+	// A small ring keeps only the newest two entries.
+	for i := 0; i < 3; i++ {
+		_, err := node.Publish("dev:gap.ch", &stream.Publication{
+			Payload:     []byte{byte('a' + i)},
+			Kind:        stream.PayloadKindBinary,
+			HistorySize: 2,
+		})
+		require.NoError(t, err)
+	}
+	off := uint64(1)
+	resp, err := handler.GetHistory(ctx, &serverv2.GetHistoryRequest{Channel: "dev:gap.ch", Since: &sharedv2.Position{Offset: &off}})
+	require.NoError(t, err)
+	require.Len(t, resp.Publications, 2)
+	require.True(t, resp.Gap, "the trimmed head must surface on the response")
+	require.Equal(t, sharedv2.GapReason_GAP_REASON_HEAD_TRIMMED, resp.GapReason)
+
+	// A positive offset on a channel that never published cannot be proven
+	// covered.
+	off2 := uint64(7)
+	resp2, err := handler.GetHistory(ctx, &serverv2.GetHistoryRequest{Channel: "dev:never.ch", Since: &sharedv2.Position{Offset: &off2}})
+	require.NoError(t, err)
+	require.Empty(t, resp2.Publications)
+	require.True(t, resp2.Gap)
+	require.Equal(t, sharedv2.GapReason_GAP_REASON_EMPTY_EXPIRED, resp2.GapReason)
+}
+
+// TestAPI_GetPresence_OccupancyAndTruncated pins P1-14: occupancy counts the
+// whole channel (including truncated-away clients) and truncated reports the
+// policy cut truthfully.
+func TestAPI_GetPresence_OccupancyAndTruncated(t *testing.T) {
+	limit := 1
+	node := runtime.NewNode(&config.Server{
+		Authorizer: config.AuthorizerConfig{
+			Rules: []config.AuthorizerRule{{
+				Pattern:           "dev:presence.cap.**",
+				ChannelPolicySpec: config.ChannelPolicySpec{PresenceSnapshotLimit: &limit},
+			}},
+		},
+	})
+	require.NoError(t, node.Run(context.Background()))
+	handler := NewAPIServiceHandler(node)
+
+	connectAndSubscribe := func(t *testing.T, id string) *captureTransport {
+		t.Helper()
+		transport := &captureTransport{}
+		client, _, err := runtime.NewClient(context.Background(), node, transport, shared.JSONMarshaler{})
+		require.NoError(t, err)
+		require.NoError(t, client.HandleMessage(context.Background(), &clientpb.InboundMessage{
+			Id:       "connect-" + id,
+			Envelope: &clientpb.InboundMessage_Connect{Connect: &clientpb.Connect{Version: "2.0.0"}},
+		}))
+		require.NoError(t, client.HandleMessage(context.Background(), &clientpb.InboundMessage{
+			Id: "sub-" + id,
+			Envelope: &clientpb.InboundMessage_Subscribe{Subscribe: &clientpb.Subscribe{
+				Subscriptions: []*clientpb.Subscription{{Channel: "dev:presence.cap.room"}},
+			}},
+		}))
+		return transport
+	}
+	connectAndSubscribe(t, "a")
+	connectAndSubscribe(t, "b")
+
+	// Without presence.large_snapshot the snapshot is capped at 1 — and the
+	// truncated-away client still counts in occupancy.
+	limited := probeIdentity(authz.DefaultCapabilityCeiling &^ authz.CapPresenceLargeSnapshot)
+	resp, err := handler.GetPresence(limited, &serverv2.GetPresenceRequest{Channel: "dev:presence.cap.room"})
+	require.NoError(t, err)
+	require.Len(t, resp.Clients, 1)
+	require.Equal(t, int32(2), resp.GetOccupancy(), "occupancy includes the truncated-away client")
+	require.True(t, resp.GetTruncated())
+
+	// With the bit the snapshot stays full.
+	full, err := handler.GetPresence(apiTestContext(node), &serverv2.GetPresenceRequest{Channel: "dev:presence.cap.room"})
+	require.NoError(t, err)
+	require.Len(t, full.Clients, 2)
+	require.Equal(t, int32(2), full.GetOccupancy())
+	require.False(t, full.GetTruncated())
+}
+
+// TestAPI_Disconnect_InvalidCodeRejected pins P1-16: only 0, 3000, and
+// 3500-3516 are accepted; everything else is InvalidArgument with a fixed
+// message that never echoes the rejected value.
+func TestAPI_Disconnect_InvalidCodeRejected(t *testing.T) {
+	node := runtime.NewNode(nil)
+	ctx := apiTestContext(node)
+	handler := NewAPIServiceHandler(node)
+
+	for _, code := range []uint32{1, 2999, 3001, 3499, 3517, 4000} {
+		_, err := handler.Disconnect(ctx, &serverv2.DisconnectRequest{Sessions: []string{"sess-x"}, Code: code})
+		require.Equal(t, codes.InvalidArgument, status.Code(err), "code %d", code)
+		if code >= 1000 {
+			require.NotContains(t, status.Convert(err).Message(), strconv.FormatUint(uint64(code), 10),
+				"the message must not echo the rejected value (code %d)", code)
+		}
+	}
+
+	// Valid codes reach the delivery path (not-found here, not an RPC error).
+	for _, code := range []uint32{0, 3000, 3500, 3516} {
+		resp, err := handler.Disconnect(ctx, &serverv2.DisconnectRequest{Sessions: []string{"sess-not-there"}, Code: code})
+		require.NoError(t, err, "code %d", code)
+		require.False(t, resp.Results["sess-not-there"])
+	}
+}
+
+// TestAPI_Survey_AskedReported pins the asked passthrough: the response
+// carries the runtime's asked aggregate (P1-15).
+func TestAPI_Survey_AskedReported(t *testing.T) {
+	handler := NewAPIServiceHandler(&surveyProbeRuntime{gateAllow: true, asked: 7})
+	ctx := probeIdentity(authz.DefaultCapabilityCeiling)
+
+	resp, err := handler.Survey(ctx, &serverv2.SurveyRequest{Channel: "dev:survey.ch"})
+	require.NoError(t, err)
+	require.Equal(t, int32(7), resp.GetAsked())
+	require.Empty(t, resp.GetResults())
+}
+
+// channelsProbeRuntime fails only the channel listing (GetChannels error
+// mapping probe).
+type channelsProbeRuntime struct {
+	runtime.ServerAPIRuntime
+	err error
+}
+
+func (f *channelsProbeRuntime) Channels(context.Context) ([]runtime.ChannelInfo, error) {
+	return nil, f.err
+}
+
+// TestAPI_GetChannels_StoreFailureMapsToInternal pins the last D8 leak:
+// GetChannels maps a raw listing failure to a fixed Internal message while
+// the raw error stays in the server log.
+func TestAPI_GetChannels_StoreFailureMapsToInternal(t *testing.T) {
+	handler := NewAPIServiceHandler(&channelsProbeRuntime{err: errors.New("query store down")})
+	ctx := probeIdentity(authz.DefaultCapabilityCeiling)
+
+	_, err := handler.GetChannels(ctx, &serverv2.GetChannelsRequest{})
+	require.Equal(t, codes.Internal, status.Code(err))
+	require.Contains(t, status.Convert(err).Message(), "channel listing failed")
+	require.NotContains(t, status.Convert(err).Message(), "query store down",
+		"the raw error must stay in the server log")
+}
+
+func (b *failPublishBroker) HistorySinceTime(ch string, sinceTimeMs int64, limit int) (*stream.HistoryPage, error) {
+	return nil, nil
+}
+
+func (b *probeBroker) HistorySinceTime(ch string, sinceTimeMs int64, limit int) (*stream.HistoryPage, error) {
+	return nil, nil
+}

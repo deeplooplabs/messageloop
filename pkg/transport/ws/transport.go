@@ -2,6 +2,7 @@ package ws
 
 import (
 	"errors"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,10 +35,30 @@ type Transport struct {
 	// reject an attachment whose transport is already gone before starting a
 	// writer on it.
 	closed atomic.Bool
+	// headers and query carry the HTTP upgrade handshake of this connection
+	// (captured in ServeHTTP). headers keys are canonical MIME header form and
+	// repeated headers took the first value; query is the raw query string
+	// without the leading '?'. They feed AuthenticateProxyRequest.Headers /
+	// .Query through the session.RequestMetadata optional interface.
+	headers map[string]string
+	query   string
 }
 
-func newTransport(conn *websocket.Conn, msgType int, writeTimeout time.Duration) *Transport {
-	return &Transport{conn: conn, msgType: msgType, writeTimeout: writeTimeout}
+func newTransport(conn *websocket.Conn, msgType int, writeTimeout time.Duration, headers map[string]string, query string) *Transport {
+	return &Transport{conn: conn, msgType: msgType, writeTimeout: writeTimeout, headers: headers, query: query}
+}
+
+// RequestHeaders implements session.RequestMetadata: it returns the HTTP
+// handshake headers in canonical key form (repeated headers already collapsed
+// to their first value at capture time).
+func (t *Transport) RequestHeaders() map[string]string {
+	return t.headers
+}
+
+// RequestQuery implements session.RequestMetadata: it returns the raw HTTP
+// handshake query string without the leading '?'.
+func (t *Transport) RequestQuery() string {
+	return t.query
 }
 
 func (t *Transport) RemoteAddr() string {
@@ -120,6 +141,21 @@ func (t *Transport) Close(disconnect protocol.Disconnect) error {
 }
 
 var _ session.Transport = (*Transport)(nil)
+var _ session.RequestMetadata = (*Transport)(nil)
+
+// captureRequestMetadata snapshots the HTTP upgrade request for the
+// AuthenticateProxyRequest: header keys in canonical form, the first value of
+// any repeated header, and the raw query string without the leading '?'.
+func captureRequestMetadata(r *http.Request) (map[string]string, string) {
+	headers := make(map[string]string, len(r.Header))
+	for key, vals := range r.Header {
+		if len(vals) == 0 {
+			continue
+		}
+		headers[http.CanonicalHeaderKey(key)] = vals[0]
+	}
+	return headers, r.URL.RawQuery
+}
 
 // closeCode returns the WebSocket close code for the given Disconnect.
 // A zero Code is reserved by RFC 6455 ("no status code") but is used for

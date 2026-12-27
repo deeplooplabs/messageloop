@@ -4,6 +4,12 @@
 // - protoc             (unknown)
 // source: messageloop/client/v2/service.proto
 
+// MessageLoop client protocol v2
+//
+// Envelopes for the bidirectional client stream: connect, subscribe,
+// publish, RPC, survey, presence, heartbeat, and connection move guidance.
+// A client session runs over the single MessageLoop streaming RPC.
+
 package clientv2
 
 import (
@@ -26,7 +32,8 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type MessageLoopServiceClient interface {
-	// 核心双向数据流
+	// The single bidirectional client stream: request envelopes in, response
+	// envelopes out.
 	// buf:lint:ignore RPC_REQUEST_STANDARD_NAME
 	// buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
 	MessageLoop(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[InboundMessage, OutboundMessage], error)
@@ -57,7 +64,8 @@ type MessageLoopService_MessageLoopClient = grpc.BidiStreamingClient[InboundMess
 // All implementations must embed UnimplementedMessageLoopServiceServer
 // for forward compatibility.
 type MessageLoopServiceServer interface {
-	// 核心双向数据流
+	// The single bidirectional client stream: request envelopes in, response
+	// envelopes out.
 	// buf:lint:ignore RPC_REQUEST_STANDARD_NAME
 	// buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
 	MessageLoop(grpc.BidiStreamingServer[InboundMessage, OutboundMessage]) error

@@ -40,12 +40,13 @@ var precheckEnvelopeRegistry = map[string]precheckEntry{
 	"rpc_request":  {precheckExempt, "handleRPC enforces checkNamespace itself before proxy routing (the channel participates in the route match)"},
 	"survey_reply": {precheckExempt, "no channel: routed by request id to an in-flight survey, and AddSurveyResponse drops replies from sessions the survey was not sent to"},
 	// Covered: enforced at the dispatch entry, handlers keep defense in depth.
-	"subscribe":      {precheckCovered, "per-channel filter; same NAMESPACE_MISMATCH envelope as checkSubscribeACL step 0"},
-	"publish":        {precheckCovered, "single NAMESPACE_MISMATCH envelope; empty/wildcard channels left to the handler's BAD_REQUEST"},
-	"unsubscribe":    {precheckCovered, "single NAMESPACE_MISMATCH envelope (new check: closes the proxy-notification channel-name leak)"},
-	"sub_refresh":    {precheckCovered, "single NAMESPACE_MISMATCH envelope (review #4: forged cross-namespace presence leave / backend channel-name leak)"},
-	"survey_request": {precheckCovered, "NAMESPACE_MISMATCH via sendSurveyError; empty/wildcard channels left to the handler"},
-	"presence_query": {precheckCovered, "single NAMESPACE_MISMATCH envelope; empty/wildcard channels left to the handler"},
+	"subscribe":       {precheckCovered, "per-channel filter; same NAMESPACE_MISMATCH envelope as checkSubscribeACL step 0"},
+	"publish":         {precheckCovered, "single NAMESPACE_MISMATCH envelope; empty/wildcard channels left to the handler's BAD_REQUEST"},
+	"unsubscribe":     {precheckCovered, "single NAMESPACE_MISMATCH envelope (new check: closes the proxy-notification channel-name leak)"},
+	"sub_refresh":     {precheckCovered, "per-item NAMESPACE_MISMATCH filter with metadata.channel (PRR-12/D13-A), request still acked; review #4: forged cross-namespace presence leave / backend channel-name leak"},
+	"survey_request":  {precheckCovered, "NAMESPACE_MISMATCH via sendSurveyError; empty/wildcard channels left to the handler"},
+	"presence_query":  {precheckCovered, "single NAMESPACE_MISMATCH envelope; empty/wildcard channels left to the handler"},
+	"presence_update": {precheckCovered, "single NAMESPACE_MISMATCH envelope; empty/wildcard channels left to the handler's exact-channel BAD_REQUEST (PRR-09)"},
 }
 
 // precheckBehaviorCases builds one inbound message per covered variant,
@@ -85,7 +86,7 @@ var precheckBehaviorCases = map[string]struct {
 	"unsubscribe": {
 		build: func(ch string) *clientpb.InboundMessage {
 			return &clientpb.InboundMessage{Id: "m1", Envelope: &clientpb.InboundMessage_Unsubscribe{
-				Unsubscribe: &clientpb.Unsubscribe{Subscriptions: []*clientpb.Subscription{{Channel: ch}}},
+				Unsubscribe: &clientpb.Unsubscribe{Channels: []string{ch}},
 			}}
 		},
 		assertRejection: requireSingleRejection,
@@ -93,10 +94,27 @@ var precheckBehaviorCases = map[string]struct {
 	"sub_refresh": {
 		build: func(ch string) *clientpb.InboundMessage {
 			return &clientpb.InboundMessage{Id: "m1", Envelope: &clientpb.InboundMessage_SubRefresh{
-				SubRefresh: &clientpb.SubRefresh{Channels: []string{ch}},
+				SubRefresh: &clientpb.SubRefresh{Items: []*clientpb.SubRefreshItem{{Channel: ch}}},
 			}}
 		},
-		assertRejection: requireSingleRejection,
+		assertRejection: func(t *testing.T, c *Session, frames []*clientpb.OutboundMessage) {
+			// PRR-12 (D13-A): the cross-namespace item is a soft per-item
+			// error — one NAMESPACE_MISMATCH envelope naming the channel in
+			// metadata — and the request is still acked with an empty
+			// revoked list.
+			require.Len(t, frames, 2)
+			errEnv := frames[0].GetError()
+			require.NotNil(t, errEnv, "the violating item must produce a rejection envelope")
+			assert.Equal(t, "NAMESPACE_MISMATCH", errEnv.Code)
+			assert.Equal(t, "acl_error", errEnv.Type)
+			assert.Contains(t, errEnv.Message, "other:chat")
+			require.NotNil(t, errEnv.GetMetadata(), "the rejection must name its channel in metadata")
+			assert.Equal(t, "other:chat", errEnv.GetMetadata().GetFields()["channel"].GetStringValue())
+
+			ack := frames[1].GetSubRefreshAck()
+			require.NotNil(t, ack, "a fully rejected refresh is still acked (PRR-12 soft errors)")
+			assert.Empty(t, ack.GetRevoked())
+		},
 	},
 	"survey_request": {
 		build: func(ch string) *clientpb.InboundMessage {
@@ -113,6 +131,14 @@ var precheckBehaviorCases = map[string]struct {
 		build: func(ch string) *clientpb.InboundMessage {
 			return &clientpb.InboundMessage{Id: "m1", Envelope: &clientpb.InboundMessage_PresenceQuery{
 				PresenceQuery: &clientpb.PresenceQuery{Channel: ch},
+			}}
+		},
+		assertRejection: requireSingleRejection,
+	},
+	"presence_update": {
+		build: func(ch string) *clientpb.InboundMessage {
+			return &clientpb.InboundMessage{Id: "m1", Envelope: &clientpb.InboundMessage_PresenceUpdate{
+				PresenceUpdate: &clientpb.PresenceUpdate{Channel: ch, Data: map[string]string{"status": "busy"}},
 			}}
 		},
 		assertRejection: requireSingleRejection,
@@ -210,21 +236,33 @@ func TestSession_DispatchNamespacePrecheck_RejectsCrossNamespace(t *testing.T) {
 }
 
 // TestSession_DispatchNamespacePrecheck_CrossNamespaceWildcard pins the
-// wildcard rule for the two types the precheck protects without a handler
-// backstop: a wildcard pattern still names foreign channels, so
+// wildcard rule for the two types the precheck protects without a full
+// handler backstop: a wildcard pattern still names foreign channels, so
 // unsubscribe/sub_refresh with "other:*" are rejected like exact channels.
+// Unsubscribe stays the whole-request rejection; sub_refresh filters the
+// item (PRR-12) and still acks.
 func TestSession_DispatchNamespacePrecheck_CrossNamespaceWildcard(t *testing.T) {
-	for _, name := range []string{"unsubscribe", "sub_refresh"} {
-		t.Run(name, func(t *testing.T) {
-			c, transport := newPrecheckTestClient(t)
-			require.NoError(t, c.HandleMessage(context.Background(), precheckBehaviorCases[name].build("other:*")))
+	t.Run("unsubscribe", func(t *testing.T) {
+		c, transport := newPrecheckTestClient(t)
+		require.NoError(t, c.HandleMessage(context.Background(), precheckBehaviorCases["unsubscribe"].build("other:*")))
 
-			require.Equal(t, 1, transport.getMessageCount())
-			errEnv := decodePrecheckOutbound(t, transport.getMessage(0)).GetError()
-			require.NotNil(t, errEnv)
-			assert.Equal(t, "NAMESPACE_MISMATCH", errEnv.Code)
-		})
-	}
+		require.Equal(t, 1, transport.getMessageCount())
+		errEnv := decodePrecheckOutbound(t, transport.getMessage(0)).GetError()
+		require.NotNil(t, errEnv)
+		assert.Equal(t, "NAMESPACE_MISMATCH", errEnv.Code)
+	})
+	t.Run("sub_refresh", func(t *testing.T) {
+		c, transport := newPrecheckTestClient(t)
+		require.NoError(t, c.HandleMessage(context.Background(), precheckBehaviorCases["sub_refresh"].build("other:*")))
+
+		require.Equal(t, 2, transport.getMessageCount())
+		errEnv := decodePrecheckOutbound(t, transport.getMessage(0)).GetError()
+		require.NotNil(t, errEnv)
+		assert.Equal(t, "NAMESPACE_MISMATCH", errEnv.Code)
+		ack := decodePrecheckOutbound(t, transport.getMessage(1)).GetSubRefreshAck()
+		require.NotNil(t, ack, "the filtered refresh is still acked (PRR-12 soft errors)")
+		assert.Empty(t, ack.GetRevoked())
+	})
 }
 
 // TestSession_DispatchNamespacePrecheck_SameNamespaceReachesHandler drives
@@ -232,38 +270,79 @@ func TestSession_DispatchNamespacePrecheck_CrossNamespaceWildcard(t *testing.T) 
 // pass the request through untouched and the handler's own reply must come
 // back, proving the gate does not over-reject.
 func TestSession_DispatchNamespacePrecheck_SameNamespaceReachesHandler(t *testing.T) {
-	servedAssertions := map[string]func(t *testing.T, c *Session, out *clientpb.OutboundMessage){
-		"subscribe": func(t *testing.T, c *Session, out *clientpb.OutboundMessage) {
-			assert.NotNil(t, out.GetSubscribeAck(), "in-namespace subscribe must reach the handler and be acked")
+	servedAssertions := map[string]func(t *testing.T, c *Session, frames []*clientpb.OutboundMessage){
+		"subscribe": func(t *testing.T, c *Session, frames []*clientpb.OutboundMessage) {
+			require.Len(t, frames, 1, "an in-namespace request must produce exactly the handler's reply")
+			assert.NotNil(t, frames[0].GetSubscribeAck(), "in-namespace subscribe must reach the handler and be acked")
 			assert.True(t, c.HasSubscription("acme:chat"), "in-namespace subscription must be registered")
 		},
-		"publish": func(t *testing.T, _ *Session, out *clientpb.OutboundMessage) {
-			assert.NotNil(t, out.GetPublishAck(), "in-namespace publish must reach the broker path and be acked")
+		"publish": func(t *testing.T, _ *Session, frames []*clientpb.OutboundMessage) {
+			require.Len(t, frames, 1, "an in-namespace request must produce exactly the handler's reply")
+			assert.NotNil(t, frames[0].GetPublishAck(), "in-namespace publish must reach the broker path and be acked")
 		},
-		"unsubscribe": func(t *testing.T, _ *Session, out *clientpb.OutboundMessage) {
-			ack := out.GetUnsubscribeAck()
-			require.NotNil(t, ack, "in-namespace unsubscribe must reach the handler and be acked")
-			require.Len(t, ack.GetSubscriptions(), 1)
-			assert.Equal(t, "acme:chat", ack.GetSubscriptions()[0].GetChannel())
+		// The session holds no subscription on the channel, so the handler
+		// reports the per-channel failure (PRR-08: the ack lists only the
+		// channels that were really unsubscribed) and still acks the request.
+		"unsubscribe": func(t *testing.T, _ *Session, frames []*clientpb.OutboundMessage) {
+			require.Len(t, frames, 2)
+			errEnv := frames[0].GetError()
+			require.NotNil(t, errEnv, "an unsubscribe for a channel the session does not hold must be reported per channel")
+			assert.Equal(t, "BAD_REQUEST", errEnv.Code)
+			assert.Equal(t, "request_error", errEnv.Type)
+			require.NotNil(t, errEnv.GetMetadata(), "the per-channel failure must name its channel in metadata")
+			assert.Equal(t, "acme:chat", errEnv.GetMetadata().GetFields()["channel"].GetStringValue())
+
+			ack := frames[1].GetUnsubscribeAck()
+			require.NotNil(t, ack, "the request itself is still acked")
+			assert.Empty(t, ack.GetChannels(), "a failed channel must not enter the ack")
 		},
-		"sub_refresh": func(t *testing.T, _ *Session, out *clientpb.OutboundMessage) {
-			assert.NotNil(t, out.GetSubRefreshAck(), "in-namespace sub refresh must reach the handler and be acked")
+		"sub_refresh": func(t *testing.T, _ *Session, frames []*clientpb.OutboundMessage) {
+			// The session holds no subscription on the channel, so the
+			// handler reports the per-item failure (PRR-12: a not-held item
+			// is a BAD_REQUEST soft error naming the channel) and still acks
+			// the request.
+			require.Len(t, frames, 2)
+			errEnv := frames[0].GetError()
+			require.NotNil(t, errEnv, "a refresh for a channel the session does not hold must be reported per item")
+			assert.Equal(t, "BAD_REQUEST", errEnv.Code)
+			assert.Equal(t, "request_error", errEnv.Type)
+			require.NotNil(t, errEnv.GetMetadata(), "the per-item failure must name its channel in metadata")
+			assert.Equal(t, "acme:chat", errEnv.GetMetadata().GetFields()["channel"].GetStringValue())
+
+			ack := frames[1].GetSubRefreshAck()
+			require.NotNil(t, ack, "in-namespace sub refresh must reach the handler and be acked")
+			assert.Empty(t, ack.GetRevoked(), "a rejected item must not enter revoked")
 		},
 		// Neither session below is subscribed to the channel, so the handlers'
 		// own coverage gate rejects it — a handler-emitted error proves the
 		// request passed the precheck AND the handler's namespace check into
 		// the handler logic behind them.
-		"survey_request": func(t *testing.T, _ *Session, out *clientpb.OutboundMessage) {
-			errEnv := out.GetError()
+		"survey_request": func(t *testing.T, _ *Session, frames []*clientpb.OutboundMessage) {
+			require.Len(t, frames, 1)
+			errEnv := frames[0].GetError()
 			require.NotNil(t, errEnv, "uncovered survey must be rejected by the handler's coverage gate")
 			assert.Equal(t, "PERMISSION_DENIED", errEnv.Code)
 			assert.Contains(t, errEnv.Message, "not covered by session")
 		},
-		"presence_query": func(t *testing.T, _ *Session, out *clientpb.OutboundMessage) {
-			errEnv := out.GetError()
+		"presence_query": func(t *testing.T, _ *Session, frames []*clientpb.OutboundMessage) {
+			require.Len(t, frames, 1)
+			errEnv := frames[0].GetError()
 			require.NotNil(t, errEnv, "uncovered presence query must be rejected by the handler's coverage gate")
 			assert.Equal(t, "PERMISSION_DENIED", errEnv.Code)
 			assert.Contains(t, errEnv.Message, "not covered by session")
+		},
+		// The session holds no subscription, so the handler's tracking gate
+		// rejects the update: a handler-emitted BAD_REQUEST with the channel
+		// in metadata proves the request passed the precheck AND the handler's
+		// namespace check into the handler logic behind them (PRR-09).
+		"presence_update": func(t *testing.T, _ *Session, frames []*clientpb.OutboundMessage) {
+			require.Len(t, frames, 1)
+			errEnv := frames[0].GetError()
+			require.NotNil(t, errEnv, "untracked presence update must be rejected by the handler's tracking gate")
+			assert.Equal(t, "BAD_REQUEST", errEnv.Code)
+			assert.Equal(t, "request_error", errEnv.Type)
+			require.NotNil(t, errEnv.GetMetadata(), "the rejection must name its channel in metadata")
+			assert.Equal(t, "acme:chat", errEnv.GetMetadata().GetFields()["channel"].GetStringValue())
 		},
 	}
 
@@ -272,10 +351,11 @@ func TestSession_DispatchNamespacePrecheck_SameNamespaceReachesHandler(t *testin
 			c, transport := newPrecheckTestClient(t)
 			require.NoError(t, c.HandleMessage(context.Background(), tc.build("acme:chat")))
 
-			require.Equal(t, 1, transport.getMessageCount(),
-				"an in-namespace request must produce exactly the handler's reply")
-			out := decodePrecheckOutbound(t, transport.getMessage(0))
-			servedAssertions[name](t, c, out)
+			frames := make([]*clientpb.OutboundMessage, transport.getMessageCount())
+			for i := range frames {
+				frames[i] = decodePrecheckOutbound(t, transport.getMessage(i))
+			}
+			servedAssertions[name](t, c, frames)
 		})
 	}
 }
@@ -363,14 +443,22 @@ func TestSession_DispatchNamespacePrecheck_PreservesHandlerPrecedence(t *testing
 		assert.Equal("NAMESPACE_MISMATCH", frames[0].GetError().GetCode())
 		assert.NotNil(frames[1].GetSubscribeAck(), "the handler still acks the request with the violating channel dropped")
 	})
-	t.Run("unsubscribe empty channel still acked", func(t *testing.T) {
+	t.Run("unsubscribe empty channel keeps the handler's NAMESPACE_MISMATCH plus ack", func(t *testing.T) {
 		_, frames := send(t, precheckBehaviorCases["unsubscribe"].build(""))
-		require.Len(frames, 1)
-		assert.NotNil(frames[0].GetUnsubscribeAck())
+		require.Len(frames, 2)
+		assert.Equal("NAMESPACE_MISMATCH", frames[0].GetError().GetCode(),
+			"the handler-level namespace check rejects the empty channel exactly like subscribe's does")
+		assert.NotNil(frames[1].GetUnsubscribeAck(), "the handler still acks the request with the failing channel dropped")
+		assert.Empty(frames[1].GetUnsubscribeAck().GetChannels())
 	})
-	t.Run("sub_refresh empty channel still acked", func(t *testing.T) {
+	t.Run("sub_refresh empty channel keeps handler BAD_REQUEST plus ack", func(t *testing.T) {
 		_, frames := send(t, precheckBehaviorCases["sub_refresh"].build(""))
-		require.Len(frames, 1)
-		assert.NotNil(frames[0].GetSubRefreshAck())
+		require.Len(frames, 2)
+		assert.Equal("BAD_REQUEST", frames[0].GetError().GetCode(),
+			"the handler's exact-channel rejection covers the empty item (PRR-12 soft error)")
+		require.NotNil(frames[0].GetError().GetMetadata(), "the rejection must name its channel in metadata")
+		assert.Empty(frames[0].GetError().GetMetadata().GetFields()["channel"].GetStringValue())
+		assert.NotNil(frames[1].GetSubRefreshAck(), "the request is still acked with an empty revoked")
+		assert.Empty(frames[1].GetSubRefreshAck().GetRevoked())
 	})
 }

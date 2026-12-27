@@ -116,7 +116,21 @@ return 0
 // record carries the owner incarnation (NodeID/IncarnationID, omitempty) so
 // reads can filter a dead owner's members.
 func (s *redisPresenceStore) Add(ctx context.Context, ch string, info *occupancy.PresenceInfo) error {
-	data, err := json.Marshal(info)
+	// PRR-09: a rewrite of an existing record carries the stored data forward
+	// when the incoming record carries none (the subscribe-refresh / restore
+	// shape must not drop the member's data). The map is only read for the
+	// marshal below, so sharing it here is safe; the memory store deep-copies
+	// because it retains records in place.
+	rec := *info
+	if info.Data == nil {
+		if raw, err := s.client.Get(ctx, s.memberKey(ch, info.ClientID)).Result(); err == nil {
+			var existing occupancy.PresenceInfo
+			if json.Unmarshal([]byte(raw), &existing) == nil {
+				rec.Data = existing.Data
+			}
+		}
+	}
+	data, err := json.Marshal(&rec)
 	if err != nil {
 		return err
 	}
@@ -223,6 +237,36 @@ func (s *redisPresenceStore) Get(ctx context.Context, ch string) (map[string]*oc
 	}
 
 	return result, nil
+}
+
+// UpdateData replaces one present member's data whole (PRR-09): the JSON
+// record is read, its data field replaced, and the record written back —
+// the same serialization shape as Add, so old records without a data field
+// decode with empty data and any record shape Add writes, UpdateData
+// preserves. The read-modify-write is deliberately not scripted: presence
+// writes are best-effort (a concurrent join rewrite racing one update can
+// drop that update), and the gen- and snapshot-based self-healing covers a
+// lost update the same way it covers a lost event. A member key that is
+// already gone returns occupancy.ErrNotPresent.
+func (s *redisPresenceStore) UpdateData(ctx context.Context, ch, clientID string, data map[string]string) error {
+	key := s.memberKey(ch, clientID)
+	raw, err := s.client.Get(ctx, key).Result()
+	if errors.Is(err, redis.Nil) {
+		return occupancy.ErrNotPresent
+	}
+	if err != nil {
+		return err
+	}
+	var info occupancy.PresenceInfo
+	if err := json.Unmarshal([]byte(raw), &info); err != nil {
+		return fmt.Errorf("decode presence record for update: %w", err)
+	}
+	info.Data = data
+	encoded, err := json.Marshal(&info)
+	if err != nil {
+		return err
+	}
+	return s.client.Set(ctx, key, encoded, 0).Err()
 }
 
 // ownerAlive applies the two-stage read-repair gate (occupancy.OwnerLiveness).

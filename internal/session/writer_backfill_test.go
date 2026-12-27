@@ -344,7 +344,7 @@ func TestTryEnqueueBytes_LaneFullClosesSlowConsumer(t *testing.T) {
 
 	msg := MakeOutboundMessage(nil, func(out *clientpb.OutboundMessage) {
 		out.Envelope = &clientpb.OutboundMessage_Publication{
-			Publication: &clientpb.Publication{Messages: []*clientpb.Message{{Id: "m"}}},
+			Publication: &clientpb.MessageBatch{Messages: []*clientpb.Message{{Id: "m"}}},
 		}
 	})
 	frameBytes, err := JSONMarshaler{}.Marshal(msg)

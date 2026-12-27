@@ -1,6 +1,10 @@
 syntax = "proto3";
 
-// buf:lint:ignore PACKAGE_DIRECTORY_MATCH
+// MessageLoop auth proxy contract v2
+//
+// RPCs that a pluggable proxy backend implements for the server:
+// authentication, subscribe and publish authorization, RPC forwarding,
+// lifecycle hooks, and Server API key verification.
 package messageloop.proxy.v2;
 
 import "messageloop/shared/v2/errors.proto";
@@ -9,20 +13,20 @@ import "messageloop/shared/v2/types.proto";
 option go_package = "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/proxy/v2;proxyv2pb";
 
 service ProxyService {
-  // RPC 调用
+  // Forward a client RPC to the proxy backend.
   rpc RPC(RPCRequest) returns (RPCResponse);
-  // 认证
+  // Authenticate a connecting client.
   rpc Authenticate(AuthenticateRequest) returns (AuthenticateResponse);
-  // 订阅权限校验
+  // Check subscribe authorization.
   rpc SubscribeAcl(SubscribeAclRequest) returns (SubscribeAclResponse);
-  // 发布权限校验
+  // Check publish authorization.
   rpc PublishAcl(PublishAclRequest) returns (PublishAclResponse);
-  // 生命周期钩子
+  // Lifecycle hooks.
   rpc OnConnected(OnConnectedRequest) returns (OnConnectedResponse);
   rpc OnSubscribed(OnSubscribedRequest) returns (OnSubscribedResponse);
   rpc OnUnsubscribed(OnUnsubscribedRequest) returns (OnUnsubscribedResponse);
   rpc OnDisconnected(OnDisconnectedRequest) returns (OnDisconnectedResponse);
-  // Server API Key 校验（api_auth 指派的 proxy 后端实现）
+  // Verify a Server API key.
   rpc AuthenticateAPIKey(AuthenticateAPIKeyRequest) returns (AuthenticateAPIKeyResponse);
 }
 
@@ -55,6 +59,13 @@ message AuthenticateRequest {
   string client_type = 3;
   string session_id = 4;
   string remote_addr = 5;
+  // HTTP request headers of the connection handshake. Keys are canonical
+  // (MIME header) form; when a header was repeated the first value wins.
+  // Empty on non-HTTP transports (gRPC, QUIC, KCP).
+  map<string, string> headers = 6;
+  // Raw query string of the connection handshake URL, without the leading
+  // '?'. Empty on non-HTTP transports (gRPC, QUIC, KCP).
+  string query = 7;
 }
 
 message AuthenticateResponse {
@@ -64,10 +75,10 @@ message AuthenticateResponse {
 
 message UserInfo {
   string id = 1;
-  string username = 2;
-  string token = 3;
-  string client_type = 4;
-  string client_id = 5;
+  // 2-5 were username, token, client_type, and client_id; the server reads
+  // only id and namespace.
+  reserved 2, 3, 4, 5;
+  reserved "username", "token", "client_type", "client_id";
   // Namespace scopes the session to a multi-tenant namespace: every
   // client-visible channel must live under it ("ns:topic"). Empty means the
   // server falls back to its static server.namespace.
@@ -100,49 +111,68 @@ message PublishAclResponse {
   messageloop.shared.v2.Error error = 1;
 }
 
-// --- 生命周期钩子 ---
+// --- Lifecycle hooks ---
+
+// SessionIdentity is the explicit identity of the session a lifecycle hook
+// refers to. user_id carries only the authenticated user ID; user_id and
+// client_id are empty on a hook for a connection that never completed
+// authentication (only OnDisconnected can be emitted for those).
+message SessionIdentity {
+  string session_id = 1;
+  string user_id = 2;
+  // client_id is Connect.client_id (the device/end identifier).
+  string client_id = 3;
+  // client_type is Connect.client_type.
+  string client_type = 4;
+  // namespace is the session's bound multi-tenant namespace.
+  string namespace = 5;
+}
 
 message OnConnectedRequest {
-  string session_id = 1;
-  string username = 2;
+  SessionIdentity identity = 1;
 }
 
 message OnConnectedResponse {}
 
 message OnSubscribedRequest {
-  string session_id = 1;
+  SessionIdentity identity = 1;
   string channel = 2;
-  string username = 3;
 }
 
 message OnSubscribedResponse {}
 
 message OnUnsubscribedRequest {
-  string session_id = 1;
+  SessionIdentity identity = 1;
   string channel = 2;
-  string username = 3;
 }
 
 message OnUnsubscribedResponse {}
 
 message OnDisconnectedRequest {
-  string session_id = 1;
-  string username = 2;
+  SessionIdentity identity = 1;
+  // code is the disconnect code that closed the connection (Disconnect.Code).
+  uint32 code = 2;
+  // reason is the disconnect reason text.
+  string reason = 3;
 }
 message OnDisconnectedResponse {}
 
 // --- AuthenticateAPIKey ---
 
 message AuthenticateAPIKeyRequest {
-  string api_key = 1;       // 调用方出示的完整 Key 明文（由 proxy 后端校验）
-  string remote_addr = 2;   // 审计用
+  string api_key = 1;     // The full key plaintext presented by the caller; validated by the proxy backend.
+  string remote_addr = 2; // Caller address, for auditing.
 }
 
-// APIKeyInfo 是 proxy 后端裁定的 Server API 调用方身份。key_id 必须是后端 Key 的
-// 唯一 ID（非显示名：调用方 allow 列表按 "key:<id>" 匹配 principal，显示名
-// 不唯一会串权限——设计 D26）。namespaces 空列表 = 拒绝一切（fail-closed）；
-// capabilities 是能力位名称闭集，空 = 零能力；max_age_seconds 是相对时长
-// （本验证结果至多再用多久，规避两系统时钟偏斜——D14/G8），0 = 用调用方配置 TTL。
+// APIKeyInfo is the caller identity that a proxy backend decides for a
+// Server API key. key_id must be the backend's unique ID for the key, not a
+// display name: the caller allow list matches principals as "key:<id>" and
+// display names are not unique. An empty namespaces list grants access to
+// no namespace (fail-closed). capabilities is a closed set of capability
+// names; empty means no capabilities. max_age_seconds is a relative bound
+// on how long the verification result may be reused, which avoids depending
+// on clock synchronization between the two systems; 0 means the caller's
+// configured TTL.
 message APIKeyInfo {
   string key_id = 1;
   repeated string namespaces = 2;

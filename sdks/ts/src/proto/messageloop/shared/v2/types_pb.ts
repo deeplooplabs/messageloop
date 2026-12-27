@@ -2,6 +2,11 @@
 // @generated from file messageloop/shared/v2/types.proto (package messageloop.shared.v2, syntax proto3)
 /* eslint-disable */
 
+// MessageLoop shared protocol types v2
+//
+// Types shared across the client, proxy, and server surfaces: stream
+// positions, gap reasons, payloads, and metadata.
+
 import type { GenEnum, GenFile, GenMessage } from "@bufbuild/protobuf/codegenv2";
 import { enumDesc, fileDesc, messageDesc } from "@bufbuild/protobuf/codegenv2";
 import { file_google_protobuf_struct } from "@bufbuild/protobuf/wkt";
@@ -11,11 +16,12 @@ import type { JsonObject, Message } from "@bufbuild/protobuf";
  * Describes the file messageloop/shared/v2/types.proto.
  */
 export const file_messageloop_shared_v2_types: GenFile = /*@__PURE__*/
-  fileDesc("CiFtZXNzYWdlbG9vcC9zaGFyZWQvdjIvdHlwZXMucHJvdG8SFW1lc3NhZ2Vsb29wLnNoYXJlZC52MiJACghQb3NpdGlvbhIUCgxzdHJlYW1fZXBvY2gYASABKAkSEwoGb2Zmc2V0GAIgASgESACIAQFCCQoHX29mZnNldCJyCgdQYXlsb2FkEhQKDGNvbnRlbnRfdHlwZRgBIAEoCRInCgRqc29uGAIgASgLMhcuZ29vZ2xlLnByb3RvYnVmLlN0cnVjdEgAEhAKBmJpbmFyeRgDIAEoDEgAEg4KBHRleHQYBCABKAlIAEIGCgRkYXRhInkKCE1ldGFkYXRhEj0KB2VudHJpZXMYASADKAsyLC5tZXNzYWdlbG9vcC5zaGFyZWQudjIuTWV0YWRhdGEuRW50cmllc0VudHJ5Gi4KDEVudHJpZXNFbnRyeRILCgNrZXkYASABKAkSDQoFdmFsdWUYAiABKAk6AjgBKssBCglHYXBSZWFzb24SGgoWR0FQX1JFQVNPTl9VTlNQRUNJRklFRBAAEhMKD0dBUF9SRUFTT05fTk9ORRABEhsKF0dBUF9SRUFTT05fSEVBRF9UUklNTUVEEAISHAoYR0FQX1JFQVNPTl9FTVBUWV9FWFBJUkVEEAMSGgoWR0FQX1JFQVNPTl9FUE9DSF9SRVNFVBAEEhUKEUdBUF9SRUFTT05fTUlERExFEAUSHwobR0FQX1JFQVNPTl9SRVBMQVlfVFJVTkNBVEVEEAZCVlpUZ2l0aHViLmNvbS9kZWVwbG9vcGxhYnMvbWVzc2FnZWxvb3AvcHJvdG9jb2wvZ2VucHJvdG8vbWVzc2FnZWxvb3Avc2hhcmVkL3YyO3NoYXJlZHYyYgZwcm90bzM", [file_google_protobuf_struct]);
+  fileDesc("CiFtZXNzYWdlbG9vcC9zaGFyZWQvdjIvdHlwZXMucHJvdG8SFW1lc3NhZ2Vsb29wLnNoYXJlZC52MiJACghQb3NpdGlvbhIUCgxzdHJlYW1fZXBvY2gYASABKAkSEwoGb2Zmc2V0GAIgASgESACIAQFCCQoHX29mZnNldCJyCgdQYXlsb2FkEhQKDGNvbnRlbnRfdHlwZRgBIAEoCRInCgRqc29uGAIgASgLMhcuZ29vZ2xlLnByb3RvYnVmLlN0cnVjdEgAEhAKBmJpbmFyeRgDIAEoDEgAEg4KBHRleHQYBCABKAlIAEIGCgRkYXRhInkKCE1ldGFkYXRhEj0KB2VudHJpZXMYASADKAsyLC5tZXNzYWdlbG9vcC5zaGFyZWQudjIuTWV0YWRhdGEuRW50cmllc0VudHJ5Gi4KDEVudHJpZXNFbnRyeRILCgNrZXkYASABKAkSDQoFdmFsdWUYAiABKAk6AjgBIsYBCgxQcmVzZW5jZUluZm8SEgoKc2Vzc2lvbl9pZBgBIAEoCRIPCgd1c2VyX2lkGAIgASgJEhEKCWNsaWVudF9pZBgDIAEoCRIUCgxjb25uZWN0ZWRfYXQYBCABKAMSOwoEZGF0YRgFIAMoCzItLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5QcmVzZW5jZUluZm8uRGF0YUVudHJ5GisKCURhdGFFbnRyeRILCgNrZXkYASABKAkSDQoFdmFsdWUYAiABKAk6AjgBKssBCglHYXBSZWFzb24SGgoWR0FQX1JFQVNPTl9VTlNQRUNJRklFRBAAEhMKD0dBUF9SRUFTT05fTk9ORRABEhsKF0dBUF9SRUFTT05fSEVBRF9UUklNTUVEEAISHAoYR0FQX1JFQVNPTl9FTVBUWV9FWFBJUkVEEAMSGgoWR0FQX1JFQVNPTl9FUE9DSF9SRVNFVBAEEhUKEUdBUF9SRUFTT05fTUlERExFEAUSHwobR0FQX1JFQVNPTl9SRVBMQVlfVFJVTkNBVEVEEAZCVlpUZ2l0aHViLmNvbS9kZWVwbG9vcGxhYnMvbWVzc2FnZWxvb3AvcHJvdG9jb2wvZ2VucHJvdG8vbWVzc2FnZWxvb3Avc2hhcmVkL3YyO3NoYXJlZHYyYgZwcm90bzM", [file_google_protobuf_struct]);
 
 /**
- * 流内位置：epoch + 偏移。offset 缺省 = unset（无历史 / transient）；
- * 禁止用 0 表示 unset 或「从头」。
+ * Position in a stream: stream epoch plus offset. An unset offset means no
+ * position (no history, or a transient publication); offset 0 must not be
+ * used to mean unset or "from the beginning".
  *
  * @generated from message messageloop.shared.v2.Position
  */
@@ -39,13 +45,13 @@ export const PositionSchema: GenMessage<Position> = /*@__PURE__*/
   messageDesc(file_messageloop_shared_v2_types, 0);
 
 /**
- * 统一的数据载荷类型
+ * The data payload carried by messages.
  *
  * @generated from message messageloop.shared.v2.Payload
  */
 export type Payload = Message<"messageloop.shared.v2.Payload"> & {
   /**
-   * 数据内容类型 (e.g., "application/json", "text/plain", "application/octet-stream")
+   * Content type of the data, e.g. "application/json", "text/plain", "application/octet-stream".
    *
    * @generated from field: string content_type = 1;
    */
@@ -56,7 +62,7 @@ export type Payload = Message<"messageloop.shared.v2.Payload"> & {
    */
   data: {
     /**
-     * JSON 对象，编码时可读
+     * Structured object data; readable in encoded form.
      *
      * @generated from field: google.protobuf.Struct json = 2;
      */
@@ -64,7 +70,7 @@ export type Payload = Message<"messageloop.shared.v2.Payload"> & {
     case: "json";
   } | {
     /**
-     * 二进制数据
+     * Binary data.
      *
      * @generated from field: bytes binary = 3;
      */
@@ -72,7 +78,7 @@ export type Payload = Message<"messageloop.shared.v2.Payload"> & {
     case: "binary";
   } | {
     /**
-     * 文本数据
+     * Text data.
      *
      * @generated from field: string text = 4;
      */
@@ -89,7 +95,7 @@ export const PayloadSchema: GenMessage<Payload> = /*@__PURE__*/
   messageDesc(file_messageloop_shared_v2_types, 1);
 
 /**
- * 统一的元数据类型
+ * String-to-string metadata attached to messages.
  *
  * @generated from message messageloop.shared.v2.Metadata
  */
@@ -108,7 +114,56 @@ export const MetadataSchema: GenMessage<Metadata> = /*@__PURE__*/
   messageDesc(file_messageloop_shared_v2_types, 2);
 
 /**
- * 恢复 / 历史读取时的缺口原因
+ * One member of a channel's presence: the session, its authenticated user,
+ * the client that owns the session, the connect time, and the member's
+ * self-reported custom state. Shared by the client presence snapshot/event
+ * surfaces and the Server API GetPresence.
+ *
+ * @generated from message messageloop.shared.v2.PresenceInfo
+ */
+export type PresenceInfo = Message<"messageloop.shared.v2.PresenceInfo"> & {
+  /**
+   * @generated from field: string session_id = 1;
+   */
+  sessionId: string;
+
+  /**
+   * @generated from field: string user_id = 2;
+   */
+  userId: string;
+
+  /**
+   * The Connect.client_id (device or client kind), not the session.
+   *
+   * @generated from field: string client_id = 3;
+   */
+  clientId: string;
+
+  /**
+   * Connection time, Unix epoch milliseconds.
+   *
+   * @generated from field: int64 connected_at = 4;
+   */
+  connectedAt: bigint;
+
+  /**
+   * Member-supplied custom state (PRR-09), set through presence_update.
+   * The map is replaced wholesale on every update; empty = unset.
+   *
+   * @generated from field: map<string, string> data = 5;
+   */
+  data: { [key: string]: string };
+};
+
+/**
+ * Describes the message messageloop.shared.v2.PresenceInfo.
+ * Use `create(PresenceInfoSchema)` to create a new message.
+ */
+export const PresenceInfoSchema: GenMessage<PresenceInfo> = /*@__PURE__*/
+  messageDesc(file_messageloop_shared_v2_types, 3);
+
+/**
+ * Why a gap was encountered during recovery or a history read.
  *
  * @generated from enum messageloop.shared.v2.GapReason
  */
@@ -139,15 +194,17 @@ export enum GapReason {
   EPOCH_RESET = 4,
 
   /**
-   * 页内/保留区中间缺条目：相邻条目稠密 seq 不连续（C4）。
+   * Entries are missing in the middle of a page or retention range:
+   * adjacent entries have non-consecutive dense sequence numbers.
    *
    * @generated from enum value: GAP_REASON_MIDDLE = 5;
    */
   MIDDLE = 5,
 
   /**
-   * 重连 catch-up 回放批被 limit 截断：stream 仍有更新条目未送达（C6）。
-   * 历史里还在，客户端可 recover 补齐。
+   * The reconnect catch-up replay batch was truncated by a limit: the
+   * stream still has newer entries that were not delivered. They remain in
+   * history; the client can recover them.
    *
    * @generated from enum value: GAP_REASON_REPLAY_TRUNCATED = 6;
    */

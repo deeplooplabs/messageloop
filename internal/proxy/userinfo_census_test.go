@@ -51,12 +51,8 @@ func TestUserInfoMirrorCensus(t *testing.T) {
 func TestUserInfoFromProtoCarriesEveryField(t *testing.T) {
 	resp := &proxypb.AuthenticateResponse{
 		UserInfo: &proxypb.UserInfo{
-			Id:         "user-1",
-			Username:   "alice",
-			Token:      "token-1",
-			ClientType: "web",
-			ClientId:   "client-1",
-			Namespace:  "acme",
+			Id:        "user-1",
+			Namespace: "acme",
 		},
 	}
 
@@ -75,8 +71,8 @@ func TestUserInfoFromProtoCarriesEveryField(t *testing.T) {
 func TestUserInfoProtoRoundTrip(t *testing.T) {
 	resp := &proxypb.AuthenticateResponse{
 		UserInfo: &proxypb.UserInfo{
-			Id: "user-1", Username: "alice", Token: "token-1",
-			ClientType: "web", ClientId: "client-1", Namespace: "acme",
+			Id:        "user-1",
+			Namespace: "acme",
 		},
 	}
 	data, err := proto.Marshal(resp)

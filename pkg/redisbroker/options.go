@@ -26,6 +26,7 @@ const (
 	defaultStreamPrefix                   = "ml:stream:"
 	defaultPubSubPrefix                   = "ml:pubsub:"
 	defaultPresencePrefix                 = "ml:presence:"
+	defaultIdempotencyPrefix              = "ml:idem:"
 	defaultClusterPrefix                  = "ml:cluster:"
 	defaultClusterNodePrefix              = "ml:cluster:node:"
 	defaultClusterSessionLeasePrefix      = "ml:cluster:session:lease:"
@@ -36,6 +37,7 @@ const (
 	clusterModeStreamPrefix               = "ml:" + clusterKeyTag + ":stream:"
 	clusterModePubSubPrefix               = "ml:" + clusterKeyTag + ":pubsub:"
 	clusterModePresencePrefix             = "ml:" + clusterKeyTag + ":presence:"
+	clusterModeIdempotencyPrefix          = "ml:" + clusterKeyTag + ":idem:"
 	clusterModePrefix                     = "ml:" + clusterKeyTag + ":cluster:"
 	clusterModeNodePrefix                 = "ml:" + clusterKeyTag + ":cluster:node:"
 	clusterModeSessionLeasePrefix         = "ml:" + clusterKeyTag + ":cluster:session:lease:"
@@ -79,18 +81,25 @@ type Options struct {
 	// Channels are assigned to connections by a stable fnv1a hash, fixed at
 	// construction so reconnects never re-route interest. One connection
 	// degrades to the pre-S1M-16 single-connection behavior.
-	LiveConnections              int
-	MinIdleConns                 int
-	MaxRetries                   int
-	DialTimeout                  time.Duration
-	ReadTimeout                  time.Duration
-	WriteTimeout                 time.Duration
-	StreamMaxLength              int64
-	StreamApproximate            bool
-	HistoryTTL                   time.Duration
-	StreamPrefix                 string
-	PubSubPrefix                 string
-	PresencePrefix               string
+	LiveConnections   int
+	MinIdleConns      int
+	MaxRetries        int
+	DialTimeout       time.Duration
+	ReadTimeout       time.Duration
+	WriteTimeout      time.Duration
+	StreamMaxLength   int64
+	StreamApproximate bool
+	HistoryTTL        time.Duration
+	StreamPrefix      string
+	PubSubPrefix      string
+	PresencePrefix    string
+	// IdempotencyKeyPrefix is the key namespace of the PRR-13 publish
+	// idempotency window entries: <prefix><p|t>:<channel>:<sha256(key)>. The
+	// p/t kind segment keeps transient and persistent publications of one
+	// key in separate windows. In cluster mode the shared {messageloop} hash
+	// tag is part of the prefix so the dedup check stays atomic with the
+	// publish script it guards.
+	IdempotencyKeyPrefix         string
 	ClusterPrefix                string
 	ClusterNodePrefix            string
 	ClusterSessionLeasePrefix    string
@@ -125,6 +134,7 @@ func NewOptions(cfg config.RedisConfig) *Options {
 		StreamPrefix:                 defaultStreamPrefix,
 		PubSubPrefix:                 defaultPubSubPrefix,
 		PresencePrefix:               defaultPresencePrefix,
+		IdempotencyKeyPrefix:         defaultIdempotencyPrefix,
 		ClusterPrefix:                defaultClusterPrefix,
 		ClusterNodePrefix:            defaultClusterNodePrefix,
 		ClusterSessionLeasePrefix:    defaultClusterSessionLeasePrefix,
@@ -139,6 +149,7 @@ func NewOptions(cfg config.RedisConfig) *Options {
 		opts.StreamPrefix = clusterModeStreamPrefix
 		opts.PubSubPrefix = clusterModePubSubPrefix
 		opts.PresencePrefix = clusterModePresencePrefix
+		opts.IdempotencyKeyPrefix = clusterModeIdempotencyPrefix
 		opts.ClusterPrefix = clusterModePrefix
 		opts.ClusterNodePrefix = clusterModeNodePrefix
 		opts.ClusterSessionLeasePrefix = clusterModeSessionLeasePrefix

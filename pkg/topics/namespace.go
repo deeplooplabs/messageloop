@@ -24,9 +24,9 @@ const namespaceMaxLen = 32
 var ErrBadNamespace = errors.New("invalid namespace identifier")
 
 // ErrBadChannel is returned when a channel is rejected by ValidateChannel:
-// it does not carry exactly one namespace delimiter, its namespace part is
-// not a valid namespace identifier, or its topic part fails the structural
-// topic rules (see ValidateTopic).
+// it is empty or longer than topicMaxLen bytes, does not carry exactly one
+// namespace delimiter, its namespace part is not a valid namespace
+// identifier, or its topic part fails the topic grammar (see ValidateTopic).
 var ErrBadChannel = errors.New("channel does not fit the namespaced channel grammar")
 
 // ValidateNamespace reports whether ns is a valid namespace identifier:
@@ -39,11 +39,15 @@ func ValidateNamespace(ns string) error {
 }
 
 // ValidateChannel validates a namespaced channel or subscription pattern:
-// exactly one nsDelimiter, a valid namespace identifier before it, and a
-// structurally valid topic after it (ValidateTopic rules; wildcards are
-// allowed per those rules). It is the entry point for the session-plane
-// namespace guard; ValidateTopic stays structure-only.
+// exactly one nsDelimiter, a valid namespace identifier before it, a topic
+// after it that passes the ValidateTopic grammar (wildcards are allowed per
+// those rules), and a whole string bounded at topicMaxLen bytes — the two
+// entry points each gate their own input. It is the entry point for the
+// session-plane namespace guard; ValidateTopic stays namespace-free.
 func ValidateChannel(channel string) error {
+	if len(channel) == 0 || len(channel) > topicMaxLen {
+		return ErrBadChannel
+	}
 	ns, topic, ok := splitNamespace(channel)
 	if !ok || !validNamespace(ns) || !validTopic(topic) {
 		return ErrBadChannel

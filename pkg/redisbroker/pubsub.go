@@ -1134,6 +1134,7 @@ func messageToPublication(channelName string, redisMsg *redisMessage, offset uin
 		Id:          redisMsg.Id,
 		Metadata:    redisMsg.Metadata,
 		Time:        redisMsg.Time,
+		ClientInfo:  redisMsg.clientInfoToPublication(),
 	}
 	if pub.Time == 0 {
 		pub.Time = time.Now().UnixMilli()

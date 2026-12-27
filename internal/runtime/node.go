@@ -1058,6 +1058,28 @@ func (n *Node) publishWithFence(ctx context.Context, ch string, pub *Publication
 	if pub.HistoryTTL == 0 && pol.HistoryTTL > 0 {
 		pub.HistoryTTL = pol.HistoryTTL
 	}
+	// PRR-13 (P0-2/D2-B): a publication carrying an idempotency key routes
+	// through the IdempotentBroker capability. On a windowed duplicate the
+	// broker publishes nothing and returns the FIRST publication's offset,
+	// which is exactly the offset the client ack must echo; the duplicate is
+	// counted by the dedicated counter instead of messages_published_total.
+	// Server-side publishes (PublishForAPI) never set the key and never
+	// reach this branch.
+	if key := pub.IdempotencyKey; key != "" {
+		idem, ok := n.broker.(stream.IdempotentBroker)
+		if !ok {
+			return 0, stream.ErrIdempotentPublishUnsupported
+		}
+		offset, duplicate, err := idem.PublishIdempotent(ctx, ch, pub, key, fence)
+		if err == nil && n.metrics != nil {
+			if duplicate {
+				n.metrics.PublishIdempotentDuplicates.Inc()
+			} else {
+				n.metrics.MessagesPublished.Inc()
+			}
+		}
+		return offset, err
+	}
 	var offset uint64
 	var err error
 	if fence == nil {
@@ -1091,6 +1113,24 @@ func (n *Node) publishTransientWithFence(ctx context.Context, ch string, pub *Pu
 		timer := prometheus.NewTimer(n.metrics.PublishDuration)
 		defer timer.ObserveDuration()
 	}
+	// PRR-13: the transient counterpart of the idempotency routing above —
+	// a duplicate skips the live publish and the ack carries no position
+	// either way (transients never have one).
+	if key := pub.IdempotencyKey; key != "" {
+		idem, ok := n.broker.(stream.IdempotentBroker)
+		if !ok {
+			return stream.ErrIdempotentPublishUnsupported
+		}
+		duplicate, err := idem.PublishTransientIdempotent(ctx, ch, pub, key, fence)
+		if err == nil && n.metrics != nil {
+			if duplicate {
+				n.metrics.PublishIdempotentDuplicates.Inc()
+			} else {
+				n.metrics.MessagesPublished.Inc()
+			}
+		}
+		return err
+	}
 	var err error
 	if fence == nil {
 		err = n.broker.PublishTransient(ch, pub)
@@ -1110,19 +1150,21 @@ func (n *Node) publishTransientWithFence(ctx context.Context, ch string, pub *Pu
 // PublishForAPI publishes pub to ch on behalf of a Server API caller,
 // honoring add_history: with addHistory the publication goes through
 // Publish (per-policy history sizing applies); without it, through
-// PublishTransient. A channel whose policy disables history plus
-// addHistory=true yields ErrAddHistoryDenied and publishes nothing — the
-// caller must not assume the message was written (the client path differs
-// on purpose: it converts to transient transparently and acks offset 0).
-func (n *Node) PublishForAPI(ch string, pub *Publication, addHistory bool) error {
+// PublishTransient. It returns the history offset the publication was
+// logged under (0 = transient, no history entry — PR-07's TargetResult
+// reports a position only when this is non-zero). A channel whose policy
+// disables history plus addHistory=true yields ErrAddHistoryDenied and
+// publishes nothing — the caller must not assume the message was written
+// (the client path differs on purpose: it converts to transient
+// transparently and acks offset 0).
+func (n *Node) PublishForAPI(ch string, pub *Publication, addHistory bool) (uint64, error) {
 	if addHistory {
 		if pol := n.ChannelPolicy(ch); pol.TransientOnly || !pol.History {
-			return ErrAddHistoryDenied
+			return 0, ErrAddHistoryDenied
 		}
-		_, err := n.Publish(ch, pub)
-		return err
+		return n.Publish(ch, pub)
 	}
-	return n.PublishTransient(ch, pub)
+	return 0, n.PublishTransient(ch, pub)
 }
 
 // SetupProxy configures the proxy router with the given proxy configurations.
@@ -1498,6 +1540,19 @@ func (n *Node) MaxMessageSize() int {
 // land at roughly T+ε after the command is sent.
 const surveyCommandBudgetMargin = 2 * time.Second
 
+// SurveyOutcome aggregates one survey execution (PRR-07): the collected
+// per-session results plus how many sessions actually received the request.
+type SurveyOutcome struct {
+	// Results are the collected answers (and per-node failure rows), sorted
+	// for deterministic aggregation.
+	Results []*SurveyResult
+	// Asked is the number of sessions that actually received the survey
+	// request: this node's successful sends plus every reachable cluster
+	// node's. A node whose survey execution failed contributes 0 (and
+	// reports its failure as an empty-session_id result row).
+	Asked int
+}
+
 // Survey sends a request to all subscribers of a channel and collects responses.
 //
 // In cluster mode the broadcast is sent first and the local collection runs
@@ -1509,9 +1564,13 @@ const surveyCommandBudgetMargin = 2 * time.Second
 // both phases in parallel the replies arrive well inside the sender's
 // budget of 2T + margin; when the caller passes no deadline that budget is
 // applied here (ensureCommandTimeout adopts it).
-func (n *Node) Survey(ctx context.Context, channel string, payload []byte, timeout time.Duration) ([]*SurveyResult, error) {
+func (n *Node) Survey(ctx context.Context, channel string, payload []byte, timeout time.Duration) (*SurveyOutcome, error) {
 	if !n.ClusterEnabled() {
-		return n.localSurvey(ctx, channel, payload, timeout)
+		results, asked, err := n.localSurvey(ctx, channel, payload, timeout)
+		if err != nil {
+			return nil, err
+		}
+		return &SurveyOutcome{Results: results, Asked: asked}, nil
 	}
 
 	metadata := map[string]string{}
@@ -1541,34 +1600,52 @@ func (n *Node) Survey(ctx context.Context, channel string, payload []byte, timeo
 		broadcastCh <- broadcastOutcome{results: results, err: err}
 	}()
 
-	localResults, err := n.localSurvey(ctx, channel, payload, timeout)
+	localResults, localAsked, err := n.localSurvey(ctx, channel, payload, timeout)
 	if err != nil {
 		return nil, err
 	}
 	annotateSurveyResults(localResults, n.ClusterNodeID(), n.ClusterIncarnationID())
 
 	aggregated := append(make([]*SurveyResult, 0, len(localResults)), localResults...)
+	asked := localAsked
 	outcome := <-broadcastCh
 	if outcome.err != nil {
 		// A broadcast failure must not discard the local answers: report
 		// what was collected and surface the failure in the logs (P0-1).
 		// The remote outcome is unknowable either way — the previous
-		// behavior dropped the real local answers instead.
+		// behavior dropped the real local answers instead. The remote
+		// asked count is unknowable too and stays 0 (PRR-07).
 		log.WarnContext(ctx, "cluster survey broadcast failed; returning local results only",
 			"channel", channel, "local_results", len(localResults), "error", outcome.err)
 	} else {
 		for _, result := range outcome.results {
 			aggregated = append(aggregated, expandClusterSurveyResults(result)...)
+			// A node that failed its local survey contributes 0 to asked and
+			// already reports an empty-session_id failure row above.
+			asked += clusterSurveyAsked(result)
 		}
 	}
 	sortSurveyResults(aggregated)
-	return aggregated, nil
+	return &SurveyOutcome{Results: aggregated, Asked: asked}, nil
 }
 
-func (n *Node) localSurvey(ctx context.Context, channel string, payload []byte, timeout time.Duration) ([]*SurveyResult, error) {
+// clusterSurveyAsked reads a survey command reply's per-node asked count
+// (PRR-07). Only successful replies carry one; failures contribute 0.
+func clusterSurveyAsked(result *ClusterCommandResult) int {
+	if result == nil || result.Status != ClusterCommandStatusSucceeded {
+		return 0
+	}
+	asked, err := strconv.Atoi(result.Metadata[clusterCommandMetaSurveyAsked])
+	if err != nil || asked < 0 {
+		return 0
+	}
+	return asked
+}
+
+func (n *Node) localSurvey(ctx context.Context, channel string, payload []byte, timeout time.Duration) ([]*SurveyResult, int, error) {
 	subscribers := n.hub.GetMatchingSubscribers(channel)
 	if len(subscribers) == 0 {
-		return []*SurveyResult{}, nil
+		return []*SurveyResult{}, 0, nil
 	}
 
 	surveyID := uuid.NewString()
@@ -1581,7 +1658,7 @@ func (n *Node) localSurvey(ctx context.Context, channel string, payload []byte, 
 	}
 
 	if !n.registerSurvey(ctx, survey) {
-		return nil, fmt.Errorf("survey registry full (limit %d)", maxActiveSurveys)
+		return nil, 0, fmt.Errorf("survey registry full (limit %d)", maxActiveSurveys)
 	}
 	defer n.unregisterSurvey(surveyID)
 
@@ -1595,16 +1672,21 @@ func (n *Node) localSurvey(ctx context.Context, channel string, payload []byte, 
 		wg.Add(1)
 		go func(session *Client) {
 			defer wg.Done()
-			n.sendSurveyRequest(sendCtx, session, survey)
+			if n.sendSurveyRequest(sendCtx, session, survey) {
+				// PRR-07: only sessions whose request actually went out
+				// count toward the asked aggregate.
+				survey.AddAsked()
+			}
 		}(sub)
 	}
 	wg.Wait()
 
 	results := survey.Wait(ctx)
+	asked := survey.Asked()
 	survey.Close()
 	sortSurveyResults(results)
 
-	return results, nil
+	return results, asked, nil
 }
 
 func sortSurveyResults(results []*SurveyResult) {
@@ -1836,7 +1918,10 @@ func encodedSurveyResultSize(result *clientpb.SurveyResult) int {
 	return len(encoded)
 }
 
-func (n *Node) sendSurveyRequest(ctx context.Context, session *Client, survey *Survey) {
+// sendSurveyRequest delivers the survey_request frame to one subscriber. It
+// reports whether the frame was actually handed off (PRR-07 asked): a failed
+// or timed-out send means the session never saw the request.
+func (n *Node) sendSurveyRequest(ctx context.Context, session *Client, survey *Survey) bool {
 	var payload *sharedv2.Payload
 	if len(survey.Payload()) > 0 {
 		payload = &sharedv2.Payload{
@@ -1868,10 +1953,13 @@ func (n *Node) sendSurveyRequest(ctx context.Context, session *Client, survey *S
 		if err != nil {
 			log.WarnContext(ctx, "failed to send survey request", "session", session.SessionID(), "error", err)
 			survey.AddResponse(session.SessionID(), nil, err)
+			return false
 		}
+		return true
 	case <-ctx.Done():
 		log.WarnContext(ctx, "survey request send timed out", "session", session.SessionID(), "error", ctx.Err())
 		survey.AddResponse(session.SessionID(), nil, ctx.Err())
+		return false
 	}
 }
 
@@ -1916,53 +2004,6 @@ func (n *Node) AddSurveyResponse(ctx context.Context, sessionID string, requestI
 	survey.AddResponse(sessionID, payload, err)
 }
 
-// presenceChannel returns the internal channel name for presence events.
-func presenceChannel(ch string) string {
-	return ch + "/__presence"
-}
-
-// publishPresenceJoin publishes a presence join event to the channel's presence sub-channel.
-// Presence events are transient: they are delivered in real time but never
-// written to broker history, so they do not leak into the recovery stream.
-// Kept for the legacy companion path (legacy_presence_channel=true) and for
-// direct callers; first-class occupancy flows over the live bus instead.
-func (n *Node) publishPresenceJoin(channel, clientID, userID string) {
-	evt := occupancy.NewPresenceEvent("join", channel, clientID, userID)
-	data, err := occupancy.MarshalPresenceEvent(evt)
-	if err != nil {
-		return
-	}
-	err = n.PublishTransient(presenceChannel(channel), &Publication{Payload: data, Kind: PayloadKindText})
-	if err != nil {
-		log.WarnContext(context.Background(), "failed to publish presence join event",
-			err, "channel", channel, "client_id", clientID)
-		if n.metrics != nil {
-			n.metrics.PresencePublishFailures.Inc()
-			n.metrics.PresenceFailures.WithLabelValues("companion").Inc()
-		}
-	}
-}
-
-// publishPresenceLeave publishes a presence leave event to the channel's presence sub-channel.
-// Presence events are transient: they are delivered in real time but never
-// written to broker history, so they do not leak into the recovery stream.
-func (n *Node) publishPresenceLeave(channel, clientID, userID string) {
-	evt := occupancy.NewPresenceEvent("leave", channel, clientID, userID)
-	data, err := occupancy.MarshalPresenceEvent(evt)
-	if err != nil {
-		return
-	}
-	err = n.PublishTransient(presenceChannel(channel), &Publication{Payload: data, Kind: PayloadKindText})
-	if err != nil {
-		log.WarnContext(context.Background(), "failed to publish presence leave event",
-			err, "channel", channel, "client_id", clientID)
-		if n.metrics != nil {
-			n.metrics.PresencePublishFailures.Inc()
-			n.metrics.PresenceFailures.WithLabelValues("companion").Inc()
-		}
-	}
-}
-
 // shouldTrackPresence is the single gate shared by every presence writer
 // (subscribe, connect, unsubscribe, close, refresh, restore, cluster
 // commands): ephemeral subscriptions, wildcard patterns and channels whose
@@ -1975,9 +2016,9 @@ func (n *Node) shouldTrackPresence(ch string, ephemeral bool) bool {
 // presenceJoin records a session's presence in ch and emits the join event
 // over the LiveBus as an occupancy event, excluding the joining session
 // itself (no self-join). The store write is best-effort: a failure warns and
-// counts op=store but never rolls back the subscription. Legacy companion
-// publication runs only when the channel policy opts in and
-// shouldTrackPresence already excluded wildcards.
+// counts op=store but never rolls back the subscription. Occupancy flows
+// over the live bus only; the legacy companion channel of the beta period
+// was removed (PRR-05) and nothing publishes alongside the event.
 func (n *Node) presenceJoin(ctx context.Context, ch string, c *Client) {
 	if c == nil {
 		return
@@ -1999,7 +2040,7 @@ func (n *Node) presenceJoin(ctx context.Context, ch string, c *Client) {
 		Event: &clientpb.PresenceEvent{
 			Channel: ch,
 			Action:  PresenceActionJoin,
-			Info: &clientpb.PresenceInfo{
+			Info: &sharedv2.PresenceInfo{
 				SessionId:   c.SessionID(),
 				UserId:      c.UserID(),
 				ClientId:    c.ClientID(),
@@ -2007,9 +2048,6 @@ func (n *Node) presenceJoin(ctx context.Context, ch string, c *Client) {
 			},
 		},
 	})
-	if n.ChannelPolicy(ch).LegacyPresenceChannel {
-		go n.publishPresenceJoin(ch, c.SessionID(), c.UserID())
-	}
 }
 
 // presenceLeave removes a session's presence from ch and emits the leave
@@ -2027,7 +2065,7 @@ func (n *Node) presenceLeave(ctx context.Context, ch, sessionID, userID string, 
 			n.metrics.PresenceFailures.WithLabelValues("store").Inc()
 		}
 	}
-	info := &clientpb.PresenceInfo{
+	info := &sharedv2.PresenceInfo{
 		SessionId: sessionID,
 		UserId:    userID,
 	}
@@ -2042,9 +2080,41 @@ func (n *Node) presenceLeave(ctx context.Context, ch, sessionID, userID string, 
 			Info:    info,
 		},
 	})
-	if n.ChannelPolicy(ch).LegacyPresenceChannel {
-		go n.publishPresenceLeave(ch, sessionID, userID)
+}
+
+// presenceUpdateData replaces one tracked member's data (PRR-09) and emits
+// the UPDATE occupancy event over the LiveBus. UPDATE walks the same gen
+// progression as join/leave (nextOccupancyGen), so the snapshot self-healing
+// semantics are unchanged: a client that misses the update event catches up
+// through the next snapshot, which carries the new data. The caller (session
+// plane) validated the channel before calling; the store write is
+// best-effort: a failure warns, counts op=store and is returned so the
+// caller can answer the client — the data did not change.
+func (n *Node) presenceUpdateData(ctx context.Context, ch string, c *Client, data map[string]string) error {
+	if c == nil {
+		return nil
 	}
+	if err := n.presence.UpdateData(ctx, ch, c.SessionID(), data); err != nil {
+		log.WarnContext(ctx, "failed to update presence data", err, "channel", ch, "session", c.SessionID())
+		if n.metrics != nil {
+			n.metrics.PresenceFailures.WithLabelValues("store").Inc()
+		}
+		return err
+	}
+	n.publishOccupancy(ch, OccupancyEvent{
+		Event: &clientpb.PresenceEvent{
+			Channel: ch,
+			Action:  PresenceActionUpdate,
+			Info: &sharedv2.PresenceInfo{
+				SessionId:   c.SessionID(),
+				UserId:      c.UserID(),
+				ClientId:    c.ClientID(),
+				ConnectedAt: c.ConnectedAt().UnixMilli(),
+				Data:        data,
+			},
+		},
+	})
+	return nil
 }
 
 // publishOccupancy attaches the next monotonic generation and fans the event
@@ -2142,7 +2212,7 @@ func (n *Node) onSyntheticLeave(ctx context.Context, ch, sessionID string) {
 		Event: &clientpb.PresenceEvent{
 			Channel: ch,
 			Action:  PresenceActionLeave,
-			Info:    &clientpb.PresenceInfo{SessionId: sessionID},
+			Info:    &sharedv2.PresenceInfo{SessionId: sessionID},
 		},
 	})
 }
@@ -2361,13 +2431,17 @@ func (n *Node) presenceSnapshot(ctx context.Context, ch string) *clientpb.Presen
 		}
 		return &clientpb.PresenceSnapshot{Channel: ch}
 	}
-	infos := make([]*clientpb.PresenceInfo, 0, len(clients))
+	infos := make([]*sharedv2.PresenceInfo, 0, len(clients))
 	for _, info := range clients {
-		infos = append(infos, &clientpb.PresenceInfo{
+		infos = append(infos, &sharedv2.PresenceInfo{
 			SessionId:   firstNonEmpty(info.SessionID, info.ClientID),
 			UserId:      info.UserID,
 			ClientId:    info.ConnectClientID,
 			ConnectedAt: info.ConnectedAt,
+			// PRR-09: the member's self-reported data rides every snapshot.
+			// The store hands out per-record copies (memory clone, fresh JSON
+			// decode on Redis), so referencing the map is safe.
+			Data: info.Data,
 		})
 	}
 	sort.Slice(infos, func(i, j int) bool {

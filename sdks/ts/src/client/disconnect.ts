@@ -56,3 +56,56 @@ export class DisconnectError extends Error {
     return this.code === DISCONNECT_INVALID_TOKEN;
   }
 }
+
+/**
+ * Numeric disconnect code carried in an Error envelope's metadata (PRR-14,
+ * mirroring the Go SDK's disconnectFromError): on transports without a close
+ * frame the server encodes the numeric disconnect code in
+ * `metadata.disconnect_code` (pkg/transport/framing). Two runtime shapes can
+ * occur and both are accepted:
+ * - the canonical plain Struct form the JSON wire format uses (P1-22):
+ *   `{ disconnect_code: 3507 }`;
+ * - the protobuf message form the binary codec and `create()` produce:
+ *   `{ fields: { disconnect_code: { numberValue: 3507 } } }`.
+ * Returns null when the metadata is missing or the entry is not a finite
+ * number, so callers keep their plain-error behavior.
+ */
+export function disconnectCodeFromMetadata(metadata: unknown): number | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  const m = metadata as Record<string, unknown>;
+  const plain = m["disconnect_code"];
+  if (typeof plain === "number" && Number.isFinite(plain)) return plain;
+  const fields = m["fields"];
+  if (fields && typeof fields === "object") {
+    const v = (fields as Record<string, unknown>)["disconnect_code"];
+    if (
+      v &&
+      typeof v === "object" &&
+      typeof (v as Record<string, unknown>).numberValue === "number" &&
+      Number.isFinite((v as Record<string, unknown>).numberValue as number)
+    ) {
+      return (v as Record<string, number>).numberValue;
+    }
+  }
+  return null;
+}
+
+/**
+ * Build the DisconnectError that a DISCONNECT_ERROR error envelope describes:
+ * the numeric code comes from `metadata.disconnect_code` and the reason from
+ * the envelope message, so the envelope path yields exactly the same type and
+ * value as the WebSocket close-frame path. Returns null for any other error
+ * code, or for a DISCONNECT_ERROR without a usable (non-zero) numeric code,
+ * leaving the caller's existing error handling untouched.
+ */
+export function disconnectFromErrorEnvelope(
+  err:
+    | { code?: string; message?: string; metadata?: unknown }
+    | null
+    | undefined
+): DisconnectError | null {
+  if (!err || err.code !== "DISCONNECT_ERROR") return null;
+  const code = disconnectCodeFromMetadata(err.metadata);
+  if (code === null || code === 0) return null;
+  return new DisconnectError(code, err.message || "");
+}

@@ -29,6 +29,9 @@ func (fakeBrokerNoReady) SetGapHandler(GapHandler)                        {}
 func (fakeBrokerNoReady) History(string, uint64, int) (*HistoryPage, error) {
 	return nil, nil
 }
+func (fakeBrokerNoReady) HistoryLatest(string, int) (*HistoryPage, error) {
+	return nil, nil
+}
 
 func doHealthRequest(t *testing.T, node *Node) (*httptest.ResponseRecorder, HealthStatus) {
 	t.Helper()
@@ -144,3 +147,7 @@ func TestHealthHandler_ClusterEnabled_NoHealthCheck_Returns200(t *testing.T) {
 
 // Epoch satisfies the Broker interface epoch capability (no epoch concept).
 func (fakeBrokerNoReady) Epoch() string { return "" }
+
+func (fakeBrokerNoReady) HistorySinceTime(string, int64, int) (*HistoryPage, error) {
+	return nil, nil
+}

@@ -2,6 +2,22 @@ package messageloopgo
 
 import (
 	clientpb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2"
+	sharedpb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/shared/v2"
+)
+
+// PresenceAction is the action of one presence event (PRR-09): the wire
+// enum's values. On the JSON wire the action renders as the enum name
+// ("JOIN", "LEAVE", "UPDATE").
+type PresenceAction = clientpb.PresenceAction
+
+const (
+	// PresenceActionJoin reports a member joining a channel.
+	PresenceActionJoin = clientpb.PresenceAction_JOIN
+	// PresenceActionLeave reports a member leaving a channel.
+	PresenceActionLeave = clientpb.PresenceAction_LEAVE
+	// PresenceActionUpdate reports a member whose data changed while staying
+	// present (PRR-09).
+	PresenceActionUpdate = clientpb.PresenceAction_UPDATE
 )
 
 // PresenceInfo describes a single presence entry on a channel.
@@ -16,15 +32,20 @@ type PresenceInfo struct {
 	ClientID string
 	// ConnectedAt is the Unix millisecond timestamp of the client's connect.
 	ConnectedAt int64
+	// Data is the member's self-reported custom state (PRR-09), set through
+	// UpdatePresence; nil/empty means the member never set one.
+	Data map[string]string
 }
 
-// PresenceEvent is a join/leave notification for a channel.
+// PresenceEvent is a join/leave/update notification for a channel.
 type PresenceEvent struct {
 	// Channel is always the exact channel the event belongs to.
 	Channel string
-	// Action is "join" or "leave". Unknown actions are still delivered.
-	Action string
-	// Info carries the presence entry of the joining/leaving client.
+	// Action is one of the PresenceAction values. Unknown numeric values are
+	// still delivered.
+	Action PresenceAction
+	// Info carries the presence entry of the affected client; for UPDATE it
+	// carries the new data.
 	Info PresenceInfo
 }
 
@@ -41,16 +62,25 @@ type PresenceSnapshot struct {
 	Occupancy int32
 }
 
-// presenceInfoFromPB converts a protocol PresenceInfo to the SDK type.
-func presenceInfoFromPB(info *clientpb.PresenceInfo) PresenceInfo {
+// presenceInfoFromPB converts a protocol PresenceInfo to the SDK type. The
+// data map is copied, so the SDK type never aliases the wire message.
+func presenceInfoFromPB(info *sharedpb.PresenceInfo) PresenceInfo {
 	if info == nil {
 		return PresenceInfo{}
+	}
+	var data map[string]string
+	if raw := info.GetData(); raw != nil {
+		data = make(map[string]string, len(raw))
+		for k, v := range raw {
+			data[k] = v
+		}
 	}
 	return PresenceInfo{
 		SessionID:   info.GetSessionId(),
 		UserID:      info.GetUserId(),
 		ClientID:    info.GetClientId(),
 		ConnectedAt: info.GetConnectedAt(),
+		Data:        data,
 	}
 }
 

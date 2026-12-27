@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	clientpb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2"
+	sharedv2 "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/shared/v2"
 )
 
 // TestOccupancy_GenZeroOrNilEventDropped pins B2 §4/§5.2: gen==0 and nil
@@ -23,10 +24,10 @@ func TestOccupancy_GenZeroOrNilEventDropped(t *testing.T) {
 	transport.messages = nil
 
 	for _, evt := range []OccupancyEvent{
-		{Gen: 0, Event: &clientpb.PresenceEvent{Action: "join", Info: &clientpb.PresenceInfo{SessionId: "s"}}},
+		{Gen: 0, Event: &clientpb.PresenceEvent{Action: PresenceActionJoin, Info: &sharedv2.PresenceInfo{SessionId: "s"}}},
 		{Gen: 1, Event: nil},
 		{Gen: 0, Event: nil},
-		{Gen: 1, Event: &clientpb.PresenceEvent{Action: "join", Info: &clientpb.PresenceInfo{SessionId: ""}}},
+		{Gen: 1, Event: &clientpb.PresenceEvent{Action: PresenceActionJoin, Info: &sharedv2.PresenceInfo{SessionId: ""}}},
 	} {
 		require.NoError(t, node.onOccupancy(ch, evt),
 			"an invalid or session-less occupancy must be dropped, never delivered")
@@ -47,8 +48,8 @@ func TestOccupancy_ErrLateOccupancyIsASentinel(t *testing.T) {
 	require.NoError(t, node.AddClient(subject))
 
 	base := OccupancyEvent{
-		Event: &clientpb.PresenceEvent{Channel: ch, Action: "join",
-			Info: &clientpb.PresenceInfo{SessionId: "sess-late"}},
+		Event: &clientpb.PresenceEvent{Channel: ch, Action: PresenceActionJoin,
+			Info: &sharedv2.PresenceInfo{SessionId: "sess-late"}},
 	}
 	require.NoError(t, node.onOccupancy(ch, OccupancyEvent{Event: base.Event, Gen: 11}))
 	err := node.onOccupancy(ch, OccupancyEvent{Event: base.Event, Gen: 10})
@@ -69,8 +70,8 @@ func TestOccupancy_LateEventCountsGenDiscard(t *testing.T) {
 	require.NoError(t, node.AddClient(subject))
 
 	base := OccupancyEvent{
-		Event: &clientpb.PresenceEvent{Channel: ch, Action: "join",
-			Info: &clientpb.PresenceInfo{SessionId: "sess-late"}},
+		Event: &clientpb.PresenceEvent{Channel: ch, Action: PresenceActionJoin,
+			Info: &sharedv2.PresenceInfo{SessionId: "sess-late"}},
 	}
 	require.NoError(t, node.onOccupancy(ch, OccupancyEvent{Event: base.Event, Gen: 11}))
 	require.Equal(t, float64(0), testutil.ToFloat64(metrics.OccupancyGenDiscards))
@@ -90,8 +91,8 @@ func TestOccupancy_RemoteSubjectIsAppliedWithoutDedup(t *testing.T) {
 
 	const ch = "remote.subject.ch"
 	base := OccupancyEvent{
-		Event: &clientpb.PresenceEvent{Channel: ch, Action: "join",
-			Info: &clientpb.PresenceInfo{SessionId: "sess-elsewhere"}},
+		Event: &clientpb.PresenceEvent{Channel: ch, Action: PresenceActionJoin,
+			Info: &sharedv2.PresenceInfo{SessionId: "sess-elsewhere"}},
 	}
 	require.NoError(t, node.onOccupancy(ch, OccupancyEvent{Event: base.Event, Gen: 11}))
 	require.NoError(t, node.onOccupancy(ch, OccupancyEvent{Event: base.Event, Gen: 10}),
@@ -111,8 +112,8 @@ func TestOccupancy_UnsubscribeClearsSessionGenEntry(t *testing.T) {
 	require.NoError(t, node.AddClient(subject))
 
 	base := OccupancyEvent{
-		Event: &clientpb.PresenceEvent{Channel: ch, Action: "join",
-			Info: &clientpb.PresenceInfo{SessionId: "sess-untrack"}},
+		Event: &clientpb.PresenceEvent{Channel: ch, Action: PresenceActionJoin,
+			Info: &sharedv2.PresenceInfo{SessionId: "sess-untrack"}},
 	}
 	require.NoError(t, node.onOccupancy(ch, OccupancyEvent{Event: base.Event, Gen: 11}))
 	require.ErrorIs(t, node.onOccupancy(ch, OccupancyEvent{Event: base.Event, Gen: 10}), ErrLateOccupancy)
@@ -142,8 +143,8 @@ func TestOccupancy_CloseClearsSessionGenTable(t *testing.T) {
 
 	evtFor := func(ch string, gen uint64) OccupancyEvent {
 		return OccupancyEvent{
-			Event: &clientpb.PresenceEvent{Channel: ch, Action: "join",
-				Info: &clientpb.PresenceInfo{SessionId: "sess-closegen"}},
+			Event: &clientpb.PresenceEvent{Channel: ch, Action: PresenceActionJoin,
+				Info: &sharedv2.PresenceInfo{SessionId: "sess-closegen"}},
 			Gen: gen,
 		}
 	}

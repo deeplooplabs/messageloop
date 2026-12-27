@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -35,6 +36,19 @@ func NewAPIServiceHandler(node runtime.ServerAPIRuntime) serverv2.APIServiceServ
 // verified identity and the request holds only in-scope targets — the
 // handlers below are scope-free.
 
+// TargetResult failure codes (PRR-07 per-target results). The shared.v2
+// Error.code table is the single well-known set, so the mappings reuse it:
+// BAD_REQUEST for request data that cannot be used (payload encode failure)
+// or a target reference that does not resolve (session not found / erased),
+// PERMISSION_DENIED for ACL refusals, NAMESPACE_MISMATCH for a scoped
+// identity naming a channel outside its namespace scope, POLICY_DENIED for a
+// channel policy refusing add_history, and INTERNAL_ERROR for broker or
+// delivery failures on otherwise valid targets. Error messages are fixed
+// text (D8): the raw error stays in the server log.
+func publishTargetError(code, typ, message string) *sharedv2.Error {
+	return &sharedv2.Error{Code: code, Type: typ, Message: message}
+}
+
 func (h *apiServiceHandler) Publish(ctx context.Context, req *serverv2.PublishRequest) (*serverv2.PublishResponse, error) {
 	scope, err := h.scopePublish(ctx, req)
 	if err != nil {
@@ -58,85 +72,144 @@ func (h *apiServiceHandler) Publish(ctx context.Context, req *serverv2.PublishRe
 		}
 	}
 
-	// PublishResponse has no per-publication result fields, so failures are
-	// reported with partial-success semantics: every failure is logged, and
-	// when all publications fail the RPC returns an error. The scope layer's
-	// erasures join the counters up front: erased sessions behave exactly
-	// like not-found sessions (attempted, skipped), removed channels like
-	// failed deliveries.
+	// PRR-07 (P0-8): the response carries one PublicationResult per request
+	// publication (in order) and one TargetResult per attempted target, so
+	// partial failure is visible per target. The RPC itself fails only when
+	// the request is invalid (scope/argument validation above) — an
+	// all-targets-failed publication is reported through results, not by
+	// failing the call.
 	principal := identityFromScope(ctx).Principal()
-	attempted := scope.erasedSessions + scope.removedChannels
-	failed := scope.removedChannels
-	for _, pub := range req.Publications {
+	response := &serverv2.PublishResponse{
+		Results: make([]*serverv2.PublicationResult, 0, len(req.Publications)),
+	}
+	for i, pub := range req.Publications {
+		result := &serverv2.PublicationResult{Id: pub.GetId()}
+
+		// Scope erasures report first, in original list order: removed
+		// channels count as failed deliveries, erased sessions take the
+		// not-found shape exactly like an unknown session (design §2.4
+		// matrix).
+		for _, channel := range scope.removedChannelNames(i) {
+			result.Targets = append(result.Targets, &serverv2.TargetResult{
+				Target: &serverv2.TargetResult_Channel{Channel: channel},
+				Error:  publishTargetError("NAMESPACE_MISMATCH", "acl_error", "channel is outside the caller's namespace scope"),
+			})
+		}
+		for _, sessionID := range scope.erasedSessionIDs(i) {
+			result.Targets = append(result.Targets, &serverv2.TargetResult{
+				Target: &serverv2.TargetResult_SessionId{SessionId: sessionID},
+				Error:  publishTargetError("BAD_REQUEST", "request_error", "session not found"),
+			})
+		}
+
 		// Extract data from Payload, preserving the original oneof variant.
 		brokerPub, err := stream.PublicationFromPayloadV2(pub.Id, pub.GetMetadata().GetEntries(), pub.GetPayload())
 		if err != nil {
 			log.ErrorContext(ctx, "failed to marshal JSON payload", err, "publication_id", pub.Id)
-			attempted++
-			failed++
+			// The publication's data cannot be encoded, so nothing can be
+			// attempted: every named target reports the same request-data
+			// failure (user fan-out is skipped — no expansion side effects
+			// for an unencodable publication).
+			dest := pub.GetDestination()
+			for _, sessionID := range dest.GetSessions() {
+				result.Targets = append(result.Targets, &serverv2.TargetResult{
+					Target: &serverv2.TargetResult_SessionId{SessionId: sessionID},
+					Error:  publishTargetError("BAD_REQUEST", "request_error", "invalid payload"),
+				})
+			}
+			for _, channel := range dest.GetChannels() {
+				result.Targets = append(result.Targets, &serverv2.TargetResult{
+					Target: &serverv2.TargetResult_Channel{Channel: channel},
+					Error:  publishTargetError("BAD_REQUEST", "request_error", "invalid payload"),
+				})
+			}
+			response.Results = append(response.Results, result)
 			continue
 		}
 
 		// Get destination: sessions, channels, and users may be combined;
-		// a destination with only users is valid.
+		// a destination with only users is valid. An empty destination
+		// attempts nothing: the result row carries the echoed id and no
+		// targets.
 		dest := pub.GetDestination()
 		if dest == nil || (len(dest.Sessions) == 0 && len(dest.Channels) == 0 && len(dest.Users) == 0) {
 			log.WarnContext(ctx, "publication has no destination", "publication_id", pub.Id)
-			attempted++
-			failed++
+			response.Results = append(response.Results, result)
 			continue
 		}
 
 		// Session-based publication: explicit sessions unioned (deduplicated)
 		// with every user's expanded sessions.
 		for _, sessionID := range h.unionSessions(ctx, dest.Sessions, dest.Users, dest.GetNamespace(), "publish") {
-			attempted++
 			// The Server API wire payload is already shared.v2 — the same shape
 			// the client.v2 session consumes, so it passes through directly.
+			// PRR-07 (P1-8): direct deliveries carry the publication metadata;
+			// channel stays empty (session-directed messages have no channel
+			// position — the two Message shapes are a documented difference).
+			// PRR-10: direct deliveries carry the server-stamped publish_time;
+			// client_info stays empty (the caller is an API key/admin, not a
+			// client session).
 			msg := &clientpb.Message{
-				Channel: "", // Session-based, no channel
-				Id:      pub.Id,
-				Payload: pub.Payload,
+				Channel:     "", // Session-based, no channel
+				Id:          pub.Id,
+				Payload:     pub.Payload,
+				PublishTime: time.Now().UnixMilli(),
+				Metadata:    pub.GetMetadata(),
 			}
 
-			ok, err := h.node.PublishToSession(ctx, sessionID, msg)
-			if err != nil {
-				log.ErrorContext(ctx, "failed to send to session", err, "session_id", sessionID)
-				failed++
-			} else if !ok {
-				log.DebugContext(ctx, "session not found, skipping", "session_id", sessionID)
+			row := &serverv2.TargetResult{
+				Target: &serverv2.TargetResult_SessionId{SessionId: sessionID},
 			}
+			ok, err := h.node.PublishToSession(ctx, sessionID, msg)
+			switch {
+			case err != nil:
+				log.ErrorContext(ctx, "failed to send to session", err, "session_id", sessionID)
+				row.Error = publishTargetError("INTERNAL_ERROR", "server_error", "delivery failed")
+			case !ok:
+				log.DebugContext(ctx, "session not found, skipping", "session_id", sessionID)
+				row.Error = publishTargetError("BAD_REQUEST", "request_error", "session not found")
+			}
+			result.Targets = append(result.Targets, row)
 		}
 
 		// Channel-based publication. add_history/policy routing is the
 		// Node contract (PublishForAPI): history-enabled channels write
-		// history, the rest go transient, and add_history onto a
-		// history-disabled channel is ErrAddHistoryDenied — nothing is
-		// published and the attempt counts as failed.
+		// history and report their offset, the rest go transient (success
+		// without a position), and add_history onto a history-disabled
+		// channel is ErrAddHistoryDenied — nothing is published and the
+		// target reports the policy refusal.
 		opts := pub.GetOptions()
 		addHistory := opts != nil && opts.AddHistory
 		for _, channel := range dest.Channels {
-			attempted++
+			row := &serverv2.TargetResult{
+				Target: &serverv2.TargetResult_Channel{Channel: channel},
+			}
 			if !h.node.APICanPublish(principal, channel) {
 				log.WarnContext(ctx, "server API publish denied by ACL rule", "channel", channel)
-				failed++
+				row.Error = publishTargetError("PERMISSION_DENIED", "acl_error", "publish denied by ACL rule")
+				result.Targets = append(result.Targets, row)
 				continue
 			}
-			if err := h.node.PublishForAPI(channel, brokerPub, addHistory); err != nil {
-				if errors.Is(err, runtime.ErrAddHistoryDenied) {
-					log.WarnContext(ctx, "server API add_history denied by channel policy", "channel", channel)
-				} else {
-					log.ErrorContext(ctx, "failed to publish to channel", err, "channel", channel)
-				}
-				failed++
+			offset, err := h.node.PublishForAPI(channel, brokerPub, addHistory)
+			switch {
+			case errors.Is(err, runtime.ErrAddHistoryDenied):
+				log.WarnContext(ctx, "server API add_history denied by channel policy", "channel", channel)
+				row.Error = publishTargetError("POLICY_DENIED", "policy_error", "add_history denied by channel policy")
+			case err != nil:
+				log.ErrorContext(ctx, "failed to publish to channel", err, "channel", channel)
+				row.Error = publishTargetError("INTERNAL_ERROR", "server_error", "publish failed")
+			case offset > 0:
+				// The publication entered channel history: report its
+				// position (P0-8). Transient publications succeed without
+				// one — no offset exists.
+				pos := offset
+				row.Position = &sharedv2.Position{StreamEpoch: h.node.StreamEpoch(), Offset: &pos}
 			}
+			result.Targets = append(result.Targets, row)
 		}
+		response.Results = append(response.Results, result)
 	}
-
-	if attempted > 0 && failed == attempted {
-		return nil, status.Errorf(codes.Internal, "all %d delivery attempt(s) failed", failed)
-	}
-	return &serverv2.PublishResponse{}, nil
+	return response, nil
 }
 
 func (h *apiServiceHandler) Survey(ctx context.Context, req *serverv2.SurveyRequest) (*serverv2.SurveyResponse, error) {
@@ -158,7 +231,10 @@ func (h *apiServiceHandler) Survey(ctx context.Context, req *serverv2.SurveyRequ
 		}
 		total, err := h.node.CountMatchingSubscribers(ctx, req.Channel)
 		if err != nil {
-			return nil, err
+			// D8: the raw broker/cluster error stays in the server log; the
+			// RPC maps to a status code with a fixed message.
+			log.WarnContext(ctx, "survey subscriber count failed", "channel", req.Channel, "request_id", req.RequestId, "error", err)
+			return nil, status.Error(codes.Internal, "survey subscriber count failed")
 		}
 		if limit := h.node.ChannelPolicy(req.Channel).MaxSurveySubscribers; limit > 0 && total > limit {
 			return nil, status.Error(codes.ResourceExhausted, "survey refused: too many subscribers")
@@ -172,18 +248,25 @@ func (h *apiServiceHandler) Survey(ctx context.Context, req *serverv2.SurveyRequ
 	timeout := survey.ClampTimeout(h.node.ChannelPolicy(req.Channel).MaxSurveyTimeout, int64(req.TimeoutMs))
 	payload, err := payloadBytes(req.Payload)
 	if err != nil {
-		return nil, err
+		log.WarnContext(ctx, "invalid survey payload", "channel", req.Channel, "request_id", req.RequestId, "error", err)
+		return nil, status.Error(codes.InvalidArgument, "invalid payload")
 	}
-	results, err := h.node.Survey(ctx, req.Channel, payload, timeout)
+	outcome, err := h.node.Survey(ctx, req.Channel, payload, timeout)
 	if err != nil {
-		return nil, err
+		log.WarnContext(ctx, "survey execution failed", "channel", req.Channel, "request_id", req.RequestId, "error", err)
+		return nil, status.Error(codes.Internal, "survey execution failed")
 	}
 
+	// PRR-07 (P1-15): asked reports how many sessions actually received the
+	// survey request (local sends + every reachable cluster node's); nodes
+	// whose survey failed contribute 0 and keep their empty-session_id
+	// failure rows below.
 	response := &serverv2.SurveyResponse{
 		RequestId: req.RequestId,
-		Results:   make([]*serverv2.SurveyResult, 0, len(results)),
+		Results:   make([]*serverv2.SurveyResult, 0, len(outcome.Results)),
+		Asked:     int32(outcome.Asked),
 	}
-	for _, result := range results {
+	for _, result := range outcome.Results {
 		item := &serverv2.SurveyResult{SessionId: result.SessionID}
 		if len(result.Payload) > 0 {
 			item.Payload = &sharedv2.Payload{Data: &sharedv2.Payload_Binary{Binary: result.Payload}}
@@ -212,6 +295,14 @@ func (h *apiServiceHandler) Disconnect(ctx context.Context, req *serverv2.Discon
 		return nil, err
 	}
 	log.InfoContext(ctx, "server side API Disconnect", "sessions", req.Sessions, "users", req.Users, "code", req.Code, "reason", req.Reason)
+
+	// PRR-07 (P1-16): the disconnect code is validated before delivery.
+	// Valid values: 0 (unspecified), 3000 (normal closure), 3500-3516 —
+	// WebSocket close frames carry the code in 16 bits and the wire table
+	// ends at 3516. The fixed message never echoes the rejected value.
+	if code := req.GetCode(); code != 0 && code != 3000 && (code < 3500 || code > 3516) {
+		return nil, status.Error(codes.InvalidArgument, "disconnect code must be unspecified (0), 3000, or within 3500-3516")
+	}
 
 	for _, userID := range req.Users {
 		if userID == "" {
@@ -398,12 +489,13 @@ func (h *apiServiceHandler) GetPresence(ctx context.Context, req *serverv2.GetPr
 
 	presenceMap, err := h.node.Presence(ctx, req.Channel)
 	if err != nil {
-		return nil, err
+		log.WarnContext(ctx, "presence query failed", "channel", req.Channel, "error", err)
+		return nil, status.Error(codes.Internal, "presence query failed")
 	}
 
-	clients := make(map[string]*serverv2.PresenceInfo, len(presenceMap))
+	clients := make(map[string]*sharedv2.PresenceInfo, len(presenceMap))
 	for id, info := range presenceMap {
-		clients[id] = &serverv2.PresenceInfo{
+		clients[id] = &sharedv2.PresenceInfo{
 			// SessionId falls back to the legacy client_id key so old
 			// Redis records without the new field still report it.
 			SessionId: firstNonEmpty(info.SessionID, info.ClientID),
@@ -412,12 +504,22 @@ func (h *apiServiceHandler) GetPresence(ctx context.Context, req *serverv2.GetPr
 			// session ID (D6 semantic fix).
 			ClientId:    info.ConnectClientID,
 			ConnectedAt: info.ConnectedAt,
+			// Data is the member's self-reported custom state (PRR-09);
+			// records that never set it carry none.
+			Data: info.Data,
 		}
 	}
 
+	// Occupancy is the channel's total occupancy before any truncation: the
+	// truncated-away clients still count (PRR-07, P1-14 — same shape as the
+	// client snapshot).
+	occupancy := int32(len(clients))
+	truncated := false
+
 	// Without presence.large_snapshot the Server API snapshot is truncated to the
 	// channel policy cap like the client path; with the bit it stays full
-	// (PR-KA-A4 §7). The bit follows the caller's identity.
+	// (PR-KA-A4 §7). The bit follows the caller's identity. Truncation is
+	// reported truthfully through truncated.
 	if id.Caps&authz.CapPresenceLargeSnapshot == 0 {
 		limit := h.node.PresenceSnapshotLimit(req.Channel)
 		if len(clients) > limit {
@@ -429,10 +531,11 @@ func (h *apiServiceHandler) GetPresence(ctx context.Context, req *serverv2.GetPr
 			for _, id := range keys[limit:] {
 				delete(clients, id)
 			}
+			truncated = true
 		}
 	}
 
-	return &serverv2.GetPresenceResponse{Clients: clients}, nil
+	return &serverv2.GetPresenceResponse{Clients: clients, Occupancy: occupancy, Truncated: truncated}, nil
 }
 
 func firstNonEmpty(values ...string) string {
@@ -449,7 +552,7 @@ func (h *apiServiceHandler) GetHistory(ctx context.Context, req *serverv2.GetHis
 		return nil, err
 	}
 	id := identityFromScope(ctx)
-	log.InfoContext(ctx, "server side API GetHistory", "channel", req.Channel, "since", req.Since, "limit", req.Limit)
+	log.InfoContext(ctx, "server side API GetHistory", "channel", req.Channel, "since", req.Since, "limit", req.Limit, "latest", req.GetLatest())
 
 	// The channel must allow Recover for the caller's principal (history.read
 	// is already enforced by the scope layer's capability table): deny_all
@@ -458,26 +561,38 @@ func (h *apiServiceHandler) GetHistory(ctx context.Context, req *serverv2.GetHis
 		return nil, status.Error(codes.PermissionDenied, "history denied by ACL rule")
 	}
 
-	// since is the resume position: nil reads from the head (within limit);
-	// an offset-only position resumes from that offset. A non-empty
-	// stream_epoch must match the broker's current epoch — a mismatch means
-	// the caller's cursor belongs to a previous log generation.
-	var sinceOffset uint64
-	if since := req.Since; since != nil {
-		if epoch := since.GetStreamEpoch(); epoch != "" {
-			if current := h.node.StreamEpoch(); current != epoch {
-				return nil, status.Error(codes.FailedPrecondition, "stream epoch mismatch: history belongs to a previous log generation")
+	// PRR-07 §2.2 read modes: latest ignores since entirely (the retained
+	// tail window is served as-is, so there is no cursor to epoch-validate);
+	// since mode is the resume read below.
+	var page *stream.HistoryPage
+	var err error
+	if req.GetLatest() {
+		page, err = h.node.Broker().HistoryLatest(req.Channel, int(req.GetLimit()))
+	} else {
+		// since is the resume position: nil reads from the head (within limit);
+		// an offset-only position resumes from that offset. A non-empty
+		// stream_epoch must match the broker's current epoch — a mismatch means
+		// the caller's cursor belongs to a previous log generation.
+		var sinceOffset uint64
+		if since := req.Since; since != nil {
+			if epoch := since.GetStreamEpoch(); epoch != "" {
+				if current := h.node.StreamEpoch(); current != epoch {
+					return nil, status.Error(codes.FailedPrecondition, "stream epoch mismatch: history belongs to a previous log generation")
+				}
 			}
+			sinceOffset = since.GetOffset()
 		}
-		sinceOffset = since.GetOffset()
+		page, err = h.node.Broker().History(req.Channel, sinceOffset, int(req.GetLimit()))
 	}
-
-	page, err := h.node.Broker().History(req.Channel, sinceOffset, int(req.Limit))
 	if err != nil {
-		return nil, err
+		log.WarnContext(ctx, "history read failed", "channel", req.Channel, "error", err)
+		return nil, status.Error(codes.Internal, "history read failed")
 	}
 	pubs := page.Pubs()
 
+	// HistoryPublication has no id field: Publication.id is the caller's
+	// correlation key, echoed in PublicationResult — it never enters the
+	// history read surface (D14).
 	result := make([]*serverv2.HistoryPublication, 0, len(pubs))
 	for _, pub := range pubs {
 		var metadata *sharedv2.Metadata
@@ -488,12 +603,39 @@ func (h *apiServiceHandler) GetHistory(ctx context.Context, req *serverv2.GetHis
 			Position: &sharedv2.Position{StreamEpoch: pub.Epoch, Offset: &pub.Offset},
 			Payload:  pub.PayloadProtoV2(),
 			Time:     pub.Time,
-			Id:       pub.Id,
 			Metadata: metadata,
 		})
 	}
 
-	return &serverv2.GetHistoryResponse{Publications: result}, nil
+	resp := &serverv2.GetHistoryResponse{
+		Publications: result,
+		HasMore:      page.HasMore,
+		Gap:          page.Gap,
+		GapReason:    gapReasonProto(page.GapReason),
+	}
+	if !req.GetLatest() {
+		// since mode always carries the exact next cursor: the last returned
+		// offset + 1, or the requested offset for an empty page (PRR-07
+		// §2.2). latest mode leaves it unset — to keep reading forward from
+		// a latest page, pass its oldest publication's offset + 1 as since.
+		next := page.NextSince
+		resp.NextSince = &sharedv2.Position{StreamEpoch: h.node.StreamEpoch(), Offset: &next}
+	}
+	return resp, nil
+}
+
+// gapReasonProto maps the internal HistoryGapReason to the shared.v2
+// GapReason for the GetHistory gap fields (same table as the recover path).
+func gapReasonProto(reason stream.HistoryGapReason) sharedv2.GapReason {
+	switch reason {
+	case stream.HistoryGapHeadTrimmed:
+		return sharedv2.GapReason_GAP_REASON_HEAD_TRIMMED
+	case stream.HistoryGapEmptyExpired:
+		return sharedv2.GapReason_GAP_REASON_EMPTY_EXPIRED
+	case stream.HistoryGapMiddle:
+		return sharedv2.GapReason_GAP_REASON_MIDDLE
+	}
+	return sharedv2.GapReason_GAP_REASON_NONE
 }
 
 func (h *apiServiceHandler) GetChannels(ctx context.Context, req *serverv2.GetChannelsRequest) (*serverv2.GetChannelsResponse, error) {
@@ -505,7 +647,10 @@ func (h *apiServiceHandler) GetChannels(ctx context.Context, req *serverv2.GetCh
 
 	activeChannels, err := h.node.Channels(ctx)
 	if err != nil {
-		return nil, err
+		// D8: the raw error stays in the server log; the RPC maps to a fixed
+		// status message (PRR-07: the last bare-error leak on this plane).
+		log.WarnContext(ctx, "channel listing failed", "error", err)
+		return nil, status.Error(codes.Internal, "channel listing failed")
 	}
 	// Scoped identities only see channels inside their namespace scope;
 	// channels that do not parse under the ns:topic grammar are hidden from

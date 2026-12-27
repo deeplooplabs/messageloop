@@ -54,7 +54,6 @@ func TestValidateChannel(t *testing.T) {
 	for _, ch := range []string{
 		"acme:chat",
 		"acme:chat.room1",
-		"acme:chat.room1/__presence", // "/" inside a segment stays legal
 		"acme:*",
 		"acme:im.*",
 		"acme:im.**",
@@ -63,16 +62,17 @@ func TestValidateChannel(t *testing.T) {
 		assert.NoError(ValidateChannel(ch), ch)
 	}
 	for _, ch := range []string{
-		"",                // empty
-		"chat",            // no namespace
-		"acme:",           // empty topic part
-		":chat",           // empty namespace
-		"a:b:c",           // more than one delimiter
-		"ACME:chat",       // bad namespace charset
-		"-acme:chat",      // leading dash
-		"a-:chat",         // trailing dash
-		"acme:chat..room", // empty segment
-		"acme:chat.**.x",  // "**" outside the final segment
+		"",                  // empty
+		"chat",              // no namespace
+		"acme:",             // empty topic part
+		":chat",             // empty namespace
+		"a:b:c",             // more than one delimiter
+		"ACME:chat",         // bad namespace charset
+		"-acme:chat",        // leading dash
+		"a-:chat",           // trailing dash
+		"acme:chat..room",   // empty segment
+		"acme:chat.**.x",    // "**" outside the final segment
+		"acme:chat.room1/x", // "/" is not a segment character (PRR-05; the retired legacy presence companion used this shape)
 	} {
 		assert.Error(ValidateChannel(ch), ch)
 	}

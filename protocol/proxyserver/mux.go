@@ -22,11 +22,14 @@ type muxRoute struct {
 }
 
 // RPCMux routes forwarded RPC requests to handlers by (channel, method) glob
-// patterns, mirroring the routing semantics of the MessageLoop server-side
-// proxy router: patterns are gobwas/glob, routes are evaluated in
-// registration order and the first match wins. An empty pattern is rejected
-// at Handle time; use "*" (or a concrete prefix pattern like "chat.room*")
-// to cover channels.
+// patterns. Patterns are gobwas/glob; routes are evaluated in registration
+// order and the first match wins. This intentionally differs from the
+// MessageLoop server-side proxy router, which resolves competing matches to
+// the MOST SPECIFIC route (fewest wildcards, P1-15): inside a proxy backend
+// the mux dispatch is the backend's own concern, and first-match keeps the
+// implementation simple — register concrete routes before broad fallbacks.
+// An empty pattern is rejected at Handle time; use "*" (or a concrete prefix
+// pattern like "chat.room*") to cover channels.
 //
 // RPCMux is safe for concurrent use: Handle may be called while requests are
 // in flight (new routes are visible to subsequent requests).

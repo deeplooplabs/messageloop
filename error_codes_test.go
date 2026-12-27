@@ -18,13 +18,15 @@ import (
 // same change. Cluster command-bus codes and SDK-side codes are internal
 // protocols and stay out of this table.
 var productionErrorCodes = []string{
-	// authentication/version (client.go handleConnect)
+	// authentication/version (client.go handleConnect, namespace.go)
 	"AUTH_REQUIRED",
 	"AUTH_ERROR",
+	"NAMESPACE_REQUIRED",
 	"VERSION_UNSUPPORTED",
-	// request/permission (client.go)
+	// request/permission (client.go, namespace.go)
 	"BAD_REQUEST",
 	"PERMISSION_DENIED",
+	"NAMESPACE_MISMATCH",
 	"POLICY_DENIED",
 	"PATTERN_NOT_ROUTABLE",
 	"RATE_LIMITED",

@@ -2,7 +2,11 @@
 // @generated from file messageloop/shared/v2/errors.proto (package messageloop.shared.v2, syntax proto3)
 /* eslint-disable */
 
-// buf:lint:ignore PACKAGE_DIRECTORY_MATCH
+// MessageLoop error envelope v2
+//
+// The Error envelope carried in every server-to-client failure response: a
+// string code from the well-known table, a coarse failure type, a
+// human-readable message, and optional structured metadata.
 
 import type { GenFile, GenMessage } from "@bufbuild/protobuf/codegenv2";
 import { fileDesc, messageDesc } from "@bufbuild/protobuf/codegenv2";
@@ -26,12 +30,17 @@ export type Error = Message<"messageloop.shared.v2.Error"> & {
    *
    *   authentication/version:
    *     AUTH_REQUIRED (auth_error), AUTH_ERROR (auth_error),
+   *     NAMESPACE_REQUIRED (auth_error: no namespace resolved at connect),
    *     VERSION_UNSUPPORTED (version_error)
    *   request/permission:
    *     BAD_REQUEST (client_error for undecodable frames, request_error for
    *     invalid requests), PERMISSION_DENIED (acl_error),
-   *     POLICY_DENIED (policy_error), PATTERN_NOT_ROUTABLE (request_error),
-   *     RATE_LIMITED (rate_limit)
+   *     NAMESPACE_MISMATCH (acl_error: channel outside the session
+   *     namespace), POLICY_DENIED (policy_error: emitted only when a
+   *     presence query is denied by channel policy),
+   *     PATTERN_NOT_ROUTABLE (request_error),
+   *     RATE_LIMITED (rate_limit: publish rate exceeded, a survey already
+   *     in flight for the session, or survey rate exceeded)
    *   proxy/RPC:
    *     NO_PROXY (request_error), PROXY_ERROR (proxy_error),
    *     RPC_TIMEOUT (timeout)

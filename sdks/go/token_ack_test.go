@@ -40,8 +40,9 @@ func TestClientSubscribeWithToken(t *testing.T) {
 		t.Fatal("plain Subscribe carried a token")
 	}
 
-	// Unsubscribe must read the token back like it reads back the ephemeral
-	// flag. Record the subscription state first (the server echoes it in the
+	// Unsubscribe is a bare channel list on the wire: unlike Subscribe it
+	// carries no token or ephemeral flag (the stored subscription decides).
+	// Record the subscription state first (the server echoes it in the
 	// SubscribeAck).
 	c.handleSubscribeAck(&clientpb.SubscribeAck{
 		Subscriptions: []*clientpb.Subscription{
@@ -53,14 +54,8 @@ func TestClientSubscribeWithToken(t *testing.T) {
 	if un == nil {
 		t.Fatal("no Unsubscribe message sent")
 	}
-	if len(un.GetSubscriptions()) != 1 {
-		t.Fatalf("unsubscribe subscriptions = %v, want 1 entry", un.GetSubscriptions())
-	}
-	if un.GetSubscriptions()[0].GetToken() != "sub-token-1" {
-		t.Fatalf("unsubscribe token = %q, want sub-token-1", un.GetSubscriptions()[0].GetToken())
-	}
-	if !un.GetSubscriptions()[0].GetEphemeral() {
-		t.Fatal("unsubscribe lost the ephemeral read-back")
+	if len(un.GetChannels()) != 1 || un.GetChannels()[0] != "secure.ch" {
+		t.Fatalf("unsubscribe channels = %v, want [secure.ch]", un.GetChannels())
 	}
 }
 

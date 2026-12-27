@@ -145,6 +145,10 @@ type Runtime interface {
 	PresenceJoin(ctx context.Context, ch string, c *Session)
 	PresenceLeave(ctx context.Context, ch, sessionID, userID string, ephemeral bool)
 	PresenceSnapshot(ctx context.Context, ch string) *clientpb.PresenceSnapshot
+	// PresenceUpdate replaces the session's own presence data on ch (PRR-09):
+	// the store record is overwritten whole and the UPDATE occupancy event is
+	// emitted with a fresh gen. An error means the data did not change.
+	PresenceUpdate(ctx context.Context, ch string, c *Session, data map[string]string) error
 
 	// survey 编排
 	Survey(ctx context.Context, channel string, payload []byte, timeout time.Duration) ([]*survey.SurveyResult, error)

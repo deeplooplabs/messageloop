@@ -324,12 +324,20 @@ const DefaultAuthTimeout = 5 * time.Second
 const MaxAuthCacheTTL = 60 * time.Second
 
 // AuthenticateProxyRequest represents an authentication request to be proxied.
+// Headers and Query carry the HTTP handshake of the client connection when the
+// transport is HTTP-based (WebSocket); they are empty on gRPC, QUIC and KCP.
+// The auth result cache is NOT keyed by them — it stays keyed by sha256(token).
 type AuthenticateProxyRequest struct {
 	ClientID   string
 	Token      string
 	ClientType string
 	SessionID  string
 	RemoteAddr string
+	// Headers holds the handshake request headers in canonical key form;
+	// repeated headers take the first value. Nil on non-HTTP transports.
+	Headers map[string]string
+	// Query is the raw handshake query string without the leading '?'.
+	Query string
 }
 
 // ToProtoRequest converts an AuthenticateProxyRequest to the protobuf AuthenticateRequest.
@@ -340,6 +348,8 @@ func (r *AuthenticateProxyRequest) ToProtoRequest() *proxypb.AuthenticateRequest
 		ClientType: r.ClientType,
 		SessionId:  r.SessionID,
 		RemoteAddr: r.RemoteAddr,
+		Headers:    r.Headers,
+		Query:      r.Query,
 	}
 }
 
@@ -351,11 +361,7 @@ type AuthenticateProxyResponse struct {
 
 // UserInfo represents user information returned from authentication.
 type UserInfo struct {
-	ID         string
-	Username   string
-	Token      string
-	ClientType string
-	ClientID   string
+	ID string
 	// Namespace scopes the session to a multi-tenant namespace ("" = server
 	// static fallback).
 	Namespace string
@@ -369,12 +375,8 @@ func FromProtoAuthenticateResponse(resp *proxypb.AuthenticateResponse) *Authenti
 	userInfo := &UserInfo{}
 	if resp.UserInfo != nil {
 		userInfo = &UserInfo{
-			ID:         resp.UserInfo.Id,
-			Username:   resp.UserInfo.Username,
-			Token:      resp.UserInfo.Token,
-			ClientType: resp.UserInfo.ClientType,
-			ClientID:   resp.UserInfo.ClientId,
-			Namespace:  resp.UserInfo.Namespace,
+			ID:        resp.UserInfo.Id,
+			Namespace: resp.UserInfo.Namespace,
 		}
 	}
 	return &AuthenticateProxyResponse{
@@ -445,17 +447,43 @@ func FromProtoPublishAclResponse(resp *proxypb.PublishAclResponse) *PublishAclPr
 	return &PublishAclProxyResponse{Error: resp.Error}
 }
 
+// SessionIdentity is the explicit identity of the session a lifecycle hook
+// refers to. UserID carries only the authenticated user ID; UserID and
+// ClientID are empty on a hook for a connection that never completed
+// authentication (only OnDisconnected can be emitted for those).
+type SessionIdentity struct {
+	// SessionID is the server-issued session ID.
+	SessionID string
+	// UserID is the authenticated user ID.
+	UserID string
+	// ClientID is Connect.client_id (the device/end identifier).
+	ClientID string
+	// ClientType is Connect.client_type.
+	ClientType string
+	// Namespace is the session's bound multi-tenant namespace.
+	Namespace string
+}
+
+// toProto converts the identity to the protobuf SessionIdentity.
+func (i SessionIdentity) toProto() *proxypb.SessionIdentity {
+	return &proxypb.SessionIdentity{
+		SessionId:  i.SessionID,
+		UserId:     i.UserID,
+		ClientId:   i.ClientID,
+		ClientType: i.ClientType,
+		Namespace:  i.Namespace,
+	}
+}
+
 // OnConnectedProxyRequest represents a client connected notification to be proxied.
 type OnConnectedProxyRequest struct {
-	SessionID string
-	Username  string
+	Identity SessionIdentity
 }
 
 // ToProtoRequest converts an OnConnectedProxyRequest to the protobuf OnConnectedRequest.
 func (r *OnConnectedProxyRequest) ToProtoRequest() *proxypb.OnConnectedRequest {
 	return &proxypb.OnConnectedRequest{
-		SessionId: r.SessionID,
-		Username:  r.Username,
+		Identity: r.Identity.toProto(),
 	}
 }
 
@@ -474,17 +502,15 @@ func FromProtoOnConnectedResponse(resp *proxypb.OnConnectedResponse) *OnConnecte
 
 // OnSubscribedProxyRequest represents a client subscribed notification to be proxied.
 type OnSubscribedProxyRequest struct {
-	SessionID string
-	Channel   string
-	Username  string
+	Identity SessionIdentity
+	Channel  string
 }
 
 // ToProtoRequest converts an OnSubscribedProxyRequest to the protobuf OnSubscribedRequest.
 func (r *OnSubscribedProxyRequest) ToProtoRequest() *proxypb.OnSubscribedRequest {
 	return &proxypb.OnSubscribedRequest{
-		SessionId: r.SessionID,
-		Channel:   r.Channel,
-		Username:  r.Username,
+		Identity: r.Identity.toProto(),
+		Channel:  r.Channel,
 	}
 }
 
@@ -503,17 +529,15 @@ func FromProtoOnSubscribedResponse(resp *proxypb.OnSubscribedResponse) *OnSubscr
 
 // OnUnsubscribedProxyRequest represents a client unsubscribed notification to be proxied.
 type OnUnsubscribedProxyRequest struct {
-	SessionID string
-	Channel   string
-	Username  string
+	Identity SessionIdentity
+	Channel  string
 }
 
 // ToProtoRequest converts an OnUnsubscribedProxyRequest to the protobuf OnUnsubscribedRequest.
 func (r *OnUnsubscribedProxyRequest) ToProtoRequest() *proxypb.OnUnsubscribedRequest {
 	return &proxypb.OnUnsubscribedRequest{
-		SessionId: r.SessionID,
-		Channel:   r.Channel,
-		Username:  r.Username,
+		Identity: r.Identity.toProto(),
+		Channel:  r.Channel,
 	}
 }
 
@@ -530,17 +554,24 @@ func FromProtoOnUnsubscribedResponse(resp *proxypb.OnUnsubscribedResponse) *OnUn
 	return &OnUnsubscribedProxyResponse{}
 }
 
-// OnDisconnectedProxyRequest represents a client disconnected notification to be proxied.
+// OnDisconnectedProxyRequest represents a client disconnected notification to
+// be proxied. Code and Reason carry the Disconnect that closed the session;
+// they are populated for every close, including connections that never
+// completed authentication (their identity's UserID and ClientID are empty).
 type OnDisconnectedProxyRequest struct {
-	SessionID string
-	Username  string
+	Identity SessionIdentity
+	// Code is the disconnect code that closed the connection.
+	Code uint32
+	// Reason is the disconnect reason text.
+	Reason string
 }
 
 // ToProtoRequest converts an OnDisconnectedProxyRequest to the protobuf OnDisconnectedRequest.
 func (r *OnDisconnectedProxyRequest) ToProtoRequest() *proxypb.OnDisconnectedRequest {
 	return &proxypb.OnDisconnectedRequest{
-		SessionId: r.SessionID,
-		Username:  r.Username,
+		Identity: r.Identity.toProto(),
+		Code:     r.Code,
+		Reason:   r.Reason,
 	}
 }
 

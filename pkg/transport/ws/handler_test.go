@@ -121,10 +121,10 @@ func TestHandler_marshaler(t *testing.T) {
 	out := &clientpb.OutboundMessage{
 		Id: uuid.NewString(),
 		Envelope: &clientpb.OutboundMessage_Publication{
-			Publication: &clientpb.Publication{Messages: []*clientpb.Message{
+			Publication: &clientpb.MessageBatch{Messages: []*clientpb.Message{
 				{
 					Id:       uuid.NewString(),
-					Channel:  "/topic/test",
+					Channel:  "topic.test",
 					Position: &sharedv2.Position{},
 					Payload: &sharedv2.Payload{
 						Data: &sharedv2.Payload_Json{

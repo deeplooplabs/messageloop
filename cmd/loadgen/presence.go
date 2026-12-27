@@ -49,7 +49,7 @@ type presenceStats struct {
 	// server fanned the actor's own event back to it.
 	selfJoin   uint64
 	selfLeave  uint64
-	unknown    uint64 // action is neither "join" nor "leave"
+	unknown    uint64 // action is neither JOIN nor LEAVE (UPDATE counts here)
 	maxJoinsCh string
 	maxJoins   uint64
 }
@@ -71,14 +71,14 @@ func (p *presenceStats) Observe(ev messageloopgo.PresenceEvent, ownSession strin
 		p.perChannel[ev.Channel] = ch
 	}
 	switch ev.Action {
-	case "join":
+	case messageloopgo.PresenceActionJoin:
 		p.joins++
 		ch.joins++
 		if ch.joins > p.maxJoins {
 			p.maxJoins = ch.joins
 			p.maxJoinsCh = ev.Channel
 		}
-	case "leave":
+	case messageloopgo.PresenceActionLeave:
 		p.leaves++
 		ch.leaves++
 	default:
@@ -86,9 +86,9 @@ func (p *presenceStats) Observe(ev messageloopgo.PresenceEvent, ownSession strin
 	}
 	if ownSession != "" && ev.Info.SessionID == ownSession {
 		switch ev.Action {
-		case "join":
+		case messageloopgo.PresenceActionJoin:
 			p.selfJoin++
-		case "leave":
+		case messageloopgo.PresenceActionLeave:
 			p.selfLeave++
 		}
 	}

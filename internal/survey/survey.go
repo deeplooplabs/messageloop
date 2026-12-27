@@ -26,6 +26,10 @@ type Survey struct {
 	done       chan struct{}
 	closeOnce  sync.Once
 	mu         sync.Mutex
+	// asked counts the sessions that actually received the survey request
+	// (PRR-07: the Server API SurveyResponse.asked aggregate). A send that
+	// failed or timed out does not count — the session never saw the request.
+	asked int
 	// expected holds the session IDs the survey request was sent to. Only
 	// these sessions are allowed to respond; responses from other sessions
 	// are treated as forged and rejected by the node.
@@ -81,6 +85,22 @@ func (s *Survey) IsExpectedSession(sessionID string) bool {
 	defer s.mu.Unlock()
 	_, ok := s.expected[sessionID]
 	return ok
+}
+
+// AddAsked records that one more session actually received the survey
+// request (the send succeeded). Failed or timed-out sends never count.
+func (s *Survey) AddAsked() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.asked++
+}
+
+// Asked returns the number of sessions that actually received the survey
+// request on this node.
+func (s *Survey) Asked() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.asked
 }
 
 // AddResponse adds a client response to the survey.

@@ -94,7 +94,7 @@ func TestSDK_RecoverySinglePath(t *testing.T) {
 	// mid-replay: only the RecoverComplete position is authoritative.
 	c.handleMessage(&clientpb.OutboundMessage{
 		Envelope: &clientpb.OutboundMessage_Publication{
-			Publication: &clientpb.Publication{Messages: []*clientpb.Message{
+			Publication: &clientpb.MessageBatch{Messages: []*clientpb.Message{
 				{Id: "m1", Channel: "chat.recover", Replay: true, Position: Position("ep", 42), Payload: newTestTextPayload(t, "replayed")},
 			}},
 		},
@@ -133,7 +133,7 @@ func TestSDK_RecoverySinglePath(t *testing.T) {
 	// the cursor from Message.position.
 	c.handleMessage(&clientpb.OutboundMessage{
 		Envelope: &clientpb.OutboundMessage_Publication{
-			Publication: &clientpb.Publication{Messages: []*clientpb.Message{
+			Publication: &clientpb.MessageBatch{Messages: []*clientpb.Message{
 				{Id: "m2", Channel: "chat.recover", Position: Position("ep", 43), Payload: newTestTextPayload(t, "live")},
 			}},
 		},
@@ -172,8 +172,8 @@ func TestSDK_PresenceEvent(t *testing.T) {
 		Envelope: &clientpb.OutboundMessage_PresenceEvent{
 			PresenceEvent: &clientpb.PresenceEvent{
 				Channel: "room.x",
-				Action:  "join",
-				Info: &clientpb.PresenceInfo{
+				Action:  PresenceActionJoin,
+				Info: &sharedpb.PresenceInfo{
 					SessionId:   "s1",
 					UserId:      "u1",
 					ClientId:    "c1",
@@ -185,7 +185,7 @@ func TestSDK_PresenceEvent(t *testing.T) {
 
 	select {
 	case ev := <-got:
-		if ev.Channel != "room.x" || ev.Action != "join" {
+		if ev.Channel != "room.x" || ev.Action != PresenceActionJoin {
 			t.Fatalf("event = %+v, want channel room.x action join", ev)
 		}
 		if ev.Info.SessionID != "s1" || ev.Info.UserID != "u1" || ev.Info.ClientID != "c1" || ev.Info.ConnectedAt != 1234 {
@@ -211,12 +211,12 @@ func TestSDK_PresenceSnapshotPushedAfterConnected(t *testing.T) {
 	c.OnPresenceSnapshot(func(snap PresenceSnapshot) { got <- snap })
 
 	c.handleMessage(&clientpb.OutboundMessage{
-		Envelope: &clientpb.OutboundMessage_Presence{
-			Presence: &clientpb.PresenceSnapshot{
+		Envelope: &clientpb.OutboundMessage_PresenceSnapshot{
+			PresenceSnapshot: &clientpb.PresenceSnapshot{
 				Channel:   "room.x",
 				Occupancy: 3,
 				Truncated: true,
-				Clients: []*clientpb.PresenceInfo{
+				Clients: []*sharedpb.PresenceInfo{
 					{SessionId: "s1", UserId: "u1"},
 					{SessionId: "s2", UserId: "u2"},
 				},
@@ -282,7 +282,7 @@ func TestSDK_PresenceSnapshotOnSubscribeAck(t *testing.T) {
 		Presence: []*clientpb.PresenceSnapshot{{
 			Channel:   "room.x",
 			Occupancy: 2,
-			Clients:   []*clientpb.PresenceInfo{{SessionId: "s1", UserId: "u1"}},
+			Clients:   []*sharedpb.PresenceInfo{{SessionId: "s1", UserId: "u1"}},
 		}},
 	})
 
@@ -332,12 +332,12 @@ func TestSDK_PresenceQuery(t *testing.T) {
 
 	trans.push(&clientpb.OutboundMessage{
 		Id: sent.GetId(),
-		Envelope: &clientpb.OutboundMessage_Presence{
-			Presence: &clientpb.PresenceSnapshot{
+		Envelope: &clientpb.OutboundMessage_PresenceSnapshot{
+			PresenceSnapshot: &clientpb.PresenceSnapshot{
 				Channel:   "room.x",
 				Occupancy: 5,
 				Truncated: true,
-				Clients: []*clientpb.PresenceInfo{
+				Clients: []*sharedpb.PresenceInfo{
 					{SessionId: "s1", UserId: "u1", ClientId: "c1", ConnectedAt: 9},
 				},
 			},
@@ -742,9 +742,9 @@ func TestSDK_PresenceBatch(t *testing.T) {
 
 	batchEvents := func() []*clientpb.PresenceEvent {
 		return []*clientpb.PresenceEvent{
-			{Channel: "room.x", Action: "join", Info: &clientpb.PresenceInfo{SessionId: "s1", UserId: "u1", ClientId: "c1", ConnectedAt: 11}},
-			{Channel: "room.x", Action: "join", Info: &clientpb.PresenceInfo{SessionId: "s2", UserId: "u2"}},
-			{Channel: "room.x", Action: "leave", Info: &clientpb.PresenceInfo{SessionId: "s3"}},
+			{Channel: "room.x", Action: PresenceActionJoin, Info: &sharedpb.PresenceInfo{SessionId: "s1", UserId: "u1", ClientId: "c1", ConnectedAt: 11}},
+			{Channel: "room.x", Action: PresenceActionJoin, Info: &sharedpb.PresenceInfo{SessionId: "s2", UserId: "u2"}},
+			{Channel: "room.x", Action: PresenceActionLeave, Info: &sharedpb.PresenceInfo{SessionId: "s3"}},
 		}
 	}
 
@@ -760,11 +760,14 @@ func TestSDK_PresenceBatch(t *testing.T) {
 		Envelope: &clientpb.OutboundMessage_PresenceBatch{PresenceBatch: &clientpb.PresenceBatch{Events: batchEvents()[:1]}},
 	}, 0)
 
-	want := []struct{ session, action string }{
-		{"s1", "join"},
-		{"s2", "join"},
-		{"s3", "leave"},
-		{"s1", "join"},
+	want := []struct {
+		session string
+		action  PresenceAction
+	}{
+		{"s1", PresenceActionJoin},
+		{"s2", PresenceActionJoin},
+		{"s3", PresenceActionLeave},
+		{"s1", PresenceActionJoin},
 	}
 	var seen []PresenceEvent
 	for i, w := range want {
@@ -813,7 +816,7 @@ func TestSDK_PresenceBatchNilSafe(t *testing.T) {
 	c.handleMessage(&clientpb.OutboundMessage{
 		Envelope: &clientpb.OutboundMessage_PresenceBatch{PresenceBatch: &clientpb.PresenceBatch{Events: []*clientpb.PresenceEvent{
 			nil,
-			{Channel: "room.x", Action: "join", Info: &clientpb.PresenceInfo{SessionId: "s9"}},
+			{Channel: "room.x", Action: PresenceActionJoin, Info: &sharedpb.PresenceInfo{SessionId: "s9"}},
 			nil,
 		}}},
 	}, 0)

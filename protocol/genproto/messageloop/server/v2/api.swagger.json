@@ -1,7 +1,8 @@
 {
   "swagger": "2.0",
   "info": {
-    "title": "buf:lint:ignore PACKAGE_DIRECTORY_MATCH",
+    "title": "MessageLoop Server API v2",
+    "description": "Administrative RPCs for trusted server-side callers: publish, subscribe\nand unsubscribe management, disconnect, survey, presence, history, and\nchannel listing.",
     "version": "version not set"
   },
   "tags": [
@@ -49,45 +50,6 @@
       "properties": {
         "addHistory": {
           "type": "boolean"
-        }
-      }
-    },
-    "messageloopserverv2PresenceInfo": {
-      "type": "object",
-      "properties": {
-        "sessionId": {
-          "type": "string"
-        },
-        "userId": {
-          "type": "string"
-        },
-        "clientId": {
-          "type": "string",
-          "title": "Connect.client_id（设备/端），不是 session"
-        },
-        "connectedAt": {
-          "type": "string",
-          "format": "int64"
-        }
-      }
-    },
-    "messageloopserverv2Publication": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "string"
-        },
-        "destination": {
-          "$ref": "#/definitions/PublicationDestination"
-        },
-        "options": {
-          "$ref": "#/definitions/PublicationOptions"
-        },
-        "payload": {
-          "$ref": "#/definitions/v2Payload"
-        },
-        "metadata": {
-          "$ref": "#/definitions/v2Metadata"
         }
       }
     },
@@ -172,7 +134,7 @@
       "properties": {
         "code": {
           "type": "string",
-          "description": "authentication/version:\n    AUTH_REQUIRED (auth_error), AUTH_ERROR (auth_error),\n    VERSION_UNSUPPORTED (version_error)\n  request/permission:\n    BAD_REQUEST (client_error for undecodable frames, request_error for\n    invalid requests), PERMISSION_DENIED (acl_error),\n    POLICY_DENIED (policy_error), PATTERN_NOT_ROUTABLE (request_error),\n    RATE_LIMITED (rate_limit)\n  proxy/RPC:\n    NO_PROXY (request_error), PROXY_ERROR (proxy_error),\n    RPC_TIMEOUT (timeout)\n  recovery:\n    RECOVER_FAILED (recover_error), RECOVER_SKIPPED (recover_error)\n  survey top-level:\n    SURVEY_DISABLED (policy_error),\n    SURVEY_TOO_MANY_SUBSCRIBERS (survey_error)\n  survey per-answer:\n    SURVEY_FAILED (survey_error),\n    SURVEY_ANSWER_TOO_LARGE (survey_error)\n  server/transport:\n    INTERNAL_ERROR (server_error), DISCONNECT_ERROR (transport_error)",
+          "description": "authentication/version:\n    AUTH_REQUIRED (auth_error), AUTH_ERROR (auth_error),\n    NAMESPACE_REQUIRED (auth_error: no namespace resolved at connect),\n    VERSION_UNSUPPORTED (version_error)\n  request/permission:\n    BAD_REQUEST (client_error for undecodable frames, request_error for\n    invalid requests), PERMISSION_DENIED (acl_error),\n    NAMESPACE_MISMATCH (acl_error: channel outside the session\n    namespace), POLICY_DENIED (policy_error: emitted only when a\n    presence query is denied by channel policy),\n    PATTERN_NOT_ROUTABLE (request_error),\n    RATE_LIMITED (rate_limit: publish rate exceeded, a survey already\n    in flight for the session, or survey rate exceeded)\n  proxy/RPC:\n    NO_PROXY (request_error), PROXY_ERROR (proxy_error),\n    RPC_TIMEOUT (timeout)\n  recovery:\n    RECOVER_FAILED (recover_error), RECOVER_SKIPPED (recover_error)\n  survey top-level:\n    SURVEY_DISABLED (policy_error),\n    SURVEY_TOO_MANY_SUBSCRIBERS (survey_error)\n  survey per-answer:\n    SURVEY_FAILED (survey_error),\n    SURVEY_ANSWER_TOO_LARGE (survey_error)\n  server/transport:\n    INTERNAL_ERROR (server_error), DISCONNECT_ERROR (transport_error)",
           "title": "Well-known string codes (not an enum). This is the single code table;\nthe Error Codes section of docs/protocol.md mirrors it and must stay in\nsync. Grouped:"
         },
         "type": {
@@ -185,6 +147,20 @@
           "type": "object"
         }
       }
+    },
+    "v2GapReason": {
+      "type": "string",
+      "enum": [
+        "GAP_REASON_UNSPECIFIED",
+        "GAP_REASON_NONE",
+        "GAP_REASON_HEAD_TRIMMED",
+        "GAP_REASON_EMPTY_EXPIRED",
+        "GAP_REASON_EPOCH_RESET",
+        "GAP_REASON_MIDDLE",
+        "GAP_REASON_REPLAY_TRUNCATED"
+      ],
+      "default": "GAP_REASON_UNSPECIFIED",
+      "description": "Why a gap was encountered during recovery or a history read.\n\n - GAP_REASON_MIDDLE: Entries are missing in the middle of a page or retention range:\nadjacent entries have non-consecutive dense sequence numbers.\n - GAP_REASON_REPLAY_TRUNCATED: The reconnect catch-up replay batch was truncated by a limit: the\nstream still has newer entries that were not delivered. They remain in\nhistory; the client can recover them."
     },
     "v2GetChannelsResponse": {
       "type": "object",
@@ -207,6 +183,21 @@
             "type": "object",
             "$ref": "#/definitions/v2HistoryPublication"
           }
+        },
+        "nextSince": {
+          "$ref": "#/definitions/v2Position",
+          "description": "Cursor for the next since-mode page: the last returned publication's\noffset + 1 (same epoch), or the requested since offset when the page is\nempty. Unset in latest mode — to keep reading forward (newer) from a\nlatest page, pass its oldest publication's offset + 1 as since."
+        },
+        "hasMore": {
+          "type": "boolean",
+          "description": "True when the retained history still has entries beyond this page:\nnewer than the page in since mode, older than the page's oldest entry\nin latest mode."
+        },
+        "gap": {
+          "type": "boolean",
+          "description": "True when the page cannot prove full coverage of the retained range\n(reported truthfully in both modes)."
+        },
+        "gapReason": {
+          "$ref": "#/definitions/v2GapReason"
         }
       }
     },
@@ -216,8 +207,18 @@
         "clients": {
           "type": "object",
           "additionalProperties": {
-            "$ref": "#/definitions/messageloopserverv2PresenceInfo"
-          }
+            "$ref": "#/definitions/v2PresenceInfo"
+          },
+          "description": "Channel members keyed by session ID."
+        },
+        "occupancy": {
+          "type": "integer",
+          "format": "int32",
+          "description": "Total channel occupancy, including clients dropped from clients by the\nsnapshot truncation policy."
+        },
+        "truncated": {
+          "type": "boolean",
+          "description": "True when clients was truncated to the snapshot policy limit (callers\nwithout presence.large_snapshot)."
         }
       }
     },
@@ -234,9 +235,6 @@
           "type": "string",
           "format": "int64"
         },
-        "id": {
-          "type": "string"
-        },
         "metadata": {
           "$ref": "#/definitions/v2Metadata"
         }
@@ -252,30 +250,30 @@
           }
         }
       },
-      "title": "统一的元数据类型"
+      "description": "String-to-string metadata attached to messages."
     },
     "v2Payload": {
       "type": "object",
       "properties": {
         "contentType": {
           "type": "string",
-          "title": "数据内容类型 (e.g., \"application/json\", \"text/plain\", \"application/octet-stream\")"
+          "description": "Content type of the data, e.g. \"application/json\", \"text/plain\", \"application/octet-stream\"."
         },
         "json": {
           "type": "object",
-          "title": "JSON 对象，编码时可读"
+          "description": "Structured object data; readable in encoded form."
         },
         "binary": {
           "type": "string",
           "format": "byte",
-          "title": "二进制数据"
+          "description": "Binary data."
         },
         "text": {
           "type": "string",
-          "title": "文本数据"
+          "description": "Text data."
         }
       },
-      "title": "统一的数据载荷类型"
+      "description": "The data payload carried by messages."
     },
     "v2Position": {
       "type": "object",
@@ -288,10 +286,86 @@
           "format": "uint64"
         }
       },
-      "title": "流内位置：epoch + 偏移。offset 缺省 = unset（无历史 / transient）；\n禁止用 0 表示 unset 或「从头」。"
+      "description": "Position in a stream: stream epoch plus offset. An unset offset means no\nposition (no history, or a transient publication); offset 0 must not be\nused to mean unset or \"from the beginning\"."
+    },
+    "v2PresenceInfo": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "userId": {
+          "type": "string"
+        },
+        "clientId": {
+          "type": "string",
+          "description": "The Connect.client_id (device or client kind), not the session."
+        },
+        "connectedAt": {
+          "type": "string",
+          "format": "int64",
+          "description": "Connection time, Unix epoch milliseconds."
+        },
+        "data": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Member-supplied custom state (PRR-09), set through presence_update.\nThe map is replaced wholesale on every update; empty = unset."
+        }
+      },
+      "description": "One member of a channel's presence: the session, its authenticated user,\nthe client that owns the session, the connect time, and the member's\nself-reported custom state. Shared by the client presence snapshot/event\nsurfaces and the Server API GetPresence."
+    },
+    "v2Publication": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "destination": {
+          "$ref": "#/definitions/PublicationDestination"
+        },
+        "options": {
+          "$ref": "#/definitions/PublicationOptions"
+        },
+        "payload": {
+          "$ref": "#/definitions/v2Payload"
+        },
+        "metadata": {
+          "$ref": "#/definitions/v2Metadata"
+        }
+      }
+    },
+    "v2PublicationResult": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Echo of the corresponding Publication.id (the caller's correlation key)."
+        },
+        "targets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v2TargetResult"
+          },
+          "description": "One entry per target (session targets from the explicit list and user\nfan-out, then channel targets, in request order). Out-of-scope targets\nreport their erasure; a publication whose payload cannot be encoded\nreports every named target with the encode failure; a publication with\nno destination attempts nothing and carries no targets."
+        }
+      },
+      "description": "Outcome of one PublishRequest publication: the caller's id echoed back\nplus one TargetResult per attempted target."
     },
     "v2PublishResponse": {
-      "type": "object"
+      "type": "object",
+      "properties": {
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v2PublicationResult"
+          },
+          "description": "One result per request publication, in request order."
+        }
+      }
     },
     "v2SubscribeResponse": {
       "type": "object",
@@ -316,8 +390,33 @@
             "type": "object",
             "$ref": "#/definitions/messageloopserverv2SurveyResult"
           }
+        },
+        "asked": {
+          "type": "integer",
+          "format": "int32",
+          "description": "Number of sessions that actually received the survey request: local\nsends plus every cluster node's sends. A node that failed contributes 0\n(and reports its failure as an empty-session_id result row)."
         }
       }
+    },
+    "v2TargetResult": {
+      "type": "object",
+      "properties": {
+        "channel": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "position": {
+          "$ref": "#/definitions/v2Position",
+          "description": "Stream position when the publication entered the channel's history.\nUnset for session-directed deliveries (no channel position) and for\ntransient publications (add_history=false or a transient-only channel)."
+        },
+        "error": {
+          "$ref": "#/definitions/v2Error",
+          "description": "Failure reason; unset on success."
+        }
+      },
+      "description": "Outcome of one publish target."
     },
     "v2UnsubscribeResponse": {
       "type": "object",

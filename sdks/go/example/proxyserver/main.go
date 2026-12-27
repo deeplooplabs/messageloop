@@ -57,11 +57,15 @@ func main() {
 		ACL:  aclHandler{},
 		Lifecycle: lifecycleFuncs{
 			onConnected: func(ctx context.Context, req *proxy.OnConnectedRequest) error {
-				log.Printf("[Lifecycle] connected: session=%s username=%s", req.GetSessionId(), req.GetUsername())
+				id := req.GetIdentity()
+				log.Printf("[Lifecycle] connected: session=%s user=%s client=%s (%s) namespace=%s",
+					id.GetSessionId(), id.GetUserId(), id.GetClientId(), id.GetClientType(), id.GetNamespace())
 				return nil
 			},
 			onDisconnected: func(ctx context.Context, req *proxy.OnDisconnectedRequest) error {
-				log.Printf("[Lifecycle] disconnected: session=%s username=%s", req.GetSessionId(), req.GetUsername())
+				id := req.GetIdentity()
+				log.Printf("[Lifecycle] disconnected: session=%s user=%s code=%d reason=%s",
+					id.GetSessionId(), id.GetUserId(), req.GetCode(), req.GetReason())
 				return nil
 			},
 		},
@@ -158,11 +162,7 @@ func auth(ctx context.Context, req *proxy.AuthenticateRequest) (*proxy.UserInfo,
 		return nil, fmt.Errorf("client ID and token are required")
 	}
 	return &proxy.UserInfo{
-		Id:         "user-" + req.GetClientId(),
-		Username:   req.GetClientId(),
-		Token:      req.GetToken(),
-		ClientType: req.GetClientType(),
-		ClientId:   req.GetClientId(),
+		Id: "user-" + req.GetClientId(),
 	}, nil
 }
 

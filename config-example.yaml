@@ -66,7 +66,6 @@ server:
       # max_survey_subscribers: 256
       # max_survey_timeout: "5s"
       # presence_snapshot_limit: 256
-      # legacy_presence_channel: false
     rules:
       - pattern: "chat.public.*"
         allow_subscribe: ["*"]

@@ -1,12 +1,15 @@
 syntax = "proto3";
 
-// buf:lint:ignore PACKAGE_DIRECTORY_MATCH
+// MessageLoop Server API v2
+//
+// Administrative RPCs for trusted server-side callers: publish, subscribe
+// and unsubscribe management, disconnect, survey, presence, history, and
+// channel listing.
 package messageloop.server.v2;
 
 import "messageloop/shared/v2/errors.proto";
 import "messageloop/shared/v2/types.proto";
 
-// buf:lint:ignore FILE_SAME_GO_PACKAGE
 option go_package = "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/server/v2;serverv2";
 
 service APIService {
@@ -47,7 +50,37 @@ message PublishRequest {
   repeated Publication publications = 2;
 }
 
-message PublishResponse {}
+message PublishResponse {
+  // One result per request publication, in request order.
+  repeated PublicationResult results = 1;
+}
+
+// Outcome of one PublishRequest publication: the caller's id echoed back
+// plus one TargetResult per attempted target.
+message PublicationResult {
+  // Echo of the corresponding Publication.id (the caller's correlation key).
+  string id = 1;
+  // One entry per target (session targets from the explicit list and user
+  // fan-out, then channel targets, in request order). Out-of-scope targets
+  // report their erasure; a publication whose payload cannot be encoded
+  // reports every named target with the encode failure; a publication with
+  // no destination attempts nothing and carries no targets.
+  repeated TargetResult targets = 2;
+}
+
+// Outcome of one publish target.
+message TargetResult {
+  oneof target {
+    string channel = 1;
+    string session_id = 2;
+  }
+  // Stream position when the publication entered the channel's history.
+  // Unset for session-directed deliveries (no channel position) and for
+  // transient publications (add_history=false or a transient-only channel).
+  messageloop.shared.v2.Position position = 3;
+  // Failure reason; unset on success.
+  messageloop.shared.v2.Error error = 4;
+}
 
 // --- Survey ---
 
@@ -62,6 +95,10 @@ message SurveyRequest {
 message SurveyResponse {
   string request_id = 1;
   repeated SurveyResult results = 2;
+  // Number of sessions that actually received the survey request: local
+  // sends plus every cluster node's sends. A node that failed contributes 0
+  // (and reports its failure as an empty-session_id result row).
+  int32 asked = 3;
 }
 
 message SurveyResult {
@@ -75,6 +112,9 @@ message SurveyResult {
 
 message DisconnectRequest {
   repeated string sessions = 1;
+  // Disconnect code delivered to the sessions. Valid values: 0 (unspecified),
+  // 3000 (normal closure), and 3500-3516; anything else is rejected with
+  // InvalidArgument. WebSocket close frames carry the code in 16 bits.
   uint32 code = 2;
   string reason = 3;
   repeated string users = 4;
@@ -119,14 +159,14 @@ message GetPresenceRequest {
 }
 
 message GetPresenceResponse {
-  map<string, PresenceInfo> clients = 1;
-}
-
-message PresenceInfo {
-  string session_id = 1;
-  string user_id = 2;
-  string client_id = 3; // Connect.client_id（设备/端），不是 session
-  int64 connected_at = 4;
+  // Channel members keyed by session ID.
+  map<string, messageloop.shared.v2.PresenceInfo> clients = 1;
+  // Total channel occupancy, including clients dropped from clients by the
+  // snapshot truncation policy.
+  int32 occupancy = 2;
+  // True when clients was truncated to the snapshot policy limit (callers
+  // without presence.large_snapshot).
+  bool truncated = 3;
 }
 
 // --- GetHistory ---
@@ -135,17 +175,34 @@ message GetHistoryRequest {
   string channel = 1;
   messageloop.shared.v2.Position since = 2;
   int32 limit = 3;
+  // Latest-N read mode: ignore since and return the newest limit retained
+  // publications in ascending order. Publications are always returned in
+  // ascending offset order in both modes.
+  bool latest = 4;
 }
 
 message GetHistoryResponse {
   repeated HistoryPublication publications = 1;
+  // Cursor for the next since-mode page: the last returned publication's
+  // offset + 1 (same epoch), or the requested since offset when the page is
+  // empty. Unset in latest mode — to keep reading forward (newer) from a
+  // latest page, pass its oldest publication's offset + 1 as since.
+  messageloop.shared.v2.Position next_since = 2;
+  // True when the retained history still has entries beyond this page:
+  // newer than the page in since mode, older than the page's oldest entry
+  // in latest mode.
+  bool has_more = 3;
+  // True when the page cannot prove full coverage of the retained range
+  // (reported truthfully in both modes).
+  bool gap = 4;
+  messageloop.shared.v2.GapReason gap_reason = 5;
 }
 
 message HistoryPublication {
   messageloop.shared.v2.Position position = 1;
   messageloop.shared.v2.Payload payload = 2;
   int64 time = 3;
-  string id = 4;
+  reserved 4; // was id: the publisher's id never enters the history read surface
   messageloop.shared.v2.Metadata metadata = 5;
 }
 

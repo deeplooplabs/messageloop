@@ -126,10 +126,9 @@ server:
       presence: true
       recover: true
       survey: false             # 客户端 survey 默认关
-      recover_limit: 0          # 0 = MaxRecoveredPublications
+      recover_limit: 0          # 0 = 运行时默认上限（1000 条/请求，全频道共享）
       max_survey_subscribers: 256
       max_survey_timeout: "5s"
-      legacy_presence_channel: false
       presence_snapshot_limit: 256
     rules:
       - pattern: "chat.public.*"
@@ -186,7 +185,7 @@ server:
 | `server.broadcast.max_batch_bytes` | int | `16384`（16 KiB） | 单批累计原始负载字节预算；显式值必须 ≥ 1KiB。单条超过预算的发布绕过缓冲（先清空在途批再立即发送，保序）。Validate 帧膨胀门：`2 × max_batch_bytes ≤ 有效 max_message_size`（攒批开启时，校验规则 15） |
 | `server.broadcast.min_subscribers` | int | `256` | 激活阈值：频道本地订阅数达到该值才攒批；低于则每条发布立即扇出（小频道不付额外延迟） |
 | `server.broadcast.idle_reap` | duration | `30s` | 无发布的闲置频道 accumulator 保留时长，到期回收 |
-| `server.presence_batching` | 对象（pointer） | **整块省略 = 默认关** | presence join/leave 攒批合帧（S1M-22）。**块即开关，与 broadcast 的默认开互为镜像**：nil 块 = 每个事件独立一帧逐订阅者扇出（与该特性存在前完全一致）；块存在 = 开启攒批（省略的键取文档默认值）。**没有嵌套 `enabled` 键**。开启后同频道窗口内的多条 join/leave 合成一个 `presence_batch` 线协议帧，帧内按事件 occupancy gen 排序，对应用透明（两 SDK 逐事件走 OnPresence）；GapNotice 不攒。频道 policy `presence_batching`（true/false，nil 继承全局）可按 pattern 覆盖；`presence: false` 的频道天然不发事件 |
+| `server.presence_batching` | 对象（pointer） | **整块省略 = 默认关** | presence join/leave/update 攒批合帧（S1M-22 引入，PRR-09 起 UPDATE 事件同批）。**块即开关，与 broadcast 的默认开互为镜像**：nil 块 = 每个事件独立一帧逐订阅者扇出（与该特性存在前完全一致）；块存在 = 开启攒批（省略的键取文档默认值）。**没有嵌套 `enabled` 键**。开启后同频道窗口内的多条 join/leave/update 合成一个 `presence_batch` 线协议帧，帧内按事件 occupancy gen 排序，对应用透明（两 SDK 逐事件走 OnPresence）；GapNotice 不攒。频道 policy `presence_batching`（true/false，nil 继承全局）可按 pattern 覆盖；`presence: false` 的频道天然不发事件 |
 | `server.presence_batching.max_delay` | duration | `100ms` | 攒批窗口。显式值必须在 (0, 1s]（比 broadcast 的 500ms 上限宽——窗口倒数即每订阅者帧率上限） |
 | `server.presence_batching.max_events` | int | `64` | 单批事件数上限；显式值必须 ≥ 2 |
 | `server.presence_batching.max_batch_bytes` | int | `16384`（16 KiB） | 单批累计事件字节预算；显式值必须 ≥ 1KiB。单条超预算事件绕过缓冲逐帧发送。Validate 帧膨胀门同 broadcast（块存在时恒生效，校验规则 16）。闲置 accumulator 回收固定 30s，**不是配置键** |
@@ -232,8 +231,7 @@ server:
 | `recover_limit` | int | 0 = `MaxRecoveredPublications` | 恢复条数上限。命中该上限（或请求级配额耗尽）时恢复结果标记 `truncated=true` |
 | `max_survey_subscribers` | int | 256 | survey 订阅者上限。客户端 Survey 发起方本节点订阅者数（快路径，含通配命中）或集群预检总数超过该值 → `SURVEY_TOO_MANY_SUBSCRIBERS`、零条 outbound `SurveyRequest`。`0` = 不限制。Server API 调用方无 `survey.bypass_gate` 时同样受此门限制 |
 | `max_survey_timeout` | string | `5s` | 客户端 Survey 超时上限：请求 `timeout_ms` 被钳制在 `[100ms, min(本值, 10s)]`；`timeout_ms<=0` 用本值 |
-| `legacy_presence_channel` | bool | `false` | 为 `true` 时 join/leave 额外以旧 JSON 瞬时发布到精确频道的 `ch/__presence` 伴生频道（通配订阅从不写伴生） |
-| `presence_snapshot_limit` | int | 256 | `Connected.presence` / `SubscribeAck.presence` / `PresenceQuery` 快照的 clients 条数上限；`occupancy` 仍是全量计数，超出置 `truncated=true`。Server API `GetPresence` 无 `presence.large_snapshot` 能力位时同样截断到该上限 |
+| `presence_snapshot_limit` | int | 256 | presence 快照 `clients` 条数上限（快照的三个下发面：`Connected` 之后独立的 `presence_snapshot` 信封、`SubscribeAck.presence`、`PresenceQuery` 应答）；`occupancy` 仍是全量计数，超出置 `truncated=true`。Server API `GetPresence` 无 `presence.large_snapshot` 能力位时同样截断到该上限（响应以 `truncated=true` 如实上报） |
 
 **transient_only 对客户端与 Server API 的差异**：
 
@@ -578,7 +576,7 @@ proxy:
 
 - `channel` 模式匹配目标频道，如 `chat.*`、`rpc.**`；
 - `method` 模式匹配 RPC 方法名，`"*"` 匹配一切方法；
-- **按配置顺序求值，首个匹配的代理生效**；
+- **最具体者胜**：在所有匹配的路由中，通配符最少（channel 与 method 两个 pattern 合计）者生效；同具体度的路由按注册顺序裁决。配置顺序不再决定命中——`channel: "*", method: "*"` 的宽路由写在前面也不会遮蔽更具体的路由（如 `$authenticate` 与 ACL 检查）；
 - 无任何路由匹配时 `ProxyRPC` 返回 `ErrNoProxyFound`，客户端收到软失败 `NO_PROXY` 错误信封（`type=request_error`，不回显请求体）；代理调用本身失败则返回 `PROXY_ERROR` 错误信封。
 
 除路由外，代理类型选择规则（`createProxy` 分支顺序）：`service` 非空 → service 型代理（发现式，见下节，优先于其他分支）；否则显式配置 `grpc` 段 → gRPC 代理；显式配置 `http` 段 → HTTP 代理；两者皆无时按 `endpoint` 前缀判断（`http://` / `https://` → HTTP，否则 gRPC）。
@@ -617,19 +615,21 @@ proxy:
 
 ### 代理钩子
 
-`Proxy` 接口（internal/proxy/proxy.go）定义了 8 个钩子，分别在以下时机调用：
+`Proxy` 接口（internal/proxy/proxy.go）定义了 9 个方法，分别在以下时机调用。四个生命周期钩子（`On*`）的请求都携带显式的 `SessionIdentity` 身份块（`session_id`、`user_id`、`client_id`（即 Connect.client_id）、`client_type`、`namespace`）；`OnDisconnected` 额外携带断连 `code` 与 `reason`。未通过认证的连接只有 `OnDisconnected` 会发出，其身份块的 `user_id` / `client_id` 为空串。四个钩子拥有独立的 `$on_*` 方法名（系统方法，`$` 前缀的方法名不会与客户端 RPC 方法冲突），按频道路由；客户端 RPC 的方法名不可能撞上钩子路由。
 
 | 钩子 | 触发时机 | 路由匹配方式 |
 | --- | --- | --- |
-| `Authenticate` | 客户端携带 token 发起连接时 | 固定方法名 `$authenticate`（`SystemMethodAuthenticate`），频道为空；即路由需写成 `channel: "*", method: "$authenticate"` 才能接到鉴权。返回的 `UserInfo`（含 ID 与可选 namespace）用于后续授权与命名空间 |
+| `Authenticate` | 客户端携带 token 发起连接时 | 固定方法名 `$authenticate`（`SystemMethodAuthenticate`），频道为空；即路由需写成 `channel: "*", method: "$authenticate"` 才能接到鉴权。请求另带握手 `headers`（规范键、重复取首值、不过滤）与原始 `query`——仅 WebSocket 连接有值，gRPC/QUIC/KCP 为空串。返回的 `UserInfo`（服务端只读 `id` 与 `namespace`）用于后续授权与命名空间；鉴权缓存键为 `sha256(token)`，不随 headers/query 变化 |
 | `RPC` | 客户端 RPC 请求 | 请求的 channel + method |
 | `SubscribeAcl` | 订阅/恢复订阅时的频道 ACL 检查 | channel + 固定方法名 `"subscribe"` |
 | `PublishAcl` | 发布前的频道 ACL 检查 | channel + 固定方法名 `"publish"` |
-| `OnConnected` | 连接已加入 Hub 后 | 与连接同名的代理（即鉴权所用代理）；错误被忽略 |
-| `OnSubscribed` | 订阅成功后 | 同上；错误被忽略 |
-| `OnUnsubscribed` | 取消订阅后 | 同上；错误被忽略 |
-| `OnDisconnected` | 客户端断开时 | 同上；错误被忽略 |
+| `OnConnected` | 连接已加入 Hub 后 | 与连接同名的代理（即鉴权所用代理）；**仅在客户端携带了 token 时发出**（无 token 无鉴权调用，也就无钩子）；错误被忽略 |
+| `OnSubscribed` | 显式 Subscribe 成功后；Server API 代订落到本节点（或经命令总线到持有会话的节点）后 | 路由方法名 `$on_subscribed`（按频道路由）；错误被忽略。**connect 时的初始订阅与跨节点恢复还原的订阅不触发** |
+| `OnUnsubscribed` | 显式 Unsubscribe、Server API 代退订、SubRefresh ACL 吊销（完整退订路径）之后 | 路由方法名 `$on_unsubscribed`（按频道路由）；错误被忽略 |
+| `OnDisconnected` | 会话关闭时**无条件**发出——包括从未完成认证的连接（身份块如实携带空 user/client） | 路由方法名 `$on_disconnected`（频道为空）。它是同步调用、5 s 超时、且排在传输关闭**之前**：后端慢会推迟客户端看到的断开 |
 | `AuthenticateAPIKey` | 管理 API 携带 API Key 凭证的一元请求 | **不走此路由表**：不按方法名/glob 匹配，唯一激活方式是 proxy 条目的 `api_auth: true` 显式指派（全配置唯一，见上表）；静态 `auth_tokens` 凭证不经过 proxy |
+
+HTTP 后端的每个调用 POST 到 `<endpoint>/<方法名>` 后缀路径（`authenticate`、`subscribe_acl`、`publish_acl`、`rpc`、`on_connected`、`on_subscribed`、`on_unsubscribed`、`on_disconnected`、`authenticate_api_key`，末尾带 `/` 的 endpoint 自动归一）——单 endpoint 后端靠路径即可判别九种调用。
 
 **授权与代理的关系**：订阅/发布先过静态 `Authorizer.Decide`，再查代理——`SubscribeAcl` / `PublishAcl` 存在匹配路由时作为额外的门：代理拒绝只否决这一次请求，代理允许也不得跳过静态 deny。
 

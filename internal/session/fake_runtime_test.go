@@ -19,6 +19,7 @@ import (
 	"github.com/deeplooplabs/messageloop/internal/survey"
 	"github.com/deeplooplabs/messageloop/pkg/topics"
 	clientpb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2"
+	sharedv2 "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/shared/v2"
 )
 
 // fakeRuntime is the in-package Runtime stub (PR-KA-D14 §3.6). Default
@@ -47,20 +48,59 @@ type fakeRuntime struct {
 	// subscribeProxy, when set, is returned by FindProxy for
 	// ("", "subscribe")-style lookups so handler tests can drive the proxy
 	// ACL path. subscribeACLCalls records every SubscribeAcl request.
+	// presenceMu guards presenceLeaveCalls: Session.closeTerminal drains
+	// presence leave through a bounded worker pool (up to 16 concurrent
+	// PresenceLeave calls), so the recorder must be synchronized.
 	subscribeProxy     proxy.Proxy
 	subscribeACLCalls  []*proxy.SubscribeAclProxyRequest
+	presenceMu         sync.Mutex
 	presenceLeaveCalls []string
+	// presenceUpdateCalls records the (channel, data) of every PresenceUpdate
+	// call (PRR-09), synchronized for the same reason.
+	presenceUpdateCalls []presenceUpdateCall
 
 	// authProxy and disconnectProxy, when set, are returned by FindProxy
-	// for ("", "authenticate") / ("", "disconnect") so connect-flow tests
-	// can drive the authentication and disconnect-notification paths
+	// for ("", "$authenticate") / ("", "$on_disconnected") so connect-flow
+	// tests can drive the authentication and disconnect-notification paths
 	// (P1-2 regression fixtures).
 	authProxy       proxy.Proxy
 	disconnectProxy proxy.Proxy
 
+	// hookProxy, when set, is returned by FindProxy for the $on_* lifecycle
+	// hook methods (PRR-06) so tests can drive the subscribe/unsubscribe
+	// notification paths.
+	hookProxy proxy.Proxy
+
+	// proxyMu guards proxyRouteCalls, recorded by FindProxy so tests can
+	// assert the exact routing method a hook or ACL check used.
+	proxyMu         sync.Mutex
+	proxyRouteCalls []proxyRouteCall
+
 	// resumeWindow is the detached retention window served by ResumeWindow
 	// (S1M-10). 0 (the default) keeps every existing fixture timer-free.
 	resumeWindow time.Duration
+
+	// --- PRR-02 survey worker knobs ---
+	// countSubscribersErr/surveyErr make CountMatchingSubscribers / Survey
+	// fail so tests can drive the worker's async failure envelopes;
+	// surveySubscriberCount feeds the worker's over-limit re-check;
+	// surveyPolicyOverride replaces ChannelPolicy so a test can set
+	// MaxSurveySubscribers. All are set before runSurveyWorker starts the
+	// goroutine, so plain fields are race-free for that use.
+	countSubscribersErr   error
+	surveyErr             error
+	surveySubscriberCount int
+	surveyPolicyOverride  *channel.ChannelPolicy
+
+	// publishForSessionErr makes handlePublish fail with a non-disconnect
+	// error so tests can drive the HandleMessage INTERNAL_ERROR fallback.
+	publishForSessionErr error
+
+	// publishMu guards publishedPubs (PRR-10): the fake records every
+	// publication reaching the broker so publish-path tests can assert the
+	// server-stamped identity.
+	publishMu     sync.Mutex
+	publishedPubs []*stream.Publication
 
 	// releasedSession records the ReleaseClusterSessionState calls (S1M-10):
 	// the owner-bearing release the close path now drives. Atomic for the
@@ -207,15 +247,40 @@ func (f *fakeRuntime) RemoveSubscription(ch string, c *Session) error {
 	return nil
 }
 
-func (f *fakeRuntime) Publish(string, *stream.Publication) (uint64, error) { return 0, nil }
-func (f *fakeRuntime) PublishTransient(string, *stream.Publication) error  { return nil }
-func (f *fakeRuntime) PublishForSession(context.Context, string, uint64, string, *stream.Publication) (uint64, error) {
+// recordPublication snapshots one publication into publishedPubs (PRR-10).
+func (f *fakeRuntime) recordPublication(pub *stream.Publication) {
+	f.publishMu.Lock()
+	defer f.publishMu.Unlock()
+	f.publishedPubs = append(f.publishedPubs, pub)
+}
+
+// publishedPublications returns the recorded publications in call order.
+func (f *fakeRuntime) publishedPublications() []*stream.Publication {
+	f.publishMu.Lock()
+	defer f.publishMu.Unlock()
+	return append([]*stream.Publication(nil), f.publishedPubs...)
+}
+
+func (f *fakeRuntime) Publish(_ string, pub *stream.Publication) (uint64, error) {
+	f.recordPublication(pub)
 	return 0, nil
 }
-func (f *fakeRuntime) PublishTransientForSession(context.Context, string, uint64, string, *stream.Publication) error {
+func (f *fakeRuntime) PublishTransient(_ string, pub *stream.Publication) error {
+	f.recordPublication(pub)
+	return nil
+}
+func (f *fakeRuntime) PublishForSession(_ context.Context, _ string, _ uint64, _ string, pub *stream.Publication) (uint64, error) {
+	f.recordPublication(pub)
+	return 0, f.publishForSessionErr
+}
+func (f *fakeRuntime) PublishTransientForSession(_ context.Context, _ string, _ uint64, _ string, pub *stream.Publication) error {
+	f.recordPublication(pub)
 	return nil
 }
 func (f *fakeRuntime) ChannelPolicy(string) channel.ChannelPolicy {
+	if f.surveyPolicyOverride != nil {
+		return *f.surveyPolicyOverride
+	}
 	return channel.DefaultChannelPolicy()
 }
 func (f *fakeRuntime) MaxMessageSize() int { return f.maxSize }
@@ -242,39 +307,106 @@ func (f *fakeRuntime) PresenceJoin(ctx context.Context, ch string, c *Session) {
 }
 
 func (f *fakeRuntime) PresenceLeave(ctx context.Context, ch, sessionID, _ string, ephemeral bool) {
+	f.presenceMu.Lock()
 	f.presenceLeaveCalls = append(f.presenceLeaveCalls, ch)
+	f.presenceMu.Unlock()
 	if !f.ShouldTrackPresence(ch, ephemeral) {
 		return
 	}
 	_ = f.presence.Remove(ctx, ch, sessionID)
 }
 
-func (f *fakeRuntime) PresenceSnapshot(context.Context, string) *clientpb.PresenceSnapshot {
-	return &clientpb.PresenceSnapshot{}
+// leaveCalls returns a copy of the recorded presence-leave channels.
+func (f *fakeRuntime) leaveCalls() []string {
+	f.presenceMu.Lock()
+	defer f.presenceMu.Unlock()
+	return append([]string(nil), f.presenceLeaveCalls...)
+}
+
+func (f *fakeRuntime) PresenceSnapshot(ctx context.Context, ch string) *clientpb.PresenceSnapshot {
+	clients, err := f.presence.Get(ctx, ch)
+	if err != nil {
+		return &clientpb.PresenceSnapshot{Channel: ch}
+	}
+	out := &clientpb.PresenceSnapshot{Channel: ch, Occupancy: int32(len(clients))}
+	for _, info := range clients {
+		out.Clients = append(out.Clients, &sharedv2.PresenceInfo{
+			SessionId:   info.SessionID,
+			UserId:      info.UserID,
+			ClientId:    info.ConnectClientID,
+			ConnectedAt: info.ConnectedAt,
+			Data:        info.Data,
+		})
+	}
+	return out
+}
+
+// presenceUpdateCall is one recorded PresenceUpdate (PRR-09).
+type presenceUpdateCall struct {
+	channel string
+	data    map[string]string
+}
+
+// PresenceUpdate replaces the member's data in the fake store and records
+// the call. Like the real node, the tracking gate applies: a channel the
+// fake would not track is reported as an error so handler tests see the
+// write refused.
+func (f *fakeRuntime) PresenceUpdate(ctx context.Context, ch string, c *Session, data map[string]string) error {
+	f.presenceMu.Lock()
+	f.presenceUpdateCalls = append(f.presenceUpdateCalls, presenceUpdateCall{channel: ch, data: data})
+	f.presenceMu.Unlock()
+	if c == nil || !f.ShouldTrackPresence(ch, false) {
+		return occupancy.ErrNotPresent
+	}
+	return f.presence.UpdateData(ctx, ch, c.SessionID(), data)
+}
+
+// presenceUpdates returns a copy of the recorded presence updates (PRR-09).
+func (f *fakeRuntime) presenceUpdates() []presenceUpdateCall {
+	f.presenceMu.Lock()
+	defer f.presenceMu.Unlock()
+	return append([]presenceUpdateCall(nil), f.presenceUpdateCalls...)
 }
 
 func (f *fakeRuntime) Survey(context.Context, string, []byte, time.Duration) ([]*survey.SurveyResult, error) {
-	return nil, nil
+	return nil, f.surveyErr
 }
 func (f *fakeRuntime) AddSurveyResponse(context.Context, string, string, []byte, error) {}
 func (f *fakeRuntime) CountMatchingSubscribers(context.Context, string) (int, error) {
-	return 0, nil
+	return f.surveySubscriberCount, f.countSubscribersErr
 }
 func (f *fakeRuntime) BuildClientSurveyResult(string, string, []*survey.SurveyResult) *clientpb.SurveyResult {
 	return &clientpb.SurveyResult{}
 }
 
-func (f *fakeRuntime) FindProxy(_, method string) proxy.Proxy {
-	if method == "subscribe" {
+// proxyRouteCall is one FindProxy lookup recorded for assertions.
+type proxyRouteCall struct {
+	channel string
+	method  string
+}
+
+func (f *fakeRuntime) FindProxy(channel, method string) proxy.Proxy {
+	f.proxyMu.Lock()
+	f.proxyRouteCalls = append(f.proxyRouteCalls, proxyRouteCall{channel: channel, method: method})
+	f.proxyMu.Unlock()
+	switch method {
+	case "subscribe":
 		return f.subscribeProxy
-	}
-	if method == "$authenticate" {
+	case "$authenticate":
 		return f.authProxy
-	}
-	if method == "disconnect" {
+	case "$on_disconnected":
 		return f.disconnectProxy
+	case SystemMethodOnSubscribed, SystemMethodOnUnsubscribed:
+		return f.hookProxy
 	}
 	return nil
+}
+
+// proxyCalls returns a snapshot of the recorded FindProxy lookups.
+func (f *fakeRuntime) proxyCalls() []proxyRouteCall {
+	f.proxyMu.Lock()
+	defer f.proxyMu.Unlock()
+	return append([]proxyRouteCall(nil), f.proxyRouteCalls...)
 }
 func (f *fakeRuntime) ProxyRPC(context.Context, string, string, *proxy.RPCProxyRequest) (*proxy.RPCProxyResponse, error) {
 	return nil, nil

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -69,6 +70,21 @@ func (e *HTTPStatusError) Error() string {
 
 var _ error = (*HTTPStatusError)(nil)
 
+// HTTP method path suffixes (PRR-06 / design D7): every call POSTs its
+// protojson body to <endpoint>/<suffix>, so a single-endpoint backend can
+// tell the nine calls apart by path.
+const (
+	httpPathAuthenticate       = "authenticate"
+	httpPathSubscribeAcl       = "subscribe_acl"
+	httpPathPublishAcl         = "publish_acl"
+	httpPathOnConnected        = "on_connected"
+	httpPathOnSubscribed       = "on_subscribed"
+	httpPathOnUnsubscribed     = "on_unsubscribed"
+	httpPathOnDisconnected     = "on_disconnected"
+	httpPathRPC                = "rpc"
+	httpPathAuthenticateAPIKey = "authenticate_api_key"
+)
+
 // HTTPProxy implements Proxy using HTTP transport.
 type HTTPProxy struct {
 	name     string
@@ -81,6 +97,13 @@ type HTTPProxy struct {
 	// an auth_timeout larger than timeout would still be capped by it —
 	// auth_timeout exists to shorten the wait, not to extend it.
 	authTimeout time.Duration
+}
+
+// methodURL joins the configured endpoint with the per-method path suffix,
+// tolerating an endpoint configured with a trailing '/' (one trailing slash
+// is normalized; the rest of the endpoint is used verbatim).
+func (p *HTTPProxy) methodURL(method string) string {
+	return strings.TrimSuffix(p.endpoint, "/") + "/" + method
 }
 
 // NewHTTPProxy creates a new HTTP proxy instance.
@@ -159,7 +182,7 @@ func (p *HTTPProxy) RPC(ctx context.Context, req *RPCProxyRequest) (*RPCProxyRes
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.methodURL(httpPathRPC), bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -196,7 +219,7 @@ func (p *HTTPProxy) Authenticate(ctx context.Context, req *AuthenticateProxyRequ
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.methodURL(httpPathAuthenticate), bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -232,7 +255,7 @@ func (p *HTTPProxy) SubscribeAcl(ctx context.Context, req *SubscribeAclProxyRequ
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.methodURL(httpPathSubscribeAcl), bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -264,7 +287,7 @@ func (p *HTTPProxy) PublishAcl(ctx context.Context, req *PublishAclProxyRequest)
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.methodURL(httpPathPublishAcl), bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -296,12 +319,12 @@ func (p *HTTPProxy) OnConnected(ctx context.Context, req *OnConnectedProxyReques
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.methodURL(httpPathOnConnected), bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
-	result, err := p.doRequest(ctx, httpReq, "OnConnected", req.SessionID, "",
+	result, err := p.doRequest(ctx, httpReq, "OnConnected", req.Identity.SessionID, "",
 		func(respBody []byte) (any, error) {
 			errObj, err := notificationErrorFromBody(respBody)
 			if err != nil {
@@ -327,12 +350,12 @@ func (p *HTTPProxy) OnSubscribed(ctx context.Context, req *OnSubscribedProxyRequ
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.methodURL(httpPathOnSubscribed), bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
-	result, err := p.doRequest(ctx, httpReq, "OnSubscribed", req.SessionID, req.Channel,
+	result, err := p.doRequest(ctx, httpReq, "OnSubscribed", req.Identity.SessionID, req.Channel,
 		func(respBody []byte) (any, error) {
 			errObj, err := notificationErrorFromBody(respBody)
 			if err != nil {
@@ -358,12 +381,12 @@ func (p *HTTPProxy) OnUnsubscribed(ctx context.Context, req *OnUnsubscribedProxy
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.methodURL(httpPathOnUnsubscribed), bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
-	result, err := p.doRequest(ctx, httpReq, "OnUnsubscribed", req.SessionID, req.Channel,
+	result, err := p.doRequest(ctx, httpReq, "OnUnsubscribed", req.Identity.SessionID, req.Channel,
 		func(respBody []byte) (any, error) {
 			errObj, err := notificationErrorFromBody(respBody)
 			if err != nil {
@@ -389,12 +412,12 @@ func (p *HTTPProxy) OnDisconnected(ctx context.Context, req *OnDisconnectedProxy
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.methodURL(httpPathOnDisconnected), bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
-	result, err := p.doRequest(ctx, httpReq, "OnDisconnected", req.SessionID, "",
+	result, err := p.doRequest(ctx, httpReq, "OnDisconnected", req.Identity.SessionID, "",
 		func(respBody []byte) (any, error) {
 			errObj, err := notificationErrorFromBody(respBody)
 			if err != nil {
@@ -420,7 +443,7 @@ func (p *HTTPProxy) AuthenticateAPIKey(ctx context.Context, req *AuthenticateAPI
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.methodURL(httpPathAuthenticateAPIKey), bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}

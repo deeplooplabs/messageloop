@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/deeplooplabs/messageloop/internal/log"
+	"github.com/deeplooplabs/messageloop/internal/stream"
 	"github.com/deeplooplabs/messageloop/pkg/topics"
 	"github.com/deeplooplabs/messageloop/protocol"
 	clientpb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2"
@@ -156,6 +157,14 @@ func newRecoverQuota() *recoverQuota {
 	return &recoverQuota{remaining: MaxRecoveredPublications}
 }
 
+// recoveryRequested reports whether one subscription asks for a replay at
+// all: the explicit recover flag, or one of the PRR-11 start-point fields
+// (rewind / since_time) — a subscription carrying either selects a replay
+// start on its own and enters the same Replayer / RecoverComplete flow.
+func recoveryRequested(sub *clientpb.Subscription) bool {
+	return sub.GetRecover() || sub.GetRewind() > 0 || sub.GetSinceTime() > 0
+}
+
 // recoverState classifies the whole-request recover state for SubscribeAck
 // (§4.2): NONE when the batch has no recover request, SKIPPED when every
 // recover request is skippable before History, PENDING otherwise. Callers send
@@ -164,7 +173,7 @@ func (n *Node) recoverState(c *Session, subs []*clientpb.Subscription, snapshot 
 	anyRecover := false
 	anyWillStream := false
 	for _, sub := range subs {
-		if sub == nil || !sub.GetRecover() {
+		if sub == nil || !recoveryRequested(sub) {
 			continue
 		}
 		anyRecover = true
@@ -181,14 +190,14 @@ func (n *Node) recoverState(c *Session, subs []*clientpb.Subscription, snapshot 
 	return clientpb.RecoverState_RECOVER_STATE_SKIPPED
 }
 
-// streamRecoveries replays every recover=true channel of one request through
-// the shared Replayer in request order. The caller has already sent the bare
-// Connected / SubscribeAck; this method only streams per-channel replay
-// publications followed by exactly one RecoverComplete each (§4.2).
+// streamRecoveries replays every replay-requesting channel of one request
+// through the shared Replayer in request order. The caller has already sent
+// the bare Connected / SubscribeAck; this method only streams per-channel
+// replay publications followed by exactly one RecoverComplete each (§4.2).
 func (n *Node) streamRecoveries(ctx context.Context, c *Session, in *clientpb.InboundMessage, subs []*clientpb.Subscription, snapshot *ClusterSessionSnapshot, path string) {
 	quota := newRecoverQuota()
 	for _, sub := range subs {
-		if sub == nil || !sub.GetRecover() {
+		if sub == nil || !recoveryRequested(sub) {
 			continue
 		}
 		n.recoverSubscription(ctx, c, in, sub, snapshot, quota, path)
@@ -225,7 +234,7 @@ func (n *Node) recoverSubscription(
 		res := ChannelRecovery{Status: RecoverSkipped, Epoch: currentEpoch}
 		if sub != nil {
 			res.Channel = sub.Channel
-			if sub.Recover {
+			if recoveryRequested(sub) {
 				res.Err = errors.New("recovery skipped: empty channel")
 			}
 		}
@@ -236,7 +245,10 @@ func (n *Node) recoverSubscription(
 
 	// §4.1 cursor and sinceOffset. skip is non-empty exactly when History must
 	// not be called (wildcard / policy / no cursor and no server record).
-	cursor, cursorSet, epochReset, sinceOffset, cursorSkip := n.recoveryCursor(currentEpoch, sub, snapshot, resume, c)
+	// mode is the PRR-11 start-point selection: a position replay (cursor,
+	// server record, resume checkpoint or fresh), a rewind (newest N) or a
+	// since_time (at or after a Unix ms) replay.
+	cursor, cursorSet, epochReset, sinceOffset, mode, cursorSkip := n.recoveryCursor(currentEpoch, sub, snapshot, resume, c)
 	skip := n.recoverySkip(currentEpoch, sub, snapshot, c)
 	if skip == "" && cursorSkip != "" {
 		// The pre-History gates (recoverySkip) are the authority; recoveryCursor
@@ -245,13 +257,15 @@ func (n *Node) recoverSubscription(
 		skip = cursorSkip
 	}
 	// B1 §7.3: the pre-replay checkpoint is the recovery starting point and
-	// the conservative echo when a gap makes continuity unproven.
+	// the conservative echo when a gap makes continuity unproven. The
+	// rewind / since_time start points are position-less: an empty replay
+	// echoes nothing and merges nothing into the hub.
 	res.preReplayOffset, res.preReplaySet = cursor, cursorSet
 	res.Offset, res.OffsetSet = cursor, cursorSet
 
 	if skip != "" {
 		res.Status = RecoverSkipped
-		if sub.Recover {
+		if recoveryRequested(sub) {
 			res.Err = fmt.Errorf("recovery skipped: %s", skip)
 		}
 		return n.finishRecovery(ctx, c, in, res, path)
@@ -271,14 +285,40 @@ func (n *Node) recoverSubscription(
 		limit = 0
 	}
 
+	// PRR-11 rewind: the requested N clamps to the same effective cap (the
+	// shared MaxRecoveredPublications budget, the policy cap and the quota
+	// grant). clamped marks a window narrower than the requested N, for the
+	// honest recover_complete.truncated below.
+	rewindClamped := false
+	if mode == replayModeRewind {
+		if requested := int(sub.GetRewind()); requested < limit {
+			limit = requested
+		}
+		rewindClamped = limit < int(sub.GetRewind())
+	}
+
 	if limit == 0 {
-		// Quota exhausted: no History call, the channel is truncated with an
-		// empty batch so the client can catch up with a later request.
+		// Quota exhausted (or rewind 0 after policy clamps): no History call,
+		// the channel is truncated with an empty batch so the client can
+		// catch up with a later request.
 		res.Status = RecoverTruncated
 		return n.finishRecovery(ctx, c, in, res, path)
 	}
 
-	historyPage, err := n.broker.History(sub.Channel, sinceOffset, limit)
+	var historyPage *HistoryPage
+	var err error
+	switch mode {
+	case replayModeRewind:
+		// P1-27 rewind: the newest N retained publications (PRR-07 latest
+		// read mode), ascending, then live from the end.
+		historyPage, err = n.broker.HistoryLatest(sub.Channel, limit)
+	case replayModeSinceTime:
+		// P1-27 since_time: publications at or after the Unix ms timestamp,
+		// through the broker's time-based read mode.
+		historyPage, err = n.broker.HistorySinceTime(sub.Channel, int64(sub.GetSinceTime()), limit)
+	default:
+		historyPage, err = n.broker.History(sub.Channel, sinceOffset, limit)
+	}
 	if err != nil {
 		// The subscription is already committed and must not be rolled back:
 		// a history hiccup must not prevent the client from entering the
@@ -361,7 +401,19 @@ func (n *Node) recoverSubscription(
 	// generation unreplayed, and the client must see truncated so it can
 	// page from the echoed position; the epoch reset itself still surfaces
 	// on the wire via gap_reason=GAP_REASON_EPOCH_RESET.
-	if len(historyPubs) == limit {
+	//
+	// PRR-11 rewind deviates on purpose: a batch that fills the requested N
+	// exactly (len == limit == N, unclamped) delivered precisely what the
+	// client asked for — the oldest retained entries beyond the window are
+	// not "more of the same request", so truncated stays false. Only a
+	// CLAMPED window whose page the broker filled (older entries may exist
+	// past the clamp edge) marks truncated; a clamped window the broker
+	// could not fill replayed everything retained, which is complete too.
+	fullBatchTruncated := len(historyPubs) == limit
+	if mode == replayModeRewind {
+		fullBatchTruncated = rewindClamped && len(historyPubs) == limit
+	}
+	if fullBatchTruncated {
 		// Conservative: a full batch means the broker may have more.
 		res.Status = RecoverTruncated
 	} else if epochReset {
@@ -378,6 +430,23 @@ func (n *Node) recoverSubscription(
 	return n.finishRecovery(ctx, c, in, res, path)
 }
 
+// replayMode is the PRR-11 replay start-point selection for one channel.
+type replayMode int
+
+const (
+	// replayModePosition replays from an offset: a client cursor, the
+	// server-recorded delivered offset, a resume checkpoint, or an explicit
+	// fresh start from 0. rewind / since_time never override this mode.
+	replayModePosition replayMode = iota
+	// replayModeRewind replays the newest N retained publications (a
+	// position-less new subscription, PRR-11).
+	replayModeRewind
+	// replayModeSinceTime replays publications published at or after a Unix
+	// epoch millisecond timestamp (a position-less new subscription,
+	// PRR-11).
+	replayModeSinceTime
+)
+
 // recoveryCursor computes the authoritative pre-replay cursor for one channel
 // plus the History sinceOffset §4.1. It returns:
 //
@@ -385,10 +454,19 @@ func (n *Node) recoverSubscription(
 //	cursor/curSet   the authoritative echo position.
 //	epochReset      the offsets were invalidated by an epoch change: recover
 //	                from the beginning.
+//	mode            the replay start-point mode (position / rewind /
+//	                since_time, PRR-11).
 //
 // Only two conditions mean "from the start": sub.Fresh == true, or a stale
 // history generation (snapshot epoch or cursor epoch differing from the
 // broker epoch, both known). offset 0 alone never means from the start.
+//
+// PRR-11 precedence (design PRR-11 §3.3): a recovery position wins over
+// rewind / since_time — the resume / cursor semantics are never bypassed.
+// The rewind / since_time start points apply only to a position-less
+// non-resume subscription: a resume without a checkpoint stays skipped
+// (never replay from the beginning on takeover), and fresh=true beats both
+// (explicit from the start).
 //
 // S1M-13 (design §3.2:245-263, §10:806): on a resume the checkpoint is
 // max(S, H, C) over the values that exist — S = the snapshot's
@@ -398,17 +476,18 @@ func (n *Node) recoverSubscription(
 // cursor or a flushed offset is a legal recovery point. No upper bound is
 // checked against C — a client-claimed cursor only affects its own replay,
 // the same self-inflicted category as fresh=true.
-func (n *Node) recoveryCursor(currentEpoch string, sub *clientpb.Subscription, snapshot *ClusterSessionSnapshot, resume bool, c *Session) (cursor uint64, curSet, epochReset bool, sinceOffset uint64, skip string) {
+func (n *Node) recoveryCursor(currentEpoch string, sub *clientpb.Subscription, snapshot *ClusterSessionSnapshot, resume bool, c *Session) (cursor uint64, curSet, epochReset bool, sinceOffset uint64, mode replayMode, skip string) {
 	if sub.GetFresh() {
-		// Explicit from the start: ignore cursor.offset and server records.
-		return 0, false, false, 0, ""
+		// Explicit from the start: ignore cursor.offset and server records
+		// (and, per the PRR-11 precedence, rewind / since_time).
+		return 0, false, false, 0, replayModePosition, ""
 	}
 
 	if resume {
 		if snapshot.BrokerEpoch != "" && currentEpoch != "" && snapshot.BrokerEpoch != currentEpoch {
 			// Both epochs are known and differ: the recorded offsets belong
 			// to an invalidated history generation, recover from scratch.
-			return 0, false, true, 0, ""
+			return 0, false, true, 0, replayModePosition, ""
 		}
 		// A cursor tagged with a previous generation's epoch must not slice
 		// the new generation either — the same gate the non-resume branch
@@ -417,15 +496,17 @@ func (n *Node) recoveryCursor(currentEpoch string, sub *clientpb.Subscription, s
 		// range replays and the wire reports GAP_REASON_EPOCH_RESET.
 		if _, set := offsetFrom(sub.Cursor); set {
 			if cursorEpoch := sub.Cursor.GetStreamEpoch(); cursorEpoch != "" && currentEpoch != "" && cursorEpoch != currentEpoch {
-				return 0, false, true, 0, ""
+				return 0, false, true, 0, replayModePosition, ""
 			}
 		}
 		checkpoint, found := resumeCheckpoint(sub, snapshot)
 		if !found {
 			// S, H and C are all absent: there is no recovery point, and
 			// replaying from the beginning could flood 1000 messages on
-			// every takeover.
-			return 0, false, false, 0, "resume has no server-recorded, flushed or client cursor offset"
+			// every takeover. rewind / since_time do not rescue a
+			// checkpoint-less resume — the flood-skip is the takeover
+			// invariant, and a resume is never a "new subscription".
+			return 0, false, false, 0, replayModePosition, "resume has no server-recorded, flushed or client cursor offset"
 		}
 		// B1 §7.2 use 1 (S1M-17): the new owner adopts the resume checkpoint
 		// into its own hub right at this consumption point, BEFORE any
@@ -438,13 +519,15 @@ func (n *Node) recoveryCursor(currentEpoch string, sub *clientpb.Subscription, s
 		// no-ops for wildcards and for channels whose local registration
 		// failed (no subscription is created).
 		n.hub.MergeMaxWrittenOffset(sub.Channel, c, checkpoint)
-		return checkpoint, true, false, checkpoint + 1, ""
+		return checkpoint, true, false, checkpoint + 1, replayModePosition, ""
 	}
 
 	// Non-resume: the client cursor is a hint. A set offset (including 0) is a
 	// legal resume point; an unset cursor falls back to the server-recorded
-	// delivered offset for this session/channel, or skips to avoid flooding the
-	// full history on every re-subscribe.
+	// delivered offset for this session/channel, or — PRR-11 — to the
+	// rewind / since_time start points for a position-less subscription;
+	// without any of them it skips to avoid flooding the full history on
+	// every re-subscribe.
 	if offset, set := offsetFrom(sub.Cursor); set {
 		// An epoch-tagged cursor from a previous history generation must not
 		// be applied to the new generation's offsets: offsets are re-numbered
@@ -454,14 +537,24 @@ func (n *Node) recoveryCursor(currentEpoch string, sub *clientpb.Subscription, s
 		// restarts from scratch; this path does the same. A cursor with no
 		// epoch (legacy client) keeps the hint semantics.
 		if cursorEpoch := sub.Cursor.GetStreamEpoch(); cursorEpoch != "" && currentEpoch != "" && cursorEpoch != currentEpoch {
-			return 0, false, true, 0, ""
+			return 0, false, true, 0, replayModePosition, ""
 		}
-		return offset, true, false, offset + 1, ""
+		return offset, true, false, offset + 1, replayModePosition, ""
 	}
 	if delivered := n.deliveredOffset(c, sub.Channel); delivered > 0 {
-		return delivered, true, false, delivered + 1, ""
+		return delivered, true, false, delivered + 1, replayModePosition, ""
 	}
-	return 0, false, false, 0, "no cursor and no server-recorded delivered offset"
+	// PRR-11: no recovery position exists — rewind and since_time pick their
+	// replay start here. They are mutually exclusive by request validation
+	// (session plane BAD_REQUEST); if both arrive anyway, rewind wins the
+	// tie deterministically.
+	if sub.GetRewind() > 0 {
+		return 0, false, false, 0, replayModeRewind, ""
+	}
+	if sub.GetSinceTime() > 0 {
+		return 0, false, false, 0, replayModeSinceTime, ""
+	}
+	return 0, false, false, 0, replayModePosition, "no cursor and no server-recorded delivered offset"
 }
 
 // resumeCheckpoint computes the S1M-13 resume checkpoint max(S, H, C) over
@@ -494,9 +587,10 @@ func resumeCheckpoint(sub *clientpb.Subscription, snapshot *ClusterSessionSnapsh
 // Only a gate order that skips BEFORE History may skip; everything else
 // streams. The resume gate is the same predicate recoveryCursor applies
 // (S1M-13: skip only when S, H and C are ALL absent — never replay a resume
-// from the beginning).
+// from the beginning; PRR-11: rewind / since_time do not rescue a
+// checkpoint-less resume either).
 func (n *Node) recoverySkip(currentEpoch string, sub *clientpb.Subscription, snapshot *ClusterSessionSnapshot, c *Session) string {
-	if !sub.Recover {
+	if !recoveryRequested(sub) {
 		return "recover not requested"
 	}
 	if topics.IsWildcard(sub.Channel) {
@@ -533,6 +627,11 @@ func (n *Node) recoverySkip(currentEpoch string, sub *clientpb.Subscription, sna
 	// No hint: fall back to the server-recorded delivered offset; without one
 	// the channel is skipped.
 	if delivered := n.deliveredOffset(c, sub.Channel); delivered > 0 {
+		return ""
+	}
+	// PRR-11: a position-less subscription with a rewind / since_time start
+	// point always runs its History read (latest window / time bound).
+	if sub.GetRewind() > 0 || sub.GetSinceTime() > 0 {
 		return ""
 	}
 	return "no cursor and no server-recorded delivered offset"
@@ -608,10 +707,13 @@ func (n *Node) finishRecovery(ctx context.Context, c *Session, in *clientpb.Inbo
 		}
 		switch res.Status {
 		case RecoverFailed:
+			// Fixed wire copy (D8): the broker error behind the failure is
+			// logged below ("error" field) — Error.message is not a contract
+			// field, so it never carries the raw text.
 			complete.Error = &sharedv2.Error{
 				Code:    "RECOVER_FAILED",
 				Type:    "recover_error",
-				Message: res.Err.Error(),
+				Message: "history recovery failed",
 			}
 		case RecoverSkipped:
 			if res.Err != nil {
@@ -672,18 +774,39 @@ func (n *Node) finishRecovery(ctx context.Context, c *Session, in *clientpb.Inbo
 	return res
 }
 
+// publicationClientInfo maps a Publication's server-stamped publisher
+// identity (PRR-10) into the client Message's client_info, mirroring the
+// session hub's fan-out assembly. Nil (server-side publications) maps to
+// nil, which renders as an absent field on the wire.
+func publicationClientInfo(ci *stream.ClientInfo) *clientpb.ClientInfo {
+	if ci == nil {
+		return nil
+	}
+	return &clientpb.ClientInfo{
+		UserId:    ci.UserID,
+		ClientId:  ci.ClientID,
+		SessionId: ci.SessionID,
+	}
+}
+
 // publicationToClient converts one broker publication into the client
-// protocol Publication envelope (v2, one message per frame). Replay delivery
+// protocol MessageBatch envelope (v2, one message per frame). Replay delivery
 // sets replay=true. Realtime delivery and recovery share the stable
 // channel-offset message ID so clients can deduplicate.
-func publicationToClient(channel string, pub *Publication, replay bool) *clientpb.Publication {
-	return &clientpb.Publication{
+//
+// PRR-10 (P1-9): publish_time carries the publication's stored Time — the
+// original server-stamped publish time persisted with history — never the
+// replay send time; client_info carries the identity stamped at publish.
+func publicationToClient(channel string, pub *Publication, replay bool) *clientpb.MessageBatch {
+	return &clientpb.MessageBatch{
 		Messages: []*clientpb.Message{
 			{
-				Id:       publicationID(channel, pub.Offset),
-				Channel:  channel,
-				Position: shared.PositionFrom(pub.Epoch, pub.Offset, true),
-				Payload:  pub.PayloadProtoV2(),
+				Id:          publicationID(channel, pub.Offset),
+				Channel:     channel,
+				Position:    shared.PositionFrom(pub.Epoch, pub.Offset, true),
+				Payload:     pub.PayloadProtoV2(),
+				PublishTime: pub.Time,
+				ClientInfo:  publicationClientInfo(pub.ClientInfo),
 				Metadata: func() *sharedv2.Metadata {
 					if len(pub.Metadata) == 0 {
 						return nil

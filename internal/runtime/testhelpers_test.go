@@ -77,8 +77,8 @@ func recoverCompletes(msgs []*clientpb.OutboundMessage) []*clientpb.RecoverCompl
 
 // replayPublications returns the replay Publications (every message carries
 // replay=true) in wire order; live publications are filtered out.
-func replayPublications(msgs []*clientpb.OutboundMessage) []*clientpb.Publication {
-	var out []*clientpb.Publication
+func replayPublications(msgs []*clientpb.OutboundMessage) []*clientpb.MessageBatch {
+	var out []*clientpb.MessageBatch
 	for _, m := range msgs {
 		pub := m.GetPublication()
 		if pub == nil {
@@ -100,7 +100,7 @@ func replayPublications(msgs []*clientpb.OutboundMessage) []*clientpb.Publicatio
 // publicationOffsets flattens the messages of a publication batch into their
 // position offsets. Unset offsets are omitted (transient frames are expected
 // to be absent from recovery lists anyway).
-func publicationOffsets(pubs []*clientpb.Publication) []uint64 {
+func publicationOffsets(pubs []*clientpb.MessageBatch) []uint64 {
 	var offsets []uint64
 	for _, pub := range pubs {
 		for _, m := range pub.GetMessages() {

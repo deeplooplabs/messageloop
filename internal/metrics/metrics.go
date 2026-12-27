@@ -140,6 +140,12 @@ type Metrics struct {
 	// max_connects_per_second × alive nodes.
 	AuthCacheHits   prometheus.Counter
 	AuthCacheMisses prometheus.Counter
+	// PublishIdempotentDuplicates counts publishes suppressed by the PRR-13
+	// idempotency window (P0-2/D2-B): a publish whose (channel, key) pair was
+	// already published inside the window, where the caller received the
+	// first publication's ack position instead. Unlabeled by design — a
+	// channel label would make the series cardinality client-controlled.
+	PublishIdempotentDuplicates prometheus.Counter
 }
 
 // NewMetrics creates and registers all Prometheus metrics.
@@ -407,12 +413,17 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		AuthCacheHits: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: "messageloop",
 			Name:      "auth_cache_hits_total",
-			Help:      "Total number of $authenticate calls answered from the optional auth result cache.",
+			Help:      "Total number of auth cache hits.",
 		}),
 		AuthCacheMisses: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: "messageloop",
 			Name:      "auth_cache_misses_total",
-			Help:      "Total number of $authenticate calls that missed the optional auth result cache (backend rejections and errors included — only successes are cached).",
+			Help:      "Total number of auth cache misses.",
+		}),
+		PublishIdempotentDuplicates: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: "messageloop",
+			Name:      "publish_idempotent_duplicates_total",
+			Help:      "Total number of publishes deduplicated by the idempotency window (the caller received the first publication's ack position).",
 		}),
 	}
 	reg.MustRegister(
@@ -471,6 +482,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		m.RedirectsSent,
 		m.AuthCacheHits,
 		m.AuthCacheMisses,
+		m.PublishIdempotentDuplicates,
 	)
 	return m
 }

@@ -14,6 +14,7 @@ import {
   setRPCTimeout,
   setToken,
   setVersion,
+  PresenceAction,
   type PresenceEvent,
   type PresenceSnapshot,
   type ReceivedMessage,
@@ -127,8 +128,13 @@ async function connect(): Promise<void> {
   });
 
   client.onPresence((ev: PresenceEvent) => {
-    const action = ev.action === "leave" ? "left" : "joined";
-    appendMessage(ev.channel, 0n, { kind: "system", text: `${ev.info.userId || ev.info.clientId} ${action}` }, "");
+    const verb =
+      ev.action === PresenceAction.LEAVE
+        ? "left"
+        : ev.action === PresenceAction.UPDATE
+          ? "updated their status"
+          : "joined";
+    appendMessage(ev.channel, 0n, { kind: "system", text: `${ev.info.userId || ev.info.clientId} ${verb}` }, "");
   });
 
   client.onPresenceSnapshot((snap: PresenceSnapshot) => {

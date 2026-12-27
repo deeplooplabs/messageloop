@@ -82,12 +82,10 @@ func (s *authService) Authenticate(ctx context.Context, req *proxy.AuthenticateR
 		return nil, rpcError("INVALID_CREDENTIALS", "unknown token: "+req.GetToken())
 	}
 	log.Printf("[auth] client=%s user=%s role=%s", req.GetClientId(), user.Name, user.Role)
+	// The server reads only id (and namespace) from UserInfo; the rest of the
+	// user profile lives in application payloads, not the auth response.
 	return &proxy.UserInfo{
-		Id:         user.ID,
-		Username:   user.Name,
-		Token:      req.GetToken(),
-		ClientType: req.GetClientType(),
-		ClientId:   req.GetClientId(),
+		Id: user.ID,
 	}, nil
 }
 
@@ -172,7 +170,10 @@ func (s *rpcService) handleStats(ctx context.Context, req *proxy.RPCRequest) (*p
 	if history, herr := s.api.History(ctx, s.room, 0, 5); herr == nil {
 		b.WriteString(fmt.Sprintf("last %d messages in %s:\n", len(history), s.room))
 		for _, pub := range history {
-			b.WriteString(fmt.Sprintf("  #%d %s\n", pub.GetPosition().GetOffset(), pub.Id))
+			// HistoryPublication has no publisher id (D14): the message id
+			// convention is <channel>-<offset>.
+			offset := pub.GetPosition().GetOffset()
+			b.WriteString(fmt.Sprintf("  #%d %s-%d\n", offset, s.room, offset))
 		}
 	}
 	return &proxy.RPCResponse{
@@ -197,7 +198,10 @@ func (s *rpcService) handleHistory(ctx context.Context, req *proxy.RPCRequest) (
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("history of %s (%d entries):\n", s.room, len(history)))
 	for _, pub := range history {
-		b.WriteString(fmt.Sprintf("  #%d %s\n", pub.GetPosition().GetOffset(), pub.Id))
+		// HistoryPublication has no publisher id (D14): the message id
+		// convention is <channel>-<offset>.
+		offset := pub.GetPosition().GetOffset()
+		b.WriteString(fmt.Sprintf("  #%d %s-%d\n", offset, s.room, offset))
 	}
 	return &proxy.RPCResponse{
 		Payload: proxyserver.NewTextPayload(b.String()),
@@ -267,28 +271,48 @@ type lifecycleService struct {
 	room string
 }
 
-// OnConnected implements proxyserver.LifecycleHandler.
+// OnConnected implements proxyserver.LifecycleHandler. The request carries
+// the explicit SessionIdentity block (PRR-06); user_id is the authenticated
+// user ID.
 func (s *lifecycleService) OnConnected(ctx context.Context, req *proxy.OnConnectedRequest) error {
-	log.Printf("[lifecycle] connected session=%s user=%s", req.GetSessionId(), req.GetUsername())
-	return s.announce(req.GetUsername() + " joined the room")
+	id := req.GetIdentity()
+	log.Printf("[lifecycle] connected session=%s user=%s client=%s (%s) namespace=%s",
+		id.GetSessionId(), id.GetUserId(), id.GetClientId(), id.GetClientType(), id.GetNamespace())
+	return s.announce(displayName(id.GetUserId()) + " joined the room")
 }
 
 // OnDisconnected implements proxyserver.LifecycleHandler.
 func (s *lifecycleService) OnDisconnected(ctx context.Context, req *proxy.OnDisconnectedRequest) error {
-	log.Printf("[lifecycle] disconnected session=%s user=%s", req.GetSessionId(), req.GetUsername())
-	return s.announce(req.GetUsername() + " left the room")
+	id := req.GetIdentity()
+	log.Printf("[lifecycle] disconnected session=%s user=%s code=%d reason=%s",
+		id.GetSessionId(), id.GetUserId(), req.GetCode(), req.GetReason())
+	return s.announce(displayName(id.GetUserId()) + " left the room")
 }
 
 // OnSubscribed implements proxyserver.LifecycleHandler.
 func (s *lifecycleService) OnSubscribed(ctx context.Context, req *proxy.OnSubscribedRequest) error {
-	log.Printf("[lifecycle] subscribed session=%s channel=%s user=%s", req.GetSessionId(), req.GetChannel(), req.GetUsername())
+	id := req.GetIdentity()
+	log.Printf("[lifecycle] subscribed session=%s channel=%s user=%s", id.GetSessionId(), req.GetChannel(), id.GetUserId())
 	return nil
 }
 
 // OnUnsubscribed implements proxyserver.LifecycleHandler.
 func (s *lifecycleService) OnUnsubscribed(ctx context.Context, req *proxy.OnUnsubscribedRequest) error {
-	log.Printf("[lifecycle] unsubscribed session=%s channel=%s user=%s", req.GetSessionId(), req.GetChannel(), req.GetUsername())
+	id := req.GetIdentity()
+	log.Printf("[lifecycle] unsubscribed session=%s channel=%s user=%s", id.GetSessionId(), req.GetChannel(), id.GetUserId())
 	return nil
+}
+
+// displayName maps a proxy identity user ID back to the demo's display name,
+// falling back to the raw ID for unknown users (e.g. unauthenticated
+// sessions, whose identity fields arrive empty).
+func displayName(userID string) string {
+	for _, u := range chatroom.Users {
+		if u.ID == userID {
+			return u.Name
+		}
+	}
+	return userID
 }
 
 // announce publishes a transient system message to the lobby.

@@ -4,7 +4,11 @@
 // 	protoc        (unknown)
 // source: messageloop/server/v2/api.proto
 
-// buf:lint:ignore PACKAGE_DIRECTORY_MATCH
+// MessageLoop Server API v2
+//
+// Administrative RPCs for trusted server-side callers: publish, subscribe
+// and unsubscribe management, disconnect, survey, presence, history, and
+// channel listing.
 
 package serverv2
 
@@ -153,7 +157,9 @@ func (x *PublishRequest) GetPublications() []*Publication {
 }
 
 type PublishResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// One result per request publication, in request order.
+	Results       []*PublicationResult `protobuf:"bytes,1,rep,name=results,proto3" json:"results,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -188,6 +194,176 @@ func (*PublishResponse) Descriptor() ([]byte, []int) {
 	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{2}
 }
 
+func (x *PublishResponse) GetResults() []*PublicationResult {
+	if x != nil {
+		return x.Results
+	}
+	return nil
+}
+
+// Outcome of one PublishRequest publication: the caller's id echoed back
+// plus one TargetResult per attempted target.
+type PublicationResult struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Echo of the corresponding Publication.id (the caller's correlation key).
+	Id string `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	// One entry per target (session targets from the explicit list and user
+	// fan-out, then channel targets, in request order). Out-of-scope targets
+	// report their erasure; a publication whose payload cannot be encoded
+	// reports every named target with the encode failure; a publication with
+	// no destination attempts nothing and carries no targets.
+	Targets       []*TargetResult `protobuf:"bytes,2,rep,name=targets,proto3" json:"targets,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PublicationResult) Reset() {
+	*x = PublicationResult{}
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PublicationResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PublicationResult) ProtoMessage() {}
+
+func (x *PublicationResult) ProtoReflect() protoreflect.Message {
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PublicationResult.ProtoReflect.Descriptor instead.
+func (*PublicationResult) Descriptor() ([]byte, []int) {
+	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *PublicationResult) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *PublicationResult) GetTargets() []*TargetResult {
+	if x != nil {
+		return x.Targets
+	}
+	return nil
+}
+
+// Outcome of one publish target.
+type TargetResult struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Types that are valid to be assigned to Target:
+	//
+	//	*TargetResult_Channel
+	//	*TargetResult_SessionId
+	Target isTargetResult_Target `protobuf_oneof:"target"`
+	// Stream position when the publication entered the channel's history.
+	// Unset for session-directed deliveries (no channel position) and for
+	// transient publications (add_history=false or a transient-only channel).
+	Position *v2.Position `protobuf:"bytes,3,opt,name=position,proto3" json:"position,omitempty"`
+	// Failure reason; unset on success.
+	Error         *v2.Error `protobuf:"bytes,4,opt,name=error,proto3" json:"error,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TargetResult) Reset() {
+	*x = TargetResult{}
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TargetResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TargetResult) ProtoMessage() {}
+
+func (x *TargetResult) ProtoReflect() protoreflect.Message {
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TargetResult.ProtoReflect.Descriptor instead.
+func (*TargetResult) Descriptor() ([]byte, []int) {
+	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *TargetResult) GetTarget() isTargetResult_Target {
+	if x != nil {
+		return x.Target
+	}
+	return nil
+}
+
+func (x *TargetResult) GetChannel() string {
+	if x != nil {
+		if x, ok := x.Target.(*TargetResult_Channel); ok {
+			return x.Channel
+		}
+	}
+	return ""
+}
+
+func (x *TargetResult) GetSessionId() string {
+	if x != nil {
+		if x, ok := x.Target.(*TargetResult_SessionId); ok {
+			return x.SessionId
+		}
+	}
+	return ""
+}
+
+func (x *TargetResult) GetPosition() *v2.Position {
+	if x != nil {
+		return x.Position
+	}
+	return nil
+}
+
+func (x *TargetResult) GetError() *v2.Error {
+	if x != nil {
+		return x.Error
+	}
+	return nil
+}
+
+type isTargetResult_Target interface {
+	isTargetResult_Target()
+}
+
+type TargetResult_Channel struct {
+	Channel string `protobuf:"bytes,1,opt,name=channel,proto3,oneof"`
+}
+
+type TargetResult_SessionId struct {
+	SessionId string `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3,oneof"`
+}
+
+func (*TargetResult_Channel) isTargetResult_Target() {}
+
+func (*TargetResult_SessionId) isTargetResult_Target() {}
+
 type SurveyRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
@@ -201,7 +377,7 @@ type SurveyRequest struct {
 
 func (x *SurveyRequest) Reset() {
 	*x = SurveyRequest{}
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[3]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -213,7 +389,7 @@ func (x *SurveyRequest) String() string {
 func (*SurveyRequest) ProtoMessage() {}
 
 func (x *SurveyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[3]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -226,7 +402,7 @@ func (x *SurveyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SurveyRequest.ProtoReflect.Descriptor instead.
 func (*SurveyRequest) Descriptor() ([]byte, []int) {
-	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{3}
+	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *SurveyRequest) GetRequestId() string {
@@ -265,16 +441,20 @@ func (x *SurveyRequest) GetTimeoutMs() int32 {
 }
 
 type SurveyResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	Results       []*SurveyResult        `protobuf:"bytes,2,rep,name=results,proto3" json:"results,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	RequestId string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	Results   []*SurveyResult        `protobuf:"bytes,2,rep,name=results,proto3" json:"results,omitempty"`
+	// Number of sessions that actually received the survey request: local
+	// sends plus every cluster node's sends. A node that failed contributes 0
+	// (and reports its failure as an empty-session_id result row).
+	Asked         int32 `protobuf:"varint,3,opt,name=asked,proto3" json:"asked,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SurveyResponse) Reset() {
 	*x = SurveyResponse{}
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[4]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -286,7 +466,7 @@ func (x *SurveyResponse) String() string {
 func (*SurveyResponse) ProtoMessage() {}
 
 func (x *SurveyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[4]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -299,7 +479,7 @@ func (x *SurveyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SurveyResponse.ProtoReflect.Descriptor instead.
 func (*SurveyResponse) Descriptor() ([]byte, []int) {
-	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{4}
+	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *SurveyResponse) GetRequestId() string {
@@ -316,6 +496,13 @@ func (x *SurveyResponse) GetResults() []*SurveyResult {
 	return nil
 }
 
+func (x *SurveyResponse) GetAsked() int32 {
+	if x != nil {
+		return x.Asked
+	}
+	return 0
+}
+
 type SurveyResult struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
@@ -328,7 +515,7 @@ type SurveyResult struct {
 
 func (x *SurveyResult) Reset() {
 	*x = SurveyResult{}
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[5]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -340,7 +527,7 @@ func (x *SurveyResult) String() string {
 func (*SurveyResult) ProtoMessage() {}
 
 func (x *SurveyResult) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[5]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -353,7 +540,7 @@ func (x *SurveyResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SurveyResult.ProtoReflect.Descriptor instead.
 func (*SurveyResult) Descriptor() ([]byte, []int) {
-	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{5}
+	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *SurveyResult) GetSessionId() string {
@@ -387,9 +574,12 @@ func (x *SurveyResult) GetError() *v2.Error {
 type DisconnectRequest struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Sessions []string               `protobuf:"bytes,1,rep,name=sessions,proto3" json:"sessions,omitempty"`
-	Code     uint32                 `protobuf:"varint,2,opt,name=code,proto3" json:"code,omitempty"`
-	Reason   string                 `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
-	Users    []string               `protobuf:"bytes,4,rep,name=users,proto3" json:"users,omitempty"`
+	// Disconnect code delivered to the sessions. Valid values: 0 (unspecified),
+	// 3000 (normal closure), and 3500-3516; anything else is rejected with
+	// InvalidArgument. WebSocket close frames carry the code in 16 bits.
+	Code   uint32   `protobuf:"varint,2,opt,name=code,proto3" json:"code,omitempty"`
+	Reason string   `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
+	Users  []string `protobuf:"bytes,4,rep,name=users,proto3" json:"users,omitempty"`
 	// Namespace scopes the users expansion (required when users is non-empty).
 	Namespace     string `protobuf:"bytes,5,opt,name=namespace,proto3" json:"namespace,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -398,7 +588,7 @@ type DisconnectRequest struct {
 
 func (x *DisconnectRequest) Reset() {
 	*x = DisconnectRequest{}
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[6]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -410,7 +600,7 @@ func (x *DisconnectRequest) String() string {
 func (*DisconnectRequest) ProtoMessage() {}
 
 func (x *DisconnectRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[6]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -423,7 +613,7 @@ func (x *DisconnectRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DisconnectRequest.ProtoReflect.Descriptor instead.
 func (*DisconnectRequest) Descriptor() ([]byte, []int) {
-	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{6}
+	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *DisconnectRequest) GetSessions() []string {
@@ -470,7 +660,7 @@ type DisconnectResponse struct {
 
 func (x *DisconnectResponse) Reset() {
 	*x = DisconnectResponse{}
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[7]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -482,7 +672,7 @@ func (x *DisconnectResponse) String() string {
 func (*DisconnectResponse) ProtoMessage() {}
 
 func (x *DisconnectResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[7]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -495,7 +685,7 @@ func (x *DisconnectResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DisconnectResponse.ProtoReflect.Descriptor instead.
 func (*DisconnectResponse) Descriptor() ([]byte, []int) {
-	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{7}
+	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *DisconnectResponse) GetResults() map[string]bool {
@@ -518,7 +708,7 @@ type SubscribeRequest struct {
 
 func (x *SubscribeRequest) Reset() {
 	*x = SubscribeRequest{}
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[8]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -530,7 +720,7 @@ func (x *SubscribeRequest) String() string {
 func (*SubscribeRequest) ProtoMessage() {}
 
 func (x *SubscribeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[8]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -543,7 +733,7 @@ func (x *SubscribeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubscribeRequest.ProtoReflect.Descriptor instead.
 func (*SubscribeRequest) Descriptor() ([]byte, []int) {
-	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{8}
+	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *SubscribeRequest) GetSessionId() string {
@@ -583,7 +773,7 @@ type SubscribeResponse struct {
 
 func (x *SubscribeResponse) Reset() {
 	*x = SubscribeResponse{}
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[9]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -595,7 +785,7 @@ func (x *SubscribeResponse) String() string {
 func (*SubscribeResponse) ProtoMessage() {}
 
 func (x *SubscribeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[9]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -608,7 +798,7 @@ func (x *SubscribeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubscribeResponse.ProtoReflect.Descriptor instead.
 func (*SubscribeResponse) Descriptor() ([]byte, []int) {
-	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{9}
+	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *SubscribeResponse) GetResults() map[string]bool {
@@ -631,7 +821,7 @@ type UnsubscribeRequest struct {
 
 func (x *UnsubscribeRequest) Reset() {
 	*x = UnsubscribeRequest{}
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[10]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -643,7 +833,7 @@ func (x *UnsubscribeRequest) String() string {
 func (*UnsubscribeRequest) ProtoMessage() {}
 
 func (x *UnsubscribeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[10]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -656,7 +846,7 @@ func (x *UnsubscribeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnsubscribeRequest.ProtoReflect.Descriptor instead.
 func (*UnsubscribeRequest) Descriptor() ([]byte, []int) {
-	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{10}
+	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *UnsubscribeRequest) GetSessionId() string {
@@ -696,7 +886,7 @@ type UnsubscribeResponse struct {
 
 func (x *UnsubscribeResponse) Reset() {
 	*x = UnsubscribeResponse{}
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[11]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -708,7 +898,7 @@ func (x *UnsubscribeResponse) String() string {
 func (*UnsubscribeResponse) ProtoMessage() {}
 
 func (x *UnsubscribeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[11]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -721,7 +911,7 @@ func (x *UnsubscribeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnsubscribeResponse.ProtoReflect.Descriptor instead.
 func (*UnsubscribeResponse) Descriptor() ([]byte, []int) {
-	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{11}
+	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *UnsubscribeResponse) GetResults() map[string]bool {
@@ -740,7 +930,7 @@ type GetPresenceRequest struct {
 
 func (x *GetPresenceRequest) Reset() {
 	*x = GetPresenceRequest{}
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[12]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -752,7 +942,7 @@ func (x *GetPresenceRequest) String() string {
 func (*GetPresenceRequest) ProtoMessage() {}
 
 func (x *GetPresenceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[12]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -765,7 +955,7 @@ func (x *GetPresenceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetPresenceRequest.ProtoReflect.Descriptor instead.
 func (*GetPresenceRequest) Descriptor() ([]byte, []int) {
-	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{12}
+	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *GetPresenceRequest) GetChannel() string {
@@ -776,15 +966,22 @@ func (x *GetPresenceRequest) GetChannel() string {
 }
 
 type GetPresenceResponse struct {
-	state         protoimpl.MessageState   `protogen:"open.v1"`
-	Clients       map[string]*PresenceInfo `protobuf:"bytes,1,rep,name=clients,proto3" json:"clients,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Channel members keyed by session ID.
+	Clients map[string]*v2.PresenceInfo `protobuf:"bytes,1,rep,name=clients,proto3" json:"clients,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Total channel occupancy, including clients dropped from clients by the
+	// snapshot truncation policy.
+	Occupancy int32 `protobuf:"varint,2,opt,name=occupancy,proto3" json:"occupancy,omitempty"`
+	// True when clients was truncated to the snapshot policy limit (callers
+	// without presence.large_snapshot).
+	Truncated     bool `protobuf:"varint,3,opt,name=truncated,proto3" json:"truncated,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *GetPresenceResponse) Reset() {
 	*x = GetPresenceResponse{}
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[13]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -796,7 +993,7 @@ func (x *GetPresenceResponse) String() string {
 func (*GetPresenceResponse) ProtoMessage() {}
 
 func (x *GetPresenceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[13]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -809,96 +1006,46 @@ func (x *GetPresenceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetPresenceResponse.ProtoReflect.Descriptor instead.
 func (*GetPresenceResponse) Descriptor() ([]byte, []int) {
-	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{13}
+	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{15}
 }
 
-func (x *GetPresenceResponse) GetClients() map[string]*PresenceInfo {
+func (x *GetPresenceResponse) GetClients() map[string]*v2.PresenceInfo {
 	if x != nil {
 		return x.Clients
 	}
 	return nil
 }
 
-type PresenceInfo struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	UserId        string                 `protobuf:"bytes,2,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
-	ClientId      string                 `protobuf:"bytes,3,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"` // Connect.client_id（设备/端），不是 session
-	ConnectedAt   int64                  `protobuf:"varint,4,opt,name=connected_at,json=connectedAt,proto3" json:"connected_at,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *PresenceInfo) Reset() {
-	*x = PresenceInfo{}
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[14]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *PresenceInfo) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*PresenceInfo) ProtoMessage() {}
-
-func (x *PresenceInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[14]
+func (x *GetPresenceResponse) GetOccupancy() int32 {
 	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use PresenceInfo.ProtoReflect.Descriptor instead.
-func (*PresenceInfo) Descriptor() ([]byte, []int) {
-	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{14}
-}
-
-func (x *PresenceInfo) GetSessionId() string {
-	if x != nil {
-		return x.SessionId
-	}
-	return ""
-}
-
-func (x *PresenceInfo) GetUserId() string {
-	if x != nil {
-		return x.UserId
-	}
-	return ""
-}
-
-func (x *PresenceInfo) GetClientId() string {
-	if x != nil {
-		return x.ClientId
-	}
-	return ""
-}
-
-func (x *PresenceInfo) GetConnectedAt() int64 {
-	if x != nil {
-		return x.ConnectedAt
+		return x.Occupancy
 	}
 	return 0
 }
 
+func (x *GetPresenceResponse) GetTruncated() bool {
+	if x != nil {
+		return x.Truncated
+	}
+	return false
+}
+
 type GetHistoryRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Channel       string                 `protobuf:"bytes,1,opt,name=channel,proto3" json:"channel,omitempty"`
-	Since         *v2.Position           `protobuf:"bytes,2,opt,name=since,proto3" json:"since,omitempty"`
-	Limit         int32                  `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Channel string                 `protobuf:"bytes,1,opt,name=channel,proto3" json:"channel,omitempty"`
+	Since   *v2.Position           `protobuf:"bytes,2,opt,name=since,proto3" json:"since,omitempty"`
+	Limit   int32                  `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
+	// Latest-N read mode: ignore since and return the newest limit retained
+	// publications in ascending order. Publications are always returned in
+	// ascending offset order in both modes.
+	Latest        bool `protobuf:"varint,4,opt,name=latest,proto3" json:"latest,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *GetHistoryRequest) Reset() {
 	*x = GetHistoryRequest{}
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[15]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -910,7 +1057,7 @@ func (x *GetHistoryRequest) String() string {
 func (*GetHistoryRequest) ProtoMessage() {}
 
 func (x *GetHistoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[15]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -923,7 +1070,7 @@ func (x *GetHistoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetHistoryRequest.ProtoReflect.Descriptor instead.
 func (*GetHistoryRequest) Descriptor() ([]byte, []int) {
-	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{15}
+	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *GetHistoryRequest) GetChannel() string {
@@ -947,16 +1094,36 @@ func (x *GetHistoryRequest) GetLimit() int32 {
 	return 0
 }
 
+func (x *GetHistoryRequest) GetLatest() bool {
+	if x != nil {
+		return x.Latest
+	}
+	return false
+}
+
 type GetHistoryResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Publications  []*HistoryPublication  `protobuf:"bytes,1,rep,name=publications,proto3" json:"publications,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Publications []*HistoryPublication  `protobuf:"bytes,1,rep,name=publications,proto3" json:"publications,omitempty"`
+	// Cursor for the next since-mode page: the last returned publication's
+	// offset + 1 (same epoch), or the requested since offset when the page is
+	// empty. Unset in latest mode — to keep reading forward (newer) from a
+	// latest page, pass its oldest publication's offset + 1 as since.
+	NextSince *v2.Position `protobuf:"bytes,2,opt,name=next_since,json=nextSince,proto3" json:"next_since,omitempty"`
+	// True when the retained history still has entries beyond this page:
+	// newer than the page in since mode, older than the page's oldest entry
+	// in latest mode.
+	HasMore bool `protobuf:"varint,3,opt,name=has_more,json=hasMore,proto3" json:"has_more,omitempty"`
+	// True when the page cannot prove full coverage of the retained range
+	// (reported truthfully in both modes).
+	Gap           bool         `protobuf:"varint,4,opt,name=gap,proto3" json:"gap,omitempty"`
+	GapReason     v2.GapReason `protobuf:"varint,5,opt,name=gap_reason,json=gapReason,proto3,enum=messageloop.shared.v2.GapReason" json:"gap_reason,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *GetHistoryResponse) Reset() {
 	*x = GetHistoryResponse{}
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[16]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -968,7 +1135,7 @@ func (x *GetHistoryResponse) String() string {
 func (*GetHistoryResponse) ProtoMessage() {}
 
 func (x *GetHistoryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[16]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -981,7 +1148,7 @@ func (x *GetHistoryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetHistoryResponse.ProtoReflect.Descriptor instead.
 func (*GetHistoryResponse) Descriptor() ([]byte, []int) {
-	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{16}
+	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *GetHistoryResponse) GetPublications() []*HistoryPublication {
@@ -991,12 +1158,39 @@ func (x *GetHistoryResponse) GetPublications() []*HistoryPublication {
 	return nil
 }
 
+func (x *GetHistoryResponse) GetNextSince() *v2.Position {
+	if x != nil {
+		return x.NextSince
+	}
+	return nil
+}
+
+func (x *GetHistoryResponse) GetHasMore() bool {
+	if x != nil {
+		return x.HasMore
+	}
+	return false
+}
+
+func (x *GetHistoryResponse) GetGap() bool {
+	if x != nil {
+		return x.Gap
+	}
+	return false
+}
+
+func (x *GetHistoryResponse) GetGapReason() v2.GapReason {
+	if x != nil {
+		return x.GapReason
+	}
+	return v2.GapReason(0)
+}
+
 type HistoryPublication struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Position      *v2.Position           `protobuf:"bytes,1,opt,name=position,proto3" json:"position,omitempty"`
 	Payload       *v2.Payload            `protobuf:"bytes,2,opt,name=payload,proto3" json:"payload,omitempty"`
 	Time          int64                  `protobuf:"varint,3,opt,name=time,proto3" json:"time,omitempty"`
-	Id            string                 `protobuf:"bytes,4,opt,name=id,proto3" json:"id,omitempty"`
 	Metadata      *v2.Metadata           `protobuf:"bytes,5,opt,name=metadata,proto3" json:"metadata,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1004,7 +1198,7 @@ type HistoryPublication struct {
 
 func (x *HistoryPublication) Reset() {
 	*x = HistoryPublication{}
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[17]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1016,7 +1210,7 @@ func (x *HistoryPublication) String() string {
 func (*HistoryPublication) ProtoMessage() {}
 
 func (x *HistoryPublication) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[17]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1029,7 +1223,7 @@ func (x *HistoryPublication) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HistoryPublication.ProtoReflect.Descriptor instead.
 func (*HistoryPublication) Descriptor() ([]byte, []int) {
-	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{17}
+	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *HistoryPublication) GetPosition() *v2.Position {
@@ -1053,13 +1247,6 @@ func (x *HistoryPublication) GetTime() int64 {
 	return 0
 }
 
-func (x *HistoryPublication) GetId() string {
-	if x != nil {
-		return x.Id
-	}
-	return ""
-}
-
 func (x *HistoryPublication) GetMetadata() *v2.Metadata {
 	if x != nil {
 		return x.Metadata
@@ -1075,7 +1262,7 @@ type GetChannelsRequest struct {
 
 func (x *GetChannelsRequest) Reset() {
 	*x = GetChannelsRequest{}
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[18]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1087,7 +1274,7 @@ func (x *GetChannelsRequest) String() string {
 func (*GetChannelsRequest) ProtoMessage() {}
 
 func (x *GetChannelsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[18]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1100,7 +1287,7 @@ func (x *GetChannelsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetChannelsRequest.ProtoReflect.Descriptor instead.
 func (*GetChannelsRequest) Descriptor() ([]byte, []int) {
-	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{18}
+	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{19}
 }
 
 type GetChannelsResponse struct {
@@ -1112,7 +1299,7 @@ type GetChannelsResponse struct {
 
 func (x *GetChannelsResponse) Reset() {
 	*x = GetChannelsResponse{}
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[19]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1124,7 +1311,7 @@ func (x *GetChannelsResponse) String() string {
 func (*GetChannelsResponse) ProtoMessage() {}
 
 func (x *GetChannelsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[19]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1137,7 +1324,7 @@ func (x *GetChannelsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetChannelsResponse.ProtoReflect.Descriptor instead.
 func (*GetChannelsResponse) Descriptor() ([]byte, []int) {
-	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{19}
+	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *GetChannelsResponse) GetChannels() []*ChannelInfo {
@@ -1157,7 +1344,7 @@ type ChannelInfo struct {
 
 func (x *ChannelInfo) Reset() {
 	*x = ChannelInfo{}
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[20]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1169,7 +1356,7 @@ func (x *ChannelInfo) String() string {
 func (*ChannelInfo) ProtoMessage() {}
 
 func (x *ChannelInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[20]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1182,7 +1369,7 @@ func (x *ChannelInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChannelInfo.ProtoReflect.Descriptor instead.
 func (*ChannelInfo) Descriptor() ([]byte, []int) {
-	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{20}
+	return file_messageloop_server_v2_api_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *ChannelInfo) GetName() string {
@@ -1208,7 +1395,7 @@ type Publication_Options struct {
 
 func (x *Publication_Options) Reset() {
 	*x = Publication_Options{}
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[21]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1220,7 +1407,7 @@ func (x *Publication_Options) String() string {
 func (*Publication_Options) ProtoMessage() {}
 
 func (x *Publication_Options) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[21]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1257,7 +1444,7 @@ type Publication_Destination struct {
 
 func (x *Publication_Destination) Reset() {
 	*x = Publication_Destination{}
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[22]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1269,7 +1456,7 @@ func (x *Publication_Destination) String() string {
 func (*Publication_Destination) ProtoMessage() {}
 
 func (x *Publication_Destination) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_server_v2_api_proto_msgTypes[22]
+	mi := &file_messageloop_server_v2_api_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1335,8 +1522,19 @@ const file_messageloop_server_v2_api_proto_rawDesc = "" +
 	"\x0ePublishRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12F\n" +
-	"\fpublications\x18\x02 \x03(\v2\".messageloop.server.v2.PublicationR\fpublications\"\x11\n" +
-	"\x0fPublishResponse\"\xde\x01\n" +
+	"\fpublications\x18\x02 \x03(\v2\".messageloop.server.v2.PublicationR\fpublications\"U\n" +
+	"\x0fPublishResponse\x12B\n" +
+	"\aresults\x18\x01 \x03(\v2(.messageloop.server.v2.PublicationResultR\aresults\"b\n" +
+	"\x11PublicationResult\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12=\n" +
+	"\atargets\x18\x02 \x03(\v2#.messageloop.server.v2.TargetResultR\atargets\"\xc6\x01\n" +
+	"\fTargetResult\x12\x1a\n" +
+	"\achannel\x18\x01 \x01(\tH\x00R\achannel\x12\x1f\n" +
+	"\n" +
+	"session_id\x18\x02 \x01(\tH\x00R\tsessionId\x12;\n" +
+	"\bposition\x18\x03 \x01(\v2\x1f.messageloop.shared.v2.PositionR\bposition\x122\n" +
+	"\x05error\x18\x04 \x01(\v2\x1c.messageloop.shared.v2.ErrorR\x05errorB\b\n" +
+	"\x06target\"\xde\x01\n" +
 	"\rSurveyRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x18\n" +
@@ -1344,11 +1542,12 @@ const file_messageloop_server_v2_api_proto_rawDesc = "" +
 	"\apayload\x18\x03 \x01(\v2\x1e.messageloop.shared.v2.PayloadR\apayload\x12;\n" +
 	"\bmetadata\x18\x04 \x01(\v2\x1f.messageloop.shared.v2.MetadataR\bmetadata\x12\x1d\n" +
 	"\n" +
-	"timeout_ms\x18\x05 \x01(\x05R\ttimeoutMs\"n\n" +
+	"timeout_ms\x18\x05 \x01(\x05R\ttimeoutMs\"\x84\x01\n" +
 	"\x0eSurveyResponse\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12=\n" +
-	"\aresults\x18\x02 \x03(\v2#.messageloop.server.v2.SurveyResultR\aresults\"\xd8\x01\n" +
+	"\aresults\x18\x02 \x03(\v2#.messageloop.server.v2.SurveyResultR\aresults\x12\x14\n" +
+	"\x05asked\x18\x03 \x01(\x05R\x05asked\"\xd8\x01\n" +
 	"\fSurveyResult\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x128\n" +
@@ -1389,30 +1588,32 @@ const file_messageloop_server_v2_api_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\bR\x05value:\x028\x01\".\n" +
 	"\x12GetPresenceRequest\x12\x18\n" +
-	"\achannel\x18\x01 \x01(\tR\achannel\"\xc9\x01\n" +
+	"\achannel\x18\x01 \x01(\tR\achannel\"\x85\x02\n" +
 	"\x13GetPresenceResponse\x12Q\n" +
-	"\aclients\x18\x01 \x03(\v27.messageloop.server.v2.GetPresenceResponse.ClientsEntryR\aclients\x1a_\n" +
+	"\aclients\x18\x01 \x03(\v27.messageloop.server.v2.GetPresenceResponse.ClientsEntryR\aclients\x12\x1c\n" +
+	"\toccupancy\x18\x02 \x01(\x05R\toccupancy\x12\x1c\n" +
+	"\ttruncated\x18\x03 \x01(\bR\ttruncated\x1a_\n" +
 	"\fClientsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x129\n" +
-	"\x05value\x18\x02 \x01(\v2#.messageloop.server.v2.PresenceInfoR\x05value:\x028\x01\"\x86\x01\n" +
-	"\fPresenceInfo\x12\x1d\n" +
-	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x17\n" +
-	"\auser_id\x18\x02 \x01(\tR\x06userId\x12\x1b\n" +
-	"\tclient_id\x18\x03 \x01(\tR\bclientId\x12!\n" +
-	"\fconnected_at\x18\x04 \x01(\x03R\vconnectedAt\"z\n" +
+	"\x05value\x18\x02 \x01(\v2#.messageloop.shared.v2.PresenceInfoR\x05value:\x028\x01\"\x92\x01\n" +
 	"\x11GetHistoryRequest\x12\x18\n" +
 	"\achannel\x18\x01 \x01(\tR\achannel\x125\n" +
 	"\x05since\x18\x02 \x01(\v2\x1f.messageloop.shared.v2.PositionR\x05since\x12\x14\n" +
-	"\x05limit\x18\x03 \x01(\x05R\x05limit\"c\n" +
+	"\x05limit\x18\x03 \x01(\x05R\x05limit\x12\x16\n" +
+	"\x06latest\x18\x04 \x01(\bR\x06latest\"\x91\x02\n" +
 	"\x12GetHistoryResponse\x12M\n" +
-	"\fpublications\x18\x01 \x03(\v2).messageloop.server.v2.HistoryPublicationR\fpublications\"\xec\x01\n" +
+	"\fpublications\x18\x01 \x03(\v2).messageloop.server.v2.HistoryPublicationR\fpublications\x12>\n" +
+	"\n" +
+	"next_since\x18\x02 \x01(\v2\x1f.messageloop.shared.v2.PositionR\tnextSince\x12\x19\n" +
+	"\bhas_more\x18\x03 \x01(\bR\ahasMore\x12\x10\n" +
+	"\x03gap\x18\x04 \x01(\bR\x03gap\x12?\n" +
+	"\n" +
+	"gap_reason\x18\x05 \x01(\x0e2 .messageloop.shared.v2.GapReasonR\tgapReason\"\xe2\x01\n" +
 	"\x12HistoryPublication\x12;\n" +
 	"\bposition\x18\x01 \x01(\v2\x1f.messageloop.shared.v2.PositionR\bposition\x128\n" +
 	"\apayload\x18\x02 \x01(\v2\x1e.messageloop.shared.v2.PayloadR\apayload\x12\x12\n" +
-	"\x04time\x18\x03 \x01(\x03R\x04time\x12\x0e\n" +
-	"\x02id\x18\x04 \x01(\tR\x02id\x12;\n" +
-	"\bmetadata\x18\x05 \x01(\v2\x1f.messageloop.shared.v2.MetadataR\bmetadata\"\x14\n" +
+	"\x04time\x18\x03 \x01(\x03R\x04time\x12;\n" +
+	"\bmetadata\x18\x05 \x01(\v2\x1f.messageloop.shared.v2.MetadataR\bmetadataJ\x04\b\x04\x10\x05\"\x14\n" +
 	"\x12GetChannelsRequest\"U\n" +
 	"\x13GetChannelsResponse\x12>\n" +
 	"\bchannels\x18\x01 \x03(\v2\".messageloop.server.v2.ChannelInfoR\bchannels\"C\n" +
@@ -1444,84 +1645,93 @@ func file_messageloop_server_v2_api_proto_rawDescGZIP() []byte {
 	return file_messageloop_server_v2_api_proto_rawDescData
 }
 
-var file_messageloop_server_v2_api_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
+var file_messageloop_server_v2_api_proto_msgTypes = make([]protoimpl.MessageInfo, 28)
 var file_messageloop_server_v2_api_proto_goTypes = []any{
 	(*Publication)(nil),             // 0: messageloop.server.v2.Publication
 	(*PublishRequest)(nil),          // 1: messageloop.server.v2.PublishRequest
 	(*PublishResponse)(nil),         // 2: messageloop.server.v2.PublishResponse
-	(*SurveyRequest)(nil),           // 3: messageloop.server.v2.SurveyRequest
-	(*SurveyResponse)(nil),          // 4: messageloop.server.v2.SurveyResponse
-	(*SurveyResult)(nil),            // 5: messageloop.server.v2.SurveyResult
-	(*DisconnectRequest)(nil),       // 6: messageloop.server.v2.DisconnectRequest
-	(*DisconnectResponse)(nil),      // 7: messageloop.server.v2.DisconnectResponse
-	(*SubscribeRequest)(nil),        // 8: messageloop.server.v2.SubscribeRequest
-	(*SubscribeResponse)(nil),       // 9: messageloop.server.v2.SubscribeResponse
-	(*UnsubscribeRequest)(nil),      // 10: messageloop.server.v2.UnsubscribeRequest
-	(*UnsubscribeResponse)(nil),     // 11: messageloop.server.v2.UnsubscribeResponse
-	(*GetPresenceRequest)(nil),      // 12: messageloop.server.v2.GetPresenceRequest
-	(*GetPresenceResponse)(nil),     // 13: messageloop.server.v2.GetPresenceResponse
-	(*PresenceInfo)(nil),            // 14: messageloop.server.v2.PresenceInfo
-	(*GetHistoryRequest)(nil),       // 15: messageloop.server.v2.GetHistoryRequest
-	(*GetHistoryResponse)(nil),      // 16: messageloop.server.v2.GetHistoryResponse
-	(*HistoryPublication)(nil),      // 17: messageloop.server.v2.HistoryPublication
-	(*GetChannelsRequest)(nil),      // 18: messageloop.server.v2.GetChannelsRequest
-	(*GetChannelsResponse)(nil),     // 19: messageloop.server.v2.GetChannelsResponse
-	(*ChannelInfo)(nil),             // 20: messageloop.server.v2.ChannelInfo
-	(*Publication_Options)(nil),     // 21: messageloop.server.v2.Publication.Options
-	(*Publication_Destination)(nil), // 22: messageloop.server.v2.Publication.Destination
-	nil,                             // 23: messageloop.server.v2.DisconnectResponse.ResultsEntry
-	nil,                             // 24: messageloop.server.v2.SubscribeResponse.ResultsEntry
-	nil,                             // 25: messageloop.server.v2.UnsubscribeResponse.ResultsEntry
-	nil,                             // 26: messageloop.server.v2.GetPresenceResponse.ClientsEntry
-	(*v2.Payload)(nil),              // 27: messageloop.shared.v2.Payload
-	(*v2.Metadata)(nil),             // 28: messageloop.shared.v2.Metadata
-	(*v2.Error)(nil),                // 29: messageloop.shared.v2.Error
+	(*PublicationResult)(nil),       // 3: messageloop.server.v2.PublicationResult
+	(*TargetResult)(nil),            // 4: messageloop.server.v2.TargetResult
+	(*SurveyRequest)(nil),           // 5: messageloop.server.v2.SurveyRequest
+	(*SurveyResponse)(nil),          // 6: messageloop.server.v2.SurveyResponse
+	(*SurveyResult)(nil),            // 7: messageloop.server.v2.SurveyResult
+	(*DisconnectRequest)(nil),       // 8: messageloop.server.v2.DisconnectRequest
+	(*DisconnectResponse)(nil),      // 9: messageloop.server.v2.DisconnectResponse
+	(*SubscribeRequest)(nil),        // 10: messageloop.server.v2.SubscribeRequest
+	(*SubscribeResponse)(nil),       // 11: messageloop.server.v2.SubscribeResponse
+	(*UnsubscribeRequest)(nil),      // 12: messageloop.server.v2.UnsubscribeRequest
+	(*UnsubscribeResponse)(nil),     // 13: messageloop.server.v2.UnsubscribeResponse
+	(*GetPresenceRequest)(nil),      // 14: messageloop.server.v2.GetPresenceRequest
+	(*GetPresenceResponse)(nil),     // 15: messageloop.server.v2.GetPresenceResponse
+	(*GetHistoryRequest)(nil),       // 16: messageloop.server.v2.GetHistoryRequest
+	(*GetHistoryResponse)(nil),      // 17: messageloop.server.v2.GetHistoryResponse
+	(*HistoryPublication)(nil),      // 18: messageloop.server.v2.HistoryPublication
+	(*GetChannelsRequest)(nil),      // 19: messageloop.server.v2.GetChannelsRequest
+	(*GetChannelsResponse)(nil),     // 20: messageloop.server.v2.GetChannelsResponse
+	(*ChannelInfo)(nil),             // 21: messageloop.server.v2.ChannelInfo
+	(*Publication_Options)(nil),     // 22: messageloop.server.v2.Publication.Options
+	(*Publication_Destination)(nil), // 23: messageloop.server.v2.Publication.Destination
+	nil,                             // 24: messageloop.server.v2.DisconnectResponse.ResultsEntry
+	nil,                             // 25: messageloop.server.v2.SubscribeResponse.ResultsEntry
+	nil,                             // 26: messageloop.server.v2.UnsubscribeResponse.ResultsEntry
+	nil,                             // 27: messageloop.server.v2.GetPresenceResponse.ClientsEntry
+	(*v2.Payload)(nil),              // 28: messageloop.shared.v2.Payload
+	(*v2.Metadata)(nil),             // 29: messageloop.shared.v2.Metadata
 	(*v2.Position)(nil),             // 30: messageloop.shared.v2.Position
+	(*v2.Error)(nil),                // 31: messageloop.shared.v2.Error
+	(v2.GapReason)(0),               // 32: messageloop.shared.v2.GapReason
+	(*v2.PresenceInfo)(nil),         // 33: messageloop.shared.v2.PresenceInfo
 }
 var file_messageloop_server_v2_api_proto_depIdxs = []int32{
-	22, // 0: messageloop.server.v2.Publication.destination:type_name -> messageloop.server.v2.Publication.Destination
-	21, // 1: messageloop.server.v2.Publication.options:type_name -> messageloop.server.v2.Publication.Options
-	27, // 2: messageloop.server.v2.Publication.payload:type_name -> messageloop.shared.v2.Payload
-	28, // 3: messageloop.server.v2.Publication.metadata:type_name -> messageloop.shared.v2.Metadata
+	23, // 0: messageloop.server.v2.Publication.destination:type_name -> messageloop.server.v2.Publication.Destination
+	22, // 1: messageloop.server.v2.Publication.options:type_name -> messageloop.server.v2.Publication.Options
+	28, // 2: messageloop.server.v2.Publication.payload:type_name -> messageloop.shared.v2.Payload
+	29, // 3: messageloop.server.v2.Publication.metadata:type_name -> messageloop.shared.v2.Metadata
 	0,  // 4: messageloop.server.v2.PublishRequest.publications:type_name -> messageloop.server.v2.Publication
-	27, // 5: messageloop.server.v2.SurveyRequest.payload:type_name -> messageloop.shared.v2.Payload
-	28, // 6: messageloop.server.v2.SurveyRequest.metadata:type_name -> messageloop.shared.v2.Metadata
-	5,  // 7: messageloop.server.v2.SurveyResponse.results:type_name -> messageloop.server.v2.SurveyResult
-	27, // 8: messageloop.server.v2.SurveyResult.payload:type_name -> messageloop.shared.v2.Payload
-	28, // 9: messageloop.server.v2.SurveyResult.metadata:type_name -> messageloop.shared.v2.Metadata
-	29, // 10: messageloop.server.v2.SurveyResult.error:type_name -> messageloop.shared.v2.Error
-	23, // 11: messageloop.server.v2.DisconnectResponse.results:type_name -> messageloop.server.v2.DisconnectResponse.ResultsEntry
-	24, // 12: messageloop.server.v2.SubscribeResponse.results:type_name -> messageloop.server.v2.SubscribeResponse.ResultsEntry
-	25, // 13: messageloop.server.v2.UnsubscribeResponse.results:type_name -> messageloop.server.v2.UnsubscribeResponse.ResultsEntry
-	26, // 14: messageloop.server.v2.GetPresenceResponse.clients:type_name -> messageloop.server.v2.GetPresenceResponse.ClientsEntry
-	30, // 15: messageloop.server.v2.GetHistoryRequest.since:type_name -> messageloop.shared.v2.Position
-	17, // 16: messageloop.server.v2.GetHistoryResponse.publications:type_name -> messageloop.server.v2.HistoryPublication
-	30, // 17: messageloop.server.v2.HistoryPublication.position:type_name -> messageloop.shared.v2.Position
-	27, // 18: messageloop.server.v2.HistoryPublication.payload:type_name -> messageloop.shared.v2.Payload
-	28, // 19: messageloop.server.v2.HistoryPublication.metadata:type_name -> messageloop.shared.v2.Metadata
-	20, // 20: messageloop.server.v2.GetChannelsResponse.channels:type_name -> messageloop.server.v2.ChannelInfo
-	14, // 21: messageloop.server.v2.GetPresenceResponse.ClientsEntry.value:type_name -> messageloop.server.v2.PresenceInfo
-	1,  // 22: messageloop.server.v2.APIService.Publish:input_type -> messageloop.server.v2.PublishRequest
-	6,  // 23: messageloop.server.v2.APIService.Disconnect:input_type -> messageloop.server.v2.DisconnectRequest
-	8,  // 24: messageloop.server.v2.APIService.Subscribe:input_type -> messageloop.server.v2.SubscribeRequest
-	10, // 25: messageloop.server.v2.APIService.Unsubscribe:input_type -> messageloop.server.v2.UnsubscribeRequest
-	3,  // 26: messageloop.server.v2.APIService.Survey:input_type -> messageloop.server.v2.SurveyRequest
-	12, // 27: messageloop.server.v2.APIService.GetPresence:input_type -> messageloop.server.v2.GetPresenceRequest
-	15, // 28: messageloop.server.v2.APIService.GetHistory:input_type -> messageloop.server.v2.GetHistoryRequest
-	18, // 29: messageloop.server.v2.APIService.GetChannels:input_type -> messageloop.server.v2.GetChannelsRequest
-	2,  // 30: messageloop.server.v2.APIService.Publish:output_type -> messageloop.server.v2.PublishResponse
-	7,  // 31: messageloop.server.v2.APIService.Disconnect:output_type -> messageloop.server.v2.DisconnectResponse
-	9,  // 32: messageloop.server.v2.APIService.Subscribe:output_type -> messageloop.server.v2.SubscribeResponse
-	11, // 33: messageloop.server.v2.APIService.Unsubscribe:output_type -> messageloop.server.v2.UnsubscribeResponse
-	4,  // 34: messageloop.server.v2.APIService.Survey:output_type -> messageloop.server.v2.SurveyResponse
-	13, // 35: messageloop.server.v2.APIService.GetPresence:output_type -> messageloop.server.v2.GetPresenceResponse
-	16, // 36: messageloop.server.v2.APIService.GetHistory:output_type -> messageloop.server.v2.GetHistoryResponse
-	19, // 37: messageloop.server.v2.APIService.GetChannels:output_type -> messageloop.server.v2.GetChannelsResponse
-	30, // [30:38] is the sub-list for method output_type
-	22, // [22:30] is the sub-list for method input_type
-	22, // [22:22] is the sub-list for extension type_name
-	22, // [22:22] is the sub-list for extension extendee
-	0,  // [0:22] is the sub-list for field type_name
+	3,  // 5: messageloop.server.v2.PublishResponse.results:type_name -> messageloop.server.v2.PublicationResult
+	4,  // 6: messageloop.server.v2.PublicationResult.targets:type_name -> messageloop.server.v2.TargetResult
+	30, // 7: messageloop.server.v2.TargetResult.position:type_name -> messageloop.shared.v2.Position
+	31, // 8: messageloop.server.v2.TargetResult.error:type_name -> messageloop.shared.v2.Error
+	28, // 9: messageloop.server.v2.SurveyRequest.payload:type_name -> messageloop.shared.v2.Payload
+	29, // 10: messageloop.server.v2.SurveyRequest.metadata:type_name -> messageloop.shared.v2.Metadata
+	7,  // 11: messageloop.server.v2.SurveyResponse.results:type_name -> messageloop.server.v2.SurveyResult
+	28, // 12: messageloop.server.v2.SurveyResult.payload:type_name -> messageloop.shared.v2.Payload
+	29, // 13: messageloop.server.v2.SurveyResult.metadata:type_name -> messageloop.shared.v2.Metadata
+	31, // 14: messageloop.server.v2.SurveyResult.error:type_name -> messageloop.shared.v2.Error
+	24, // 15: messageloop.server.v2.DisconnectResponse.results:type_name -> messageloop.server.v2.DisconnectResponse.ResultsEntry
+	25, // 16: messageloop.server.v2.SubscribeResponse.results:type_name -> messageloop.server.v2.SubscribeResponse.ResultsEntry
+	26, // 17: messageloop.server.v2.UnsubscribeResponse.results:type_name -> messageloop.server.v2.UnsubscribeResponse.ResultsEntry
+	27, // 18: messageloop.server.v2.GetPresenceResponse.clients:type_name -> messageloop.server.v2.GetPresenceResponse.ClientsEntry
+	30, // 19: messageloop.server.v2.GetHistoryRequest.since:type_name -> messageloop.shared.v2.Position
+	18, // 20: messageloop.server.v2.GetHistoryResponse.publications:type_name -> messageloop.server.v2.HistoryPublication
+	30, // 21: messageloop.server.v2.GetHistoryResponse.next_since:type_name -> messageloop.shared.v2.Position
+	32, // 22: messageloop.server.v2.GetHistoryResponse.gap_reason:type_name -> messageloop.shared.v2.GapReason
+	30, // 23: messageloop.server.v2.HistoryPublication.position:type_name -> messageloop.shared.v2.Position
+	28, // 24: messageloop.server.v2.HistoryPublication.payload:type_name -> messageloop.shared.v2.Payload
+	29, // 25: messageloop.server.v2.HistoryPublication.metadata:type_name -> messageloop.shared.v2.Metadata
+	21, // 26: messageloop.server.v2.GetChannelsResponse.channels:type_name -> messageloop.server.v2.ChannelInfo
+	33, // 27: messageloop.server.v2.GetPresenceResponse.ClientsEntry.value:type_name -> messageloop.shared.v2.PresenceInfo
+	1,  // 28: messageloop.server.v2.APIService.Publish:input_type -> messageloop.server.v2.PublishRequest
+	8,  // 29: messageloop.server.v2.APIService.Disconnect:input_type -> messageloop.server.v2.DisconnectRequest
+	10, // 30: messageloop.server.v2.APIService.Subscribe:input_type -> messageloop.server.v2.SubscribeRequest
+	12, // 31: messageloop.server.v2.APIService.Unsubscribe:input_type -> messageloop.server.v2.UnsubscribeRequest
+	5,  // 32: messageloop.server.v2.APIService.Survey:input_type -> messageloop.server.v2.SurveyRequest
+	14, // 33: messageloop.server.v2.APIService.GetPresence:input_type -> messageloop.server.v2.GetPresenceRequest
+	16, // 34: messageloop.server.v2.APIService.GetHistory:input_type -> messageloop.server.v2.GetHistoryRequest
+	19, // 35: messageloop.server.v2.APIService.GetChannels:input_type -> messageloop.server.v2.GetChannelsRequest
+	2,  // 36: messageloop.server.v2.APIService.Publish:output_type -> messageloop.server.v2.PublishResponse
+	9,  // 37: messageloop.server.v2.APIService.Disconnect:output_type -> messageloop.server.v2.DisconnectResponse
+	11, // 38: messageloop.server.v2.APIService.Subscribe:output_type -> messageloop.server.v2.SubscribeResponse
+	13, // 39: messageloop.server.v2.APIService.Unsubscribe:output_type -> messageloop.server.v2.UnsubscribeResponse
+	6,  // 40: messageloop.server.v2.APIService.Survey:output_type -> messageloop.server.v2.SurveyResponse
+	15, // 41: messageloop.server.v2.APIService.GetPresence:output_type -> messageloop.server.v2.GetPresenceResponse
+	17, // 42: messageloop.server.v2.APIService.GetHistory:output_type -> messageloop.server.v2.GetHistoryResponse
+	20, // 43: messageloop.server.v2.APIService.GetChannels:output_type -> messageloop.server.v2.GetChannelsResponse
+	36, // [36:44] is the sub-list for method output_type
+	28, // [28:36] is the sub-list for method input_type
+	28, // [28:28] is the sub-list for extension type_name
+	28, // [28:28] is the sub-list for extension extendee
+	0,  // [0:28] is the sub-list for field type_name
 }
 
 func init() { file_messageloop_server_v2_api_proto_init() }
@@ -1529,13 +1739,17 @@ func file_messageloop_server_v2_api_proto_init() {
 	if File_messageloop_server_v2_api_proto != nil {
 		return
 	}
+	file_messageloop_server_v2_api_proto_msgTypes[4].OneofWrappers = []any{
+		(*TargetResult_Channel)(nil),
+		(*TargetResult_SessionId)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_messageloop_server_v2_api_proto_rawDesc), len(file_messageloop_server_v2_api_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   27,
+			NumMessages:   28,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

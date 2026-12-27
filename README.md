@@ -10,7 +10,7 @@ The project supports a simple single-node setup with in-memory components and ca
 - JSON and protobuf wire encodings
 - Channel pub/sub with wildcard topic matching
 - Request/response RPC routed to HTTP or gRPC backends
-- Presence tracking plus join/leave presence events
+- Presence tracking with join/leave/update presence events and member data
 - Message history via in-memory ring buffers or Redis Streams
 - Session resumption support for reconnecting clients
 - Built-in authorizer rules (`server.authorizer`) plus proxy-backed auth and ACL checks
@@ -230,7 +230,7 @@ server:
     max_batch_bytes: 16384 # per-event byte budget (>= 1KiB); idle accumulators reaped after a fixed 30s
 ```
 
-Mirroring the broadcast batcher with the opposite default: **omitting `server.presence_batching` leaves presence batching OFF** — there is no nested `enabled` key, the block's presence is the switch. When present, a channel's join/leave events within the window merge into one `presence_batch` frame (ordered by occupancy generation), capping each subscriber's presence frame rate at the window's reciprocal (100ms default → at most 10 frames/s). This is transparent to applications: SDK callbacks fire once per event with exactly the semantics of the individual `presence_event` frames, and per-channel `presence_batching: true/false` policy rules override the global switch (`presence: false` channels emit no events and batch nothing).
+Mirroring the broadcast batcher with the opposite default: **omitting `server.presence_batching` leaves presence batching OFF** — there is no nested `enabled` key, the block's presence is the switch. When present, a channel's join/leave/update events within the window merge into one `presence_batch` frame (ordered by occupancy generation), capping each subscriber's presence frame rate at the window's reciprocal (100ms default → at most 10 frames/s). This is transparent to applications: SDK callbacks fire once per event with exactly the semantics of the individual `presence_event` frames, and per-channel `presence_batching: true/false` policy rules override the global switch (`presence: false` channels emit no events and batch nothing).
 
 ### Proxy Routing
 
@@ -279,7 +279,7 @@ The client protocol supports these core flows:
 ### Presence And History
 
 - Presence is tracked per channel through a pluggable presence store.
-- Subscribers receive join/leave as first-class `presence_event` envelopes on the channel they subscribed to (snapshots ride on `connected.presence` / `subscribe_ack.presence` and `PresenceQuery`). A `/<channel>/__presence` companion channel is only written when the channel policy sets `legacy_presence_channel: true`; occupancy events always cross nodes over the live bus (no extra configuration, `server.presence.cluster_emit` was removed).
+- Subscribers receive join/leave/update as first-class `presence_event` envelopes on the channel they subscribed to (snapshots ride on the standalone `presence_snapshot` envelope pushed after `Connected`, on `subscribe_ack.presence`, and on `PresenceQuery` answers; members carry self-reported `data` and can update it with `presence_update` without leaving). There is no companion channel — the beta-period legacy companion option was removed entirely. Occupancy events always cross nodes over the live bus (no extra configuration, `server.presence.cluster_emit` was removed).
 - History can be queried from the broker and is exposed through the Server API (server-side gRPC).
 
 ### Server-Side gRPC API (Server API)

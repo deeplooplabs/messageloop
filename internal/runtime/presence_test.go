@@ -16,8 +16,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/deeplooplabs/messageloop/internal/config"
-	"github.com/deeplooplabs/messageloop/pkg/topics"
 	clientpb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2"
+	sharedv2 "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/shared/v2"
 )
 
 // connectAndSubscribe wires a fresh client with the given client ID and
@@ -145,7 +145,7 @@ func TestPresence_JoinEventAndSnapshot(t *testing.T) {
 	events := waitForPresenceEventFor(t, transportA, clientB.SessionID())
 	require.Len(t, events, 1, "A must receive exactly one join event")
 	joinEvent := presenceEventFor(events, clientB.SessionID())
-	require.Equal(t, "join", joinEvent.GetAction())
+	require.Equal(t, PresenceActionJoin, joinEvent.GetAction())
 	require.Equal(t, ch, joinEvent.GetChannel())
 	require.Equal(t, clientB.SessionID(), joinEvent.GetInfo().GetSessionId())
 	require.Equal(t, "client-b", joinEvent.GetInfo().GetClientId(), "info.client_id is Connect.client_id")
@@ -157,7 +157,7 @@ func TestPresence_JoinEventAndSnapshot(t *testing.T) {
 	require.Equal(t, ch, snapshots[0].GetChannel())
 	require.False(t, snapshots[0].GetTruncated())
 	require.Equal(t, int32(2), snapshots[0].GetOccupancy())
-	bySession := make(map[string]*clientpb.PresenceInfo, len(snapshots[0].GetClients()))
+	bySession := make(map[string]*sharedv2.PresenceInfo, len(snapshots[0].GetClients()))
 	for _, info := range snapshots[0].GetClients() {
 		bySession[info.GetSessionId()] = info
 	}
@@ -184,7 +184,7 @@ func TestPresence_WildcardSubscriberReceivesExactJoin(t *testing.T) {
 	require.Len(t, events, 1)
 	joinEvent := presenceEventFor(events, clientB.SessionID())
 	require.Equal(t, "chat.room.1", joinEvent.GetChannel(), "events on a wildcard subscription always carry the exact channel")
-	require.Equal(t, "join", joinEvent.GetAction())
+	require.Equal(t, PresenceActionJoin, joinEvent.GetAction())
 	require.Equal(t, clientB.SessionID(), joinEvent.GetInfo().GetSessionId())
 
 	// The wildcard pattern itself never entered the store.
@@ -237,7 +237,7 @@ func TestPresence_QueryRequiresCoverage(t *testing.T) {
 	last := transportA.getLastMessage()
 	var outA clientpb.OutboundMessage
 	require.NoError(t, JSONMarshaler{}.Unmarshal(last, &outA))
-	snapshot := outA.GetPresence()
+	snapshot := outA.GetPresenceSnapshot()
 	require.NotNil(t, snapshot, "covered query must return a presence snapshot")
 	require.Equal(t, ch, snapshot.GetChannel())
 	require.Equal(t, int32(1), snapshot.GetOccupancy(), "only B is tracked in the exact channel")
@@ -251,7 +251,7 @@ func TestPresence_QueryRequiresCoverage(t *testing.T) {
 	last = transportC.getLastMessage()
 	var outC clientpb.OutboundMessage
 	require.NoError(t, JSONMarshaler{}.Unmarshal(last, &outC))
-	require.Nil(t, outC.GetPresence(), "uncovered query must not return a snapshot")
+	require.Nil(t, outC.GetPresenceSnapshot(), "uncovered query must not return a snapshot")
 	errObj := outC.GetError()
 	require.NotNil(t, errObj)
 	require.Equal(t, "PERMISSION_DENIED", errObj.GetCode())
@@ -379,7 +379,7 @@ func TestPresence_ConnectedSnapshotFilled(t *testing.T) {
 
 	var snapshots []*clientpb.PresenceSnapshot
 	for _, m := range msgs {
-		if s := m.GetPresence(); s != nil {
+		if s := m.GetPresenceSnapshot(); s != nil {
 			snapshots = append(snapshots, s)
 		}
 	}
@@ -421,6 +421,7 @@ func (b *countingBroker) PublishOccupancy(ch string, evt OccupancyEvent) error {
 	return nil
 }
 func (b *countingBroker) History(string, uint64, int) (*HistoryPage, error) { return nil, nil }
+func (b *countingBroker) HistoryLatest(string, int) (*HistoryPage, error)   { return nil, nil }
 
 func (b *countingBroker) transientChannels() []string {
 	b.mu.Lock()
@@ -455,13 +456,13 @@ func (b *countingBroker) clearOccupancy() {
 
 // publishedOccupancyTo reports whether an occupancy with the given action was
 // published to ch.
-func (b *countingBroker) publishedOccupancyTo(ch, action string) bool {
+func (b *countingBroker) publishedOccupancyTo(ch string, action clientpb.PresenceAction) bool {
 	return lastGenOf(b.occupancyEmits(), ch, action) > 0
 }
 
 // lastGenOf returns the largest gen recorded for (ch, action), 0 if none.
-func lastGenOf(emits []string, ch, action string) uint64 {
-	prefix := ch + "|" + action + "|"
+func lastGenOf(emits []string, ch string, action clientpb.PresenceAction) uint64 {
+	prefix := ch + "|" + action.String() + "|"
 	var maxGen uint64
 	for _, emit := range emits {
 		if strings.HasPrefix(emit, prefix) {
@@ -471,55 +472,6 @@ func lastGenOf(emits []string, ch, action string) uint64 {
 		}
 	}
 	return maxGen
-}
-
-func TestPresence_NoCompanionByDefault(t *testing.T) {
-	ctx := context.Background()
-	reg := prometheus.NewRegistry()
-	metrics := NewMetrics(reg)
-	node := NewNode(nil)
-	node.SetMetrics(metrics)
-	broker := &countingBroker{}
-	node.SetBroker(broker)
-	require.NoError(t, node.Run(ctx))
-
-	const ch = "companion.ch"
-	clientA, _ := connectAndSubscribe(t, node, "client-a", &clientpb.Subscription{Channel: ch})
-	_ = clientA
-	_, _ = connectAndSubscribe(t, node, "client-b", &clientpb.Subscription{Channel: ch})
-	require.NoError(t, clientA.Close(Disconnect{}))
-
-	require.Eventually(t, func() bool { return node.Hub().NumSubscribers(ch) == 1 }, time.Second, 10*time.Millisecond)
-	assert.False(t, broker.publishedTo(presenceChannel(ch)),
-		"default policy must not write the companion channel")
-	assert.Zero(t, testutil.ToFloat64(metrics.PresencePublishFailures),
-		"join/leave must not fail companion publishes that never run")
-}
-
-func TestPresence_LegacyCompanionExactOnly(t *testing.T) {
-	ctx := context.Background()
-	node := NewNode(&config.Server{Authorizer: config.AuthorizerConfig{
-		Default: config.ChannelPolicySpec{LegacyPresenceChannel: policyBoolPtr(true)},
-	}})
-	broker := &countingBroker{}
-	node.SetBroker(broker)
-	require.NoError(t, node.Run(ctx))
-
-	_, _ = connectAndSubscribe(t, node, "client-a", &clientpb.Subscription{Channel: "legacy.ch"})
-	require.Eventually(t, func() bool {
-		return broker.publishedTo(presenceChannel("legacy.ch"))
-	}, time.Second, 10*time.Millisecond, "legacy_presence_channel=true must write the exact companion channel")
-
-	_, _ = connectAndSubscribe(t, node, "client-b", &clientpb.Subscription{Channel: "im.**"})
-	require.Never(t, func() bool {
-		return broker.publishedTo(presenceChannel("im.**"))
-	}, 500*time.Millisecond, 25*time.Millisecond,
-		"wildcard subscriptions must never write a companion channel")
-}
-
-func TestPresence_ValidateTopicCompanionStillRejected(t *testing.T) {
-	require.ErrorIs(t, topics.ValidateTopic("a.**/__presence"), topics.ErrBadTopic)
-	require.ErrorIs(t, topics.ValidateTopic("a.**.b/__presence"), topics.ErrBadTopic)
 }
 
 // TestPresence_BroadcastIgnoresMlTypeAnnotations pins B2 §5.4/§8.1: the hub
@@ -690,7 +642,7 @@ func TestPresence_OccupancySinglePathExactlyOne(t *testing.T) {
 	_, _ = connectAndSubscribe(t, spyNode, "client-b", &clientpb.Subscription{Channel: ch})
 	require.Len(t, broker.occupancyEmits(), 1,
 		"joining must emit exactly one occupancy join on the live bus")
-	require.True(t, broker.publishedOccupancyTo(ch, "join"))
+	require.True(t, broker.publishedOccupancyTo(ch, PresenceActionJoin))
 	require.False(t, broker.publishedTo(ch), "occupancy must never use PublishTransient")
 
 	// Real memory broker: clients receive exactly one join each, no
@@ -715,7 +667,7 @@ func TestPresence_OccupancySinglePathExactlyOne(t *testing.T) {
 	require.Equal(t, 1, countPresenceEventsFor(eventsA, clientB.SessionID()),
 		"A must receive exactly one join for B")
 	bJoin := presenceEventFor(eventsA, clientB.SessionID())
-	require.Equal(t, "join", bJoin.GetAction())
+	require.Equal(t, PresenceActionJoin, bJoin.GetAction())
 	require.Equal(t, ch, bJoin.GetChannel())
 	eventsC := waitForPresenceEventFor(t, transportC, clientB.SessionID())
 	require.Equal(t, 1, countPresenceEventsFor(eventsC, clientB.SessionID()),
@@ -742,7 +694,7 @@ func TestPresence_OccupancyNotPublication(t *testing.T) {
 	_, _ = connectAndSubscribe(t, node, "client-a", &clientpb.Subscription{Channel: ch})
 	_, _ = connectAndSubscribe(t, node, "client-b", &clientpb.Subscription{Channel: ch})
 
-	require.True(t, broker.publishedOccupancyTo(ch, "join"),
+	require.True(t, broker.publishedOccupancyTo(ch, PresenceActionJoin),
 		"join must flow as one occupancy publish")
 	require.Empty(t, broker.transientChannels(),
 		"occupancy is not a transient publication, so nothing may be PublishTransient'd")
@@ -764,7 +716,7 @@ func TestPresence_OccupancyGenOrderingAndDedupe(t *testing.T) {
 
 	const ch = "gen.ch"
 	clientB, _ := connectAndSubscribe(t, node, "client-b", &clientpb.Subscription{Channel: ch})
-	joinGen := lastGenOf(broker.occupancyEmits(), ch, "join")
+	joinGen := lastGenOf(broker.occupancyEmits(), ch, PresenceActionJoin)
 	require.Greater(t, joinGen, uint64(0), "the join must carry a non-zero gen")
 
 	require.NoError(t, clientB.Close(Disconnect{}))
@@ -773,7 +725,7 @@ func TestPresence_OccupancyGenOrderingAndDedupe(t *testing.T) {
 		// it instead of sleeping.
 		var gen uint64
 		require.Eventually(t, func() bool {
-			gen = lastGenOf(broker.occupancyEmits(), ch, "leave")
+			gen = lastGenOf(broker.occupancyEmits(), ch, PresenceActionLeave)
 			return gen > 0
 		}, time.Second, 10*time.Millisecond, "leaving must emit an occupancy leave")
 		return gen
@@ -790,20 +742,20 @@ func TestPresence_OccupancyGenOrderingAndDedupe(t *testing.T) {
 	require.NoError(t, recv.AddClient(subject))
 	_, transportA := connectAndSubscribe(t, recv, "client-a", &clientpb.Subscription{Channel: ch})
 	transportA.resetMessages()
-	evt := func(gen uint64, action string) OccupancyEvent {
+	evt := func(gen uint64, action clientpb.PresenceAction) OccupancyEvent {
 		return OccupancyEvent{
 			Event: &clientpb.PresenceEvent{Channel: ch, Action: action,
-				Info: &clientpb.PresenceInfo{SessionId: "sess-z"}},
+				Info: &sharedv2.PresenceInfo{SessionId: "sess-z"}},
 			Gen: gen,
 		}
 	}
 
-	require.NoError(t, recv.onOccupancy(ch, evt(5, "join")))
+	require.NoError(t, recv.onOccupancy(ch, evt(5, PresenceActionJoin)))
 	events := waitForPresenceEventFor(t, transportA, "sess-z")
 	require.Equal(t, 1, countPresenceEventsFor(events, "sess-z"))
-	require.ErrorIs(t, recv.onOccupancy(ch, evt(3, "join")), ErrLateOccupancy,
+	require.ErrorIs(t, recv.onOccupancy(ch, evt(3, PresenceActionJoin)), ErrLateOccupancy,
 		"an older gen must be counted and dropped")
-	require.NoError(t, recv.onOccupancy(ch, evt(6, "leave")))
+	require.NoError(t, recv.onOccupancy(ch, evt(6, PresenceActionLeave)))
 	// The late join was rejected before the enqueue, so exactly join+leave
 	// land on the wire, in gen order (the fan-out is asynchronous since
 	// S1M-17, so wait for both).
@@ -812,8 +764,8 @@ func TestPresence_OccupancyGenOrderingAndDedupe(t *testing.T) {
 		return len(events) == 2
 	}, 2*time.Second, time.Millisecond,
 		"the replayed join must not be delivered a second time")
-	require.Equal(t, "join", events[0].GetAction())
-	require.Equal(t, "leave", events[1].GetAction())
+	require.Equal(t, PresenceActionJoin, events[0].GetAction())
+	require.Equal(t, PresenceActionLeave, events[1].GetAction())
 }
 
 // TestPresence_OccupancyWildcardCoverage pins B2 §5.2/§7.3: a session
@@ -833,7 +785,7 @@ func TestPresence_OccupancyWildcardCoverage(t *testing.T) {
 	require.Len(t, events, 1, "wildcard coverage must deliver the exact-channel join")
 	joinEvent := presenceEventFor(events, clientB.SessionID())
 	require.Equal(t, "im.room.1", joinEvent.GetChannel())
-	require.Equal(t, "join", joinEvent.GetAction())
+	require.Equal(t, PresenceActionJoin, joinEvent.GetAction())
 	require.Equal(t, clientB.SessionID(), joinEvent.GetInfo().GetSessionId())
 	require.Zero(t, publicationsOf(t, transportA), "presence must not arrive as a publication")
 
@@ -896,3 +848,7 @@ func TestPresence_OccupancyReconnectDoesNotRejoin(t *testing.T) {
 
 // Epoch satisfies the Broker interface epoch capability (no epoch concept).
 func (b *countingBroker) Epoch() string { return "" }
+
+func (b *countingBroker) HistorySinceTime(ch string, sinceTimeMs int64, limit int) (*HistoryPage, error) {
+	return nil, nil
+}

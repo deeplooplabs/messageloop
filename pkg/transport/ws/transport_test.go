@@ -64,7 +64,7 @@ func TestTransport_CloseClosesFDWhenPeerRST(t *testing.T) {
 	wsConn, _, err := dialer.Dial("ws://localhost/", nil)
 	require.NoError(t, err)
 	require.NoError(t, <-peerErr)
-	transport := newTransport(wsConn, websocket.TextMessage, time.Second)
+	transport := newTransport(wsConn, websocket.TextMessage, time.Second, nil, "")
 
 	// RST the peer: SO_LINGER 0 followed by close aborts the connection
 	// instead of the normal FIN handshake.
@@ -136,7 +136,7 @@ func TestTransport_CloseUnblocksReadLoop(t *testing.T) {
 		if err != nil {
 			return
 		}
-		transport := newTransport(conn, websocket.TextMessage, time.Second)
+		transport := newTransport(conn, websocket.TextMessage, time.Second, nil, "")
 		// The handler's read loop: the only reader on this connection.
 		go func() {
 			for {
@@ -194,7 +194,7 @@ func TestTransport_Healthy(t *testing.T) {
 		if err != nil {
 			return
 		}
-		ready <- newTransport(conn, websocket.TextMessage, time.Second)
+		ready <- newTransport(conn, websocket.TextMessage, time.Second, nil, "")
 		// Keep the handler (and the conn) alive until the client goes away.
 		for {
 			if _, _, err := conn.ReadMessage(); err != nil {
@@ -246,7 +246,7 @@ func TestTransport_WriteTimesOutWhenPeerStopsReading(t *testing.T) {
 			writeErr <- err
 			return
 		}
-		transport := newTransport(conn, websocket.TextMessage, 100*time.Millisecond)
+		transport := newTransport(conn, websocket.TextMessage, 100*time.Millisecond, nil, "")
 		// Push data until the peer's receive window closes and the write
 		// deadline fires.
 		payload := make([]byte, 32*1024)
@@ -338,7 +338,7 @@ func TestTransport_CloseInterruptsInFlightWrite(t *testing.T) {
 		if err != nil {
 			return
 		}
-		transportCh <- newTransport(conn, websocket.TextMessage, 5*time.Second)
+		transportCh <- newTransport(conn, websocket.TextMessage, 5*time.Second, nil, "")
 	})}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)

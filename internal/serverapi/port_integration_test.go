@@ -98,8 +98,10 @@ func TestGRPC_APIPort_DisconnectsSharedClientSession(t *testing.T) {
 	api := serverv2.NewAPIServiceClient(adminConn)
 	resp, err := api.Disconnect(context.Background(), &serverv2.DisconnectRequest{
 		Sessions: []string{connected.GetSessionId()},
-		Code:     3001,
-		Reason:   "server api test",
+		// PRR-07 (P1-16): only 0, 3000, and 3500-3516 are valid codes —
+		// this exercise uses the built-in 3500.
+		Code:   3500,
+		Reason: "server api test",
 	})
 	require.NoError(t, err)
 	require.True(t, resp.Results[connected.GetSessionId()])

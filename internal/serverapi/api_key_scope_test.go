@@ -187,10 +187,16 @@ func TestAPIMatrix_Publish_ChannelLists(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, page.Pubs(), "the out-of-namespace channel must receive nothing (filtered by the scope layer)")
 
-	// acme → beta only: every attempt failed → the RPC reports it.
-	_, err = ms.api.Publish(matrixCtx(matrixAcmeKey), pub(matrixAcmeKey, "beta-only", matrixBetaCh))
-	require.Error(t, err, "a request whose every target is out of scope must fail")
-	require.Equal(t, codes.Internal, status.Code(err), "all-failed publish reports Internal (same shape as broker failure)")
+	// acme → beta only: every target is out of scope — the RPC still
+	// succeeds and the single target row reports NAMESPACE_MISMATCH (PRR-07
+	// removed the all-failed Internal: target failures live in results).
+	resp, err := ms.api.Publish(matrixCtx(matrixAcmeKey), pub(matrixAcmeKey, "beta-only", matrixBetaCh))
+	require.NoError(t, err, "target-level failures live in results since PRR-07")
+	require.Len(t, resp.Results, 1)
+	require.Len(t, resp.Results[0].Targets, 1)
+	require.Equal(t, matrixBetaCh, resp.Results[0].Targets[0].GetChannel())
+	require.Equal(t, "NAMESPACE_MISMATCH", resp.Results[0].Targets[0].Error.Code,
+		"a request whose every target is out of scope reports the erasure per target")
 
 	// beta → its own channel works.
 	_, err = ms.api.Publish(matrixCtx(matrixBetaKey), pub(matrixBetaKey, "beta-self", matrixBetaCh))
@@ -354,8 +360,11 @@ func TestAPIMatrix_Disconnect_Users_NamespaceParam(t *testing.T) {
 }
 
 // TestAPIMatrix_Subscribe_Channels covers the Subscribe channel carrier:
-// out-of-namespace channels report explicit results=false while the
-// in-scope channel subscribes; static identities subscribe everywhere.
+// out-of-scope channels report explicit results=false while the in-scope
+// channel subscribes; even a global/static identity cannot subscribe a
+// session OUT of its own namespace (PRR-11 / P1-17: the target session's
+// namespace gate now binds server-initiated subscribes exactly like the
+// client path).
 func TestAPIMatrix_Subscribe_Channels(t *testing.T) {
 	ms := startMatrixServer(t, nil, nil)
 	addMatrixSession(t, ms.node, matrixAcmeSess, matrixAcmeUser, matrixNsAcme)
@@ -373,13 +382,16 @@ func TestAPIMatrix_Subscribe_Channels(t *testing.T) {
 	require.Equal(t, 1, ms.node.Hub().NumSubscribers(matrixAcmeCh))
 	require.Equal(t, 0, ms.node.Hub().NumSubscribers(matrixBetaCh))
 
-	// static token: cross-namespace subscribe succeeds.
+	// PRR-11 (P1-17): the static token's ACL allow no longer bypasses the
+	// target session's namespace — the cross-namespace subscribe is rejected
+	// per channel and the session stays unsubscribed.
 	resp, err = ms.api.Subscribe(matrixCtx(matrixStaticTok), &serverv2.SubscribeRequest{
 		SessionId: matrixAcmeSess,
 		Channels:  []string{matrixBetaCh},
 	})
 	require.NoError(t, err)
-	requireResultsEntry(t, resp.Results, matrixBetaCh, true)
+	requireResultsEntry(t, resp.Results, matrixBetaCh, false)
+	require.Equal(t, 0, ms.node.Hub().NumSubscribers(matrixBetaCh))
 }
 
 // TestAPIMatrix_Subscribe_InvisibleSession_ShortCircuit is the rethink-fix
@@ -585,9 +597,18 @@ func TestAPIMatrix_DenyAll_BindsEveryIdentity(t *testing.T) {
 		}},
 	}
 
-	// acme key: scoped, in its own namespace — still denied by the rule.
-	_, err := ms.api.Publish(matrixCtx(matrixAcmeKey), pubReq)
-	require.Error(t, err, "deny_all binds scoped keys (deny cannot be punched through)")
+	// acme key: scoped, in its own namespace — still denied by the rule. The
+	// refusal is visible per target since PRR-07 (nothing is published).
+	pubResp, err := ms.api.Publish(matrixCtx(matrixAcmeKey), pubReq)
+	require.NoError(t, err, "an ACL refusal is a target-level result since PRR-07")
+	require.Len(t, pubResp.Results, 1)
+	require.Len(t, pubResp.Results[0].Targets, 1)
+	require.Equal(t, "PERMISSION_DENIED", pubResp.Results[0].Targets[0].Error.Code,
+		"deny_all binds scoped keys (deny cannot be punched through)")
+	require.Nil(t, pubResp.Results[0].Targets[0].Position, "a denied target has no position")
+	page, err := ms.node.Broker().History(matrixAcmeCh, 0, 10)
+	require.NoError(t, err)
+	require.Empty(t, page.Pubs(), "a deny_all target must receive nothing")
 	resp, err := ms.api.Subscribe(matrixCtx(matrixAcmeKey), &serverv2.SubscribeRequest{
 		SessionId: matrixAcmeSess,
 		Channels:  []string{matrixAcmeCh},
@@ -596,8 +617,11 @@ func TestAPIMatrix_DenyAll_BindsEveryIdentity(t *testing.T) {
 	requireResultsEntry(t, resp.Results, matrixAcmeCh, false)
 
 	// static token: denied too.
-	_, err = ms.api.Publish(matrixCtx(matrixStaticTok), pubReq)
-	require.Error(t, err, "deny_all binds static identities as well")
+	pubResp, err = ms.api.Publish(matrixCtx(matrixStaticTok), pubReq)
+	require.NoError(t, err, "an ACL refusal is a target-level result since PRR-07")
+	require.Len(t, pubResp.Results, 1)
+	require.Equal(t, "PERMISSION_DENIED", pubResp.Results[0].Targets[0].Error.Code,
+		"deny_all binds static identities as well")
 }
 
 // TestAPIMatrix_CapabilityGates pins the capability half of the chain:

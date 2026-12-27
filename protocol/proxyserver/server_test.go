@@ -181,7 +181,7 @@ func TestServerLifecycle(t *testing.T) {
 	}
 	s := New(Options{Lifecycle: lc})
 
-	_, err := s.OnConnected(ctx, &proxypb.OnConnectedRequest{SessionId: "s1"})
+	_, err := s.OnConnected(ctx, &proxypb.OnConnectedRequest{Identity: &proxypb.SessionIdentity{SessionId: "s1"}})
 	assert.Equal(codes.Internal, status.Code(err), "lifecycle failures have no in-band channel")
 	assert.Equal(1, calls)
 

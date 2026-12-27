@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -49,25 +50,25 @@ func TestHTTPProxy_NotificationMethods_PassThroughBackendError(t *testing.T) {
 	}
 
 	t.Run("OnConnected", func(t *testing.T) {
-		resp, err := p.OnConnected(ctx, &OnConnectedProxyRequest{SessionID: "s-1", Username: "alice"})
+		resp, err := p.OnConnected(ctx, &OnConnectedProxyRequest{Identity: SessionIdentity{SessionID: "s-1", UserID: "user-1"}})
 		require.NoError(t, err)
 		assertBackendError(t, resp.Error)
 	})
 
 	t.Run("OnSubscribed", func(t *testing.T) {
-		resp, err := p.OnSubscribed(ctx, &OnSubscribedProxyRequest{SessionID: "s-1", Channel: "chat.a", Username: "alice"})
+		resp, err := p.OnSubscribed(ctx, &OnSubscribedProxyRequest{Identity: SessionIdentity{SessionID: "s-1", UserID: "user-1"}, Channel: "chat.a"})
 		require.NoError(t, err)
 		assertBackendError(t, resp.Error)
 	})
 
 	t.Run("OnUnsubscribed", func(t *testing.T) {
-		resp, err := p.OnUnsubscribed(ctx, &OnUnsubscribedProxyRequest{SessionID: "s-1", Channel: "chat.a", Username: "alice"})
+		resp, err := p.OnUnsubscribed(ctx, &OnUnsubscribedProxyRequest{Identity: SessionIdentity{SessionID: "s-1", UserID: "user-1"}, Channel: "chat.a"})
 		require.NoError(t, err)
 		assertBackendError(t, resp.Error)
 	})
 
 	t.Run("OnDisconnected", func(t *testing.T) {
-		resp, err := p.OnDisconnected(ctx, &OnDisconnectedProxyRequest{SessionID: "s-1", Username: "alice"})
+		resp, err := p.OnDisconnected(ctx, &OnDisconnectedProxyRequest{Identity: SessionIdentity{SessionID: "s-1", UserID: "user-1"}, Code: 3504, Reason: "connection limit"})
 		require.NoError(t, err)
 		assertBackendError(t, resp.Error)
 	})
@@ -110,7 +111,7 @@ func TestHTTPProxy_Authenticate_RequestCarriesSessionAndRemoteAddr(t *testing.T)
 func TestHTTPProxy_Authenticate_ProtoJSONContractResponse(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"userInfo":{"id":"user-1","username":"alice","clientType":"web","clientId":"client-1"}}`))
+		_, _ = w.Write([]byte(`{"userInfo":{"id":"user-1","namespace":"acme"}}`))
 	}))
 	defer server.Close()
 
@@ -123,9 +124,7 @@ func TestHTTPProxy_Authenticate_ProtoJSONContractResponse(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, resp.UserInfo)
 	assert.Equal(t, "user-1", resp.UserInfo.ID)
-	assert.Equal(t, "alice", resp.UserInfo.Username)
-	assert.Equal(t, "web", resp.UserInfo.ClientType)
-	assert.Equal(t, "client-1", resp.UserInfo.ClientID)
+	assert.Equal(t, "acme", resp.UserInfo.Namespace)
 }
 
 func TestHTTPProxy_SubscribeAcl_RequestCarriesUserAndSession(t *testing.T) {
@@ -464,4 +463,133 @@ func TestHTTPProxy_RPC_RequestUsesSnakeCase(t *testing.T) {
 	assert.Equal(t, "echo", body["method"])
 	assert.NotContains(t, body, "userId", "camelCase members mean the snake_case contract regressed")
 	assert.NotContains(t, body, "sessionId")
+}
+
+// TestHTTPProxy_MethodPathSuffixes pins the PRR-06 method discrimination
+// (design D7): every call POSTs to <endpoint>/<method-suffix>, so a
+// single-endpoint HTTP backend can tell the nine calls apart by path. The
+// suffix table doubles as the documented wire contract.
+func TestHTTPProxy_MethodPathSuffixes(t *testing.T) {
+	paths := make(chan string, 32)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths <- r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		// One parseable body per response family: the notifications accept
+		// `{}`, the RPC path needs id/payload, auth needs nothing.
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+
+	p := newTestHTTPProxy(t, server)
+	ctx := context.Background()
+
+	call := func(name string, f func() error) {
+		t.Helper()
+		require.NoError(t, f(), name)
+		select {
+		case got := <-paths:
+			assert.Equal(t, "/"+name, got, "POST must land on the method-suffixed path")
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: backend never saw the request", name)
+		}
+	}
+
+	call("rpc", func() error {
+		_, err := p.RPC(ctx, &RPCProxyRequest{ID: "r1", Channel: "c", Method: "m"})
+		return err
+	})
+	call("authenticate", func() error {
+		_, err := p.Authenticate(ctx, &AuthenticateProxyRequest{ClientID: "c1", Token: "t"})
+		return err
+	})
+	call("subscribe_acl", func() error {
+		_, err := p.SubscribeAcl(ctx, &SubscribeAclProxyRequest{Channel: "c"})
+		return err
+	})
+	call("publish_acl", func() error {
+		_, err := p.PublishAcl(ctx, &PublishAclProxyRequest{Channel: "c"})
+		return err
+	})
+	call("on_connected", func() error {
+		_, err := p.OnConnected(ctx, &OnConnectedProxyRequest{Identity: SessionIdentity{SessionID: "s"}})
+		return err
+	})
+	call("on_subscribed", func() error {
+		_, err := p.OnSubscribed(ctx, &OnSubscribedProxyRequest{Identity: SessionIdentity{SessionID: "s"}, Channel: "c"})
+		return err
+	})
+	call("on_unsubscribed", func() error {
+		_, err := p.OnUnsubscribed(ctx, &OnUnsubscribedProxyRequest{Identity: SessionIdentity{SessionID: "s"}, Channel: "c"})
+		return err
+	})
+	call("on_disconnected", func() error {
+		_, err := p.OnDisconnected(ctx, &OnDisconnectedProxyRequest{Identity: SessionIdentity{SessionID: "s"}})
+		return err
+	})
+	call("authenticate_api_key", func() error {
+		_, err := p.AuthenticateAPIKey(ctx, &AuthenticateAPIKeyProxyRequest{APIKey: "k"})
+		return err
+	})
+}
+
+// TestHTTPProxy_EndpointTrailingSlash pins the endpoint normalization of the
+// PRR-06 path join: an endpoint configured with a trailing '/' must not
+// produce a double slash before the method suffix.
+func TestHTTPProxy_EndpointTrailingSlash(t *testing.T) {
+	paths := make(chan string, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths <- r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+
+	p, err := NewHTTPProxy(&ProxyConfig{
+		Name:     "trailing-slash",
+		Endpoint: server.URL + "/",
+		HTTP:     &HTTPProxyConfig{},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = p.Close() })
+
+	_, err = p.Authenticate(context.Background(), &AuthenticateProxyRequest{ClientID: "c1", Token: "t"})
+	require.NoError(t, err)
+	select {
+	case got := <-paths:
+		assert.Equal(t, "/authenticate", got, "one trailing slash on the endpoint is normalized")
+	case <-time.After(2 * time.Second):
+		t.Fatal("backend never saw the request")
+	}
+}
+
+// TestHTTPProxy_Authenticate_CarriesHeadersAndQuery pins the PRR-06
+// AuthenticateRequest extension: the HTTP handshake metadata captured by the
+// transport is forwarded to the backend as the headers map (canonical keys)
+// and the raw query string.
+func TestHTTPProxy_Authenticate_CarriesHeadersAndQuery(t *testing.T) {
+	bodyCh := make(chan map[string]any, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		bodyCh <- body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+
+	p := newTestHTTPProxy(t, server)
+	_, err := p.Authenticate(context.Background(), &AuthenticateProxyRequest{
+		ClientID:   "client-1",
+		Token:      "token-1",
+		ClientType: "web",
+		SessionID:  "session-1",
+		RemoteAddr: "10.0.0.1:4321",
+		Headers:    map[string]string{"Cookie": "session=abc", "User-Agent": "ml/1"},
+		Query:      "token=q-1&flag",
+	})
+	require.NoError(t, err)
+
+	body := <-bodyCh
+	assert.Equal(t, map[string]any{"Cookie": "session=abc", "User-Agent": "ml/1"}, body["headers"])
+	assert.Equal(t, "token=q-1&flag", body["query"])
 }

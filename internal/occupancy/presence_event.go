@@ -5,16 +5,16 @@ import (
 	"time"
 )
 
-// Presence action constants shared by the occupancy live path and the legacy
-// companion channel.
+// Presence action constants shared by the occupancy live path.
 const (
 	PresenceActionJoin  = "join"
 	PresenceActionLeave = "leave"
 )
 
-// PresenceEvent is the legacy JSON envelope published on the companion
-// `ch/__presence` channel (legacy_presence_channel=true). Occupancy on the
-// exact business channel uses clientpb.PresenceEvent and never carries an
+// PresenceEvent is the beta-period JSON envelope of the removed companion
+// presence channel (PRR-05 deleted the channel; the shape is kept as a
+// self-contained record of that wire format). Occupancy on the exact
+// business channel uses clientpb.PresenceEvent and never carries an
 // "ml_type" marker (B2): the live bus distinguishes occupancy by message
 // type, not by publication metadata.
 type PresenceEvent struct {
@@ -26,7 +26,7 @@ type PresenceEvent struct {
 	Timestamp int64  `json:"timestamp"`
 }
 
-// NewPresenceEvent builds the legacy companion-channel presence envelope.
+// NewPresenceEvent builds a presence envelope.
 // Exported in PR-KA-D11 (was newPresenceEvent) so the root package can keep
 // calling it through its transition wrapper in aliases.go.
 func NewPresenceEvent(action, channel, clientID, userID string) *PresenceEvent {
@@ -40,7 +40,7 @@ func NewPresenceEvent(action, channel, clientID, userID string) *PresenceEvent {
 	}
 }
 
-// MarshalPresenceEvent encodes the legacy presence envelope as JSON.
+// MarshalPresenceEvent encodes the presence envelope as JSON.
 // Exported in PR-KA-D11 (was marshalPresenceEvent) so the root package can
 // keep calling it through its transition wrapper in aliases.go.
 func MarshalPresenceEvent(e *PresenceEvent) ([]byte, error) {

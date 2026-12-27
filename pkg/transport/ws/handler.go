@@ -61,7 +61,13 @@ func (h *Handler) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	// so offer order does not determine the result.
 	subProtocol := conn.Subprotocol()
 	marshaler := h.marshaler(subProtocol)
-	transport := newTransport(conn, msgTypeFromSubprotocol(subProtocol), h.opt.WriteTimeout)
+	// Snapshot the HTTP handshake (headers, raw query) before the upgrade
+	// response is gone: the session forwards both to the auth proxy with the
+	// Authenticate request (PRR-06), so Cookie / query-string based auth can
+	// hook in. Non-HTTP transports never produce this snapshot and their auth
+	// requests carry empty metadata.
+	handshakeHeaders, handshakeQuery := captureRequestMetadata(r)
+	transport := newTransport(conn, msgTypeFromSubprotocol(subProtocol), h.opt.WriteTimeout, handshakeHeaders, handshakeQuery)
 	ctx := r.Context()
 	client, closeFn, err := runtime.NewClient(ctx, h.node, transport, marshaler, session.WithProtocol("ws"))
 	if err != nil {

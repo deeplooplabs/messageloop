@@ -1,3 +1,13 @@
+import { PresenceAction, SubscriptionReason } from "../proto/messageloop/client/v2/service_pb";
+
+// Re-exported so SDK consumers can compare presence actions without
+// importing from the generated proto namespace (PRR-09).
+export type { PresenceAction };
+
+// Re-exported so SDK consumers can compare subscription-change reasons
+// without importing from the generated proto namespace (PRR-11).
+export type { SubscriptionReason };
+
 /**
  * Connection state for the MessageLoop client.
  */
@@ -27,7 +37,7 @@ export interface SubscriptionSpec {
   token?: string;
   /**
    * When true, the server replays the channel history as streamed
-   * `Publication` envelopes with `replay=true` delivered through the same
+   * `publication` envelopes (MessageBatch) with `replay=true` delivered through the same
    * onMessage/addMessageHandler path as live messages, followed by a
    * RecoverComplete echoing the authoritative position. The default is
    * false (no recovery).
@@ -49,6 +59,23 @@ export interface SubscriptionSpec {
    * recover=true.
    */
   fresh?: boolean;
+  /**
+   * Replay the newest N retained messages for a subscription with no
+   * recovery position (no cursor, no server-recorded offset), then continue
+   * live (PRR-11). Implies recover=true. A recovery position wins over it
+   * when one exists and `fresh: true` wins over both; mutually exclusive
+   * with `sinceTime` (the server rejects the combination with a
+   * per-channel BAD_REQUEST).
+   */
+  rewind?: number;
+  /**
+   * Replay messages published at or after this Unix epoch millisecond
+   * timestamp, then continue live (PRR-11). Implies recover=true. Same
+   * precedence and clamping rules as rewind; a start earlier than the
+   * retained head replays from the head with a head-trimmed gap on the
+   * RecoverComplete. Mutually exclusive with `rewind`.
+   */
+  sinceTime?: bigint;
 }
 
 /**
@@ -70,17 +97,22 @@ export interface PresenceInfo {
   clientId: string;
   /** Unix millisecond timestamp of the client's connect (int64). */
   connectedAt: bigint;
+  /**
+   * Member-supplied custom state (PRR-09), set through updatePresence; an
+   * empty record means the member never set one.
+   */
+  data: { [key: string]: string };
 }
 
 /**
- * A join/leave notification for a channel.
+ * A join/leave/update notification for a channel.
  */
 export interface PresenceEvent {
   /** Always the exact channel the event belongs to. */
   channel: string;
-  /** "join" or "leave"; unknown actions are still delivered. */
-  action: string;
-  /** Presence entry of the joining/leaving client. */
+  /** One of the PresenceAction values; unknown numeric values are still delivered. */
+  action: PresenceAction;
+  /** Presence entry of the affected client; for UPDATE it carries the new data. */
   info: PresenceInfo;
 }
 
@@ -154,6 +186,67 @@ export interface RecoveryCompleteInfo {
 }
 
 /**
+ * One subscription the server added on its own initiative (PRR-11), as the
+ * server stores it. Request-time replay hints (recover/cursor/fresh/
+ * rewind/sinceTime) are not part of a stored subscription and are absent.
+ */
+export interface SubscribedEntry {
+  /** The subscribed channel, exactly as stored. */
+  channel: string;
+  /** The stored subscription's ephemeral flag. */
+  ephemeral: boolean;
+}
+
+/**
+ * A server-initiated subscription change (PRR-11): the Server API added or
+ * removed a subscription of this session, or a SubRefresh re-validation
+ * revoked one. Client-initiated subscribe and unsubscribe never produce one
+ * — their own acks cover them.
+ */
+export interface SubscriptionChange {
+  /** True when subscriptions were added (subscribed envelope). */
+  subscribed: boolean;
+  /** Why the server changed the subscription (SERVER_API / ACL_REVOKED). */
+  reason: SubscriptionReason;
+  /** The added subscriptions; populated when subscribed is true. */
+  subscriptions: SubscribedEntry[];
+  /** The removed channels; populated when subscribed is false. */
+  channels: string[];
+}
+
+/**
+ * One channel entry of a SubRefresh request (PRR-12 / D13-A): a channel
+ * paired with that channel's refreshed subscription token, which the server
+ * forwards to the authorization backend instead of the subscribe-time token.
+ */
+export interface SubRefreshItem {
+  /**
+   * Exact channel to re-validate; empty and wildcard names are rejected by
+   * the server as per-item soft errors (error frames with metadata.channel).
+   */
+  channel: string;
+  /**
+   * The channel's refreshed subscription token; omitted or empty means the
+   * client has no token to carry and the re-validation runs without one.
+   */
+  token?: string;
+}
+
+/**
+ * The server's answer to a SubRefresh request (PRR-12). The request is
+ * always acked: per-item input rejections and backend failures travel as
+ * separate error frames (on onError), never as a rejected promise.
+ */
+export interface SubRefreshAck {
+  /**
+   * The channels this refresh revoked (proxy ACL denials only); every other
+   * channel keeps its subscription, including channels whose re-validation
+   * hit a backend failure.
+   */
+  revoked: string[];
+}
+
+/**
  * MessageLoop client type definition.
  */
 export interface IClient {
@@ -169,21 +262,30 @@ export interface IClient {
   /**
    * Unsubscribe and wait for the server's UnsubscribeAck: resolves only
    * after the server has removed the subscriptions (bounded by rpcTimeout).
+   * The ack lists only the channels that were really unsubscribed; a channel
+   * the session does not hold is rejected with a per-channel error.
    */
-  unsubscribe(...channels: ChannelOrSpec[]): Promise<void>;
+  unsubscribe(...channels: string[]): Promise<void>;
   /** Unsubscribe without waiting for the server's UnsubscribeAck (best-effort). */
-  unsubscribeAsync(...channels: ChannelOrSpec[]): Promise<void>;
+  unsubscribeAsync(...channels: string[]): Promise<void>;
   publish(
     channel: string,
     msg: import("../message").Message,
-    transient?: boolean
+    transient?: boolean,
+    options?: { excludeSelf?: boolean; idempotencyKey?: string; token?: string }
   ): Promise<void>;
   publishWithAck(
     channel: string,
     msg: import("../message").Message,
-    options?: { transient?: boolean; timeout?: number }
+    options?: {
+      transient?: boolean;
+      excludeSelf?: boolean;
+      idempotencyKey?: string;
+      token?: string;
+      timeout?: number;
+    }
   ): Promise<{ id: string; offset: bigint }>;
-  subRefresh(...channels: string[]): Promise<void>;
+  subRefresh(items: SubRefreshItem[]): Promise<SubRefreshAck>;
   onSurvey(
     handler: (
       requestId: string,
@@ -232,6 +334,14 @@ export interface IClient {
    */
   onRecoveryComplete(handler: (info: RecoveryCompleteInfo) => void): void;
   /**
+   * Register the handler for server-initiated subscription changes (PRR-11):
+   * the Server API subscribed or unsubscribed this session, or a SubRefresh
+   * re-validation revoked a subscription. Client-initiated subscribe and
+   * unsubscribe never produce one — their own acks cover them. Without a
+   * handler the change is silently ignored.
+   */
+  onSubscribedChange(handler: (change: SubscriptionChange) => void): void;
+  /**
    * Register the handler for presence snapshots delivered with Connected /
    * SubscribeAck, and for the snapshot returned by a presence() query.
    */
@@ -243,6 +353,15 @@ export interface IClient {
    * receive-loop callbacks.
    */
   presence(channel: string): Promise<PresenceSnapshot>;
+  /**
+   * Replace this client's own presence data on an exact channel (PRR-09)
+   * without leaving and rejoining. Resolves with the channel's fresh
+   * post-update snapshot; rejections surface as a rejected promise carrying
+   * the server error, with the connection kept up. The wait happens on the
+   * caller's promise: do not await it synchronously from receive-loop
+   * callbacks.
+   */
+  updatePresence(channel: string, data: { [key: string]: string }): Promise<PresenceSnapshot>;
   rpc(
     channel: string,
     method: string,
@@ -252,7 +371,13 @@ export interface IClient {
   /** Single-slot convenience alias; prefer addMessageHandler for new code. */
   onMessage(handler: (messages: import("../message").ReceivedMessage[]) => void): void;
   onError(handler: (error: Error) => void): void;
-  onConnected(handler: (sessionId: string) => void): void;
+  /**
+   * Set the connected handler. `resumed` reports whether the server resumed
+   * the previous session (Connected.resumed, PRR-14): true means the
+   * session's subscriptions and recovery state carried over, false means a
+   * fresh session was created.
+   */
+  onConnected(handler: (sessionId: string, resumed: boolean) => void): void;
   onClosed(handler: () => void): void;
   getSessionId(): string | null;
   isConnected(): boolean;

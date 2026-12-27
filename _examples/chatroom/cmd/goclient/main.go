@@ -156,8 +156,11 @@ func registerHandlers(client messageloopgo.Client, name string) {
 	})
 	client.OnPresence(func(ev messageloopgo.PresenceEvent) {
 		verb := "joined"
-		if ev.Action == "leave" {
+		switch ev.Action {
+		case messageloopgo.PresenceActionLeave:
 			verb = "left"
+		case messageloopgo.PresenceActionUpdate:
+			verb = "updated their status"
 		}
 		fmt.Printf("\r[presence] %s %s %s (user=%s)\n", ev.Channel, ev.Info.ClientID, verb, ev.Info.UserID)
 		fmt.Print("> ")

@@ -61,6 +61,10 @@ func (g *gapHistoryBroker) History(ch string, sinceOffset uint64, limit int) (*H
 	return &HistoryPage{Gap: true, GapReason: g.reason}, nil
 }
 
+func (g *gapHistoryBroker) HistoryLatest(ch string, limit int) (*HistoryPage, error) {
+	return &HistoryPage{}, nil
+}
+
 // trimmedHistoryBroker holds history whose head was trimmed to firstRetained,
 // so History reports a head_trimmed gap only when the caller set a since
 // offset below it (reading from the beginning with since==0 stays gap-free).
@@ -99,6 +103,14 @@ func (b *trimmedHistoryBroker) History(ch string, sinceOffset uint64, limit int)
 		}
 	}
 	return page, nil
+}
+
+func (b *trimmedHistoryBroker) HistoryLatest(ch string, limit int) (*HistoryPage, error) {
+	start := 0
+	if limit > 0 && len(b.pubs) > limit {
+		start = len(b.pubs) - limit
+	}
+	return &HistoryPage{Publications: b.pubs[start:]}, nil
 }
 
 // recoveryPubs builds history publications for channel ch with offsets
@@ -236,6 +248,11 @@ func TestSubscribe_RecoverHistoryError(t *testing.T) {
 	require.NotNil(t, rc.GetError(), "a failed recovery must be visible, not swallowed")
 	assert.Equal(t, "RECOVER_FAILED", rc.GetError().GetCode())
 	assert.Equal(t, "recover_error", rc.GetError().GetType())
+	// D8: the wire message is the fixed copy — the broker error stays in the
+	// server log.
+	assert.Equal(t, "history recovery failed", rc.GetError().GetMessage())
+	assert.NotContains(t, rc.GetError().GetMessage(), "history unavailable",
+		"the raw broker error must never reach the wire")
 	off, set := posOffset(rc.GetPosition())
 	assert.Equal(t, uint64(1), off, "a failed recovery echoes the cursor")
 	assert.True(t, set)
@@ -761,7 +778,7 @@ func TestSession_OutboundFrameHonorsMaxMessageSize(t *testing.T) {
 	}))
 
 	big := make([]byte, 2048)
-	pub := &clientpb.Publication{Messages: []*clientpb.Message{
+	pub := &clientpb.MessageBatch{Messages: []*clientpb.Message{
 		{
 			Id:       "big-1",
 			Channel:  "size.ch",
@@ -792,3 +809,11 @@ func (b *gapHistoryBroker) Epoch() string { return "" }
 
 // Epoch satisfies the Broker interface epoch capability (no epoch concept).
 func (b *trimmedHistoryBroker) Epoch() string { return "" }
+
+func (g *gapHistoryBroker) HistorySinceTime(ch string, sinceTimeMs int64, limit int) (*HistoryPage, error) {
+	return nil, nil
+}
+
+func (b *trimmedHistoryBroker) HistorySinceTime(ch string, sinceTimeMs int64, limit int) (*HistoryPage, error) {
+	return nil, nil
+}

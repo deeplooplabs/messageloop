@@ -20,6 +20,7 @@ import (
 	"github.com/deeplooplabs/messageloop/internal/config"
 	"github.com/deeplooplabs/messageloop/internal/log"
 	"github.com/deeplooplabs/messageloop/internal/proxy"
+	"github.com/deeplooplabs/messageloop/internal/stream"
 	"github.com/deeplooplabs/messageloop/internal/survey"
 	"github.com/deeplooplabs/messageloop/internal/wire"
 	"github.com/deeplooplabs/messageloop/pkg/topics"
@@ -206,6 +207,59 @@ func (c *Session) identitySnapshot() (clientID, sessionID, userID string) {
 	return c.client, c.session, c.user
 }
 
+// hookIdentity builds the explicit SessionIdentity for a lifecycle hook
+// request (PRR-06). The caller supplies the session/user snapshot it already
+// took; the remaining identity fields are read under the session lock so a
+// concurrent resume cannot tear the block.
+func (c *Session) hookIdentity(sessionID, userID string) proxy.SessionIdentity {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return proxy.SessionIdentity{
+		SessionID:  sessionID,
+		UserID:     userID,
+		ClientID:   c.client,
+		ClientType: c.clientType,
+		Namespace:  c.namespace,
+	}
+}
+
+// HookIdentity builds the explicit SessionIdentity for a lifecycle hook
+// request (PRR-06) from the session's current identity as one consistent
+// block. It serves the server-initiated subscription paths (PRR-11), which
+// have no request-side identity snapshot to pass in; the fields are read
+// under the session lock so a concurrent resume cannot tear the block.
+func (c *Session) HookIdentity() proxy.SessionIdentity {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return proxy.SessionIdentity{
+		SessionID:  c.session,
+		UserID:     c.user,
+		ClientID:   c.client,
+		ClientType: c.clientType,
+		Namespace:  c.namespace,
+	}
+}
+
+// checkReplayRequest validates the PRR-11 replay start-point fields of one
+// subscription entry: rewind and since_time are mutually exclusive and their
+// combination has no defined meaning, so it is a BAD_REQUEST rejection with
+// the channel in metadata (D16). The precedence rules (a recovery position
+// beats rewind / since_time; fresh=true beats everything) are not validated
+// here — they are defined semantics, enforced by the recovery start-point
+// selection in internal/runtime/recover.go.
+func checkReplayRequest(ch *clientpb.Subscription) *sharedv2.Error {
+	if ch.GetRewind() > 0 && ch.GetSinceTime() > 0 {
+		return &sharedv2.Error{
+			Code:    "BAD_REQUEST",
+			Type:    "request_error",
+			Message: fmt.Sprintf("subscription to channel %q cannot set both rewind and since_time", ch.GetChannel()),
+			// D16: a per-channel rejection names its object.
+			Metadata: errorChannelMetadata(ch.GetChannel()),
+		}
+	}
+	return nil
+}
+
 // Send enqueues an outbound message for delivery on the session's current
 // attachment.
 func (c *Session) Send(ctx context.Context, msg *clientpb.OutboundMessage) error {
@@ -306,12 +360,17 @@ func (c *Session) HandleMessage(ctx context.Context, in *clientpb.InboundMessage
 			c.closeFromLoop(dis)
 			return nil
 		}
+		// Fixed wire copy (D8): Error.message is not a contract field, and the
+		// raw error can carry backend response bodies, stack traces or
+		// internal endpoints — it stays in the server log only.
+		log.WarnContext(ctx, "internal error handling message",
+			"session", s.SessionID(), "request_id", in.GetId(), "error", err)
 		_ = s.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
 			out.Envelope = &clientpb.OutboundMessage_Error{
 				Error: &sharedv2.Error{
 					Code:    "INTERNAL_ERROR",
 					Type:    "server_error",
-					Message: err.Error(),
+					Message: "internal error",
 				},
 			}
 		}))
@@ -325,7 +384,23 @@ func (c *Session) handleMessage(ctx context.Context, in *clientpb.InboundMessage
 	// session. Anonymous mode still authenticates through Connect (it simply
 	// has no token), so this cannot reject anonymous clients.
 	if _, isConnect := in.Envelope.(*clientpb.InboundMessage_Connect); !isConnect && !c.Authenticated() {
-		return DisconnectInvalidToken
+		// D19: a frame before connect used to close with DisconnectInvalidToken
+		// (3500) and no error frame. It now renders the same two-step sequence
+		// as the INTERNAL_ERROR fallback below — the BAD_REQUEST envelope
+		// first (Send writes synchronously on the not-yet-attached
+		// connection), then the coded 3501 close.
+		log.WarnContext(ctx, "frame received before connect",
+			"session", c.SessionID(), "request_id", in.GetId())
+		_ = c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
+			out.Envelope = &clientpb.OutboundMessage_Error{
+				Error: &sharedv2.Error{
+					Code:    "BAD_REQUEST",
+					Type:    "client_error",
+					Message: "frame received before connect",
+				},
+			}
+		}))
+		return DisconnectBadRequest
 	}
 
 	// Central namespace precheck (mechanism gap G1, review #4): every
@@ -362,15 +437,46 @@ func (c *Session) handleMessage(ctx context.Context, in *clientpb.InboundMessage
 		return c.handleSurveyReply(ctx, in, msg.SurveyReply)
 	case *clientpb.InboundMessage_PresenceQuery:
 		return c.handlePresenceQuery(ctx, in, msg.PresenceQuery)
+	case *clientpb.InboundMessage_PresenceUpdate:
+		return c.handlePresenceUpdate(ctx, in, msg.PresenceUpdate)
 	default:
-		// Unknown or empty envelope: reject instead of silently dropping.
-		return DisconnectBadRequest
+		// Unknown or empty envelope (D19): the frame decoded but carries no
+		// known member. A one-field client bug must not cost the connection
+		// while a syntax error is only a soft error, so answer with a soft
+		// BAD_REQUEST frame and keep the connection up.
+		log.WarnContext(ctx, "unknown or empty envelope rejected",
+			"session", c.SessionID(), "request_id", in.GetId())
+		return c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
+			out.Envelope = &clientpb.OutboundMessage_Error{
+				Error: &sharedv2.Error{
+					Code:    "BAD_REQUEST",
+					Type:    "client_error",
+					Message: "unknown or empty envelope",
+				},
+			}
+		}))
 	}
 }
 
+// System proxy routing methods. The $ prefix marks a server-internal method:
+// it can never collide with a client RPC method name. The three lifecycle
+// hooks that go through the router carry their own $on_* names so a broad
+// (channel, method) route no longer mixes hooks with ACL checks or RPCs
+// (PRR-06 / design D6 C); OnConnected bypasses the router and always reaches
+// the proxy that authenticated the session.
 const (
 	SystemMethodAuthenticate = "$authenticate"
+
+	SystemMethodOnSubscribed   = "$on_subscribed"
+	SystemMethodOnUnsubscribed = "$on_unsubscribed"
+	SystemMethodOnDisconnected = "$on_disconnected"
 )
+
+// maxIdempotencyKeyLen is the wire limit of Publish.idempotency_key
+// (PRR-13 §2/§3.2): a longer key is a BAD_REQUEST request_error. The broker
+// stores the key hashed, but the raw length is bounded at the entry point so
+// the Redis key and the memory broker's table stay size-bounded.
+const maxIdempotencyKeyLen = 128
 
 // --- S1M-19 cell routing (design §3.6) ---
 
@@ -556,20 +662,31 @@ func (c *Session) handleConnect(ctx context.Context, in *clientpb.InboundMessage
 			ClientType: connect.ClientType,
 			// The server-generated session ID, never the client-supplied one:
 			// an unauthenticated client must not be able to feed an arbitrary
-			// session ID to the authentication proxy (P2). The requested
-			// session ID is only adopted after authentication succeeds.
+			// session ID to the authentication proxy (P2). The server never
+			// adopts a client-supplied session ID (D17) — it is only a resume
+			// match key below.
 			SessionID:  originalSessionID,
 			RemoteAddr: att.Transport.RemoteAddr(),
 		}
+		// Optional handshake metadata (PRR-06): only HTTP-handshake transports
+		// (WebSocket) implement RequestMetadata. gRPC/QUIC/KCP fail the
+		// assertion and the auth request carries empty headers/query.
+		if md, ok := att.Transport.(RequestMetadata); ok {
+			authReq.Headers = md.RequestHeaders()
+			authReq.Query = md.RequestQuery()
+		}
 		authResp, err := p.Authenticate(ctx, authReq)
 		if err != nil {
+			// Fixed wire copy (D8): HTTPStatusError.Error() embeds the backend
+			// response body (up to 4 MiB) — the log line above is the only
+			// place the raw failure is recorded.
 			log.WarnContext(ctx, "proxy authentication failed", "error", err)
 			_ = c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
 				out.Envelope = &clientpb.OutboundMessage_Error{
 					Error: &sharedv2.Error{
 						Code:    "AUTH_ERROR",
 						Type:    "auth_error",
-						Message: err.Error(),
+						Message: "authentication failed",
 					},
 				}
 			}))
@@ -643,8 +760,9 @@ func (c *Session) handleConnect(ctx context.Context, in *clientpb.InboundMessage
 	// a session id take over (and anonymize) that session.
 	resumeAllowed := c.rt.RequireAuth() && p != nil && authUser != ""
 	if connect.SessionId != "" && !resumeAllowed {
-		// Nothing to restore: the client-supplied id never entered c.session
-		// (P1-2). The fresh connect below keeps the server-generated id.
+		// The client-supplied id never enters c.session (P1-2, D17): a fresh
+		// connect always keeps the server-generated id, and the supplied one
+		// is only a resume match key on the resumeAllowed path below.
 		log.WarnContext(ctx, "session takeover rejected: connect not authenticated, ignoring session id",
 			"session", c.session, "provided_session", connect.SessionId)
 	}
@@ -765,14 +883,12 @@ func (c *Session) handleConnect(ctx context.Context, in *clientpb.InboundMessage
 		}
 	}
 
-	// Fresh session with a client-supplied id under a completed
-	// authentication: adopt it here, the one point where the id is trusted
-	// (P1-2). A remote resume already adopted the id via AdoptIdentity.
-	if !resumed && resumeAllowed && connect.SessionId != "" {
-		c.mu.Lock()
-		c.session = connect.SessionId
-		c.mu.Unlock()
-	}
+	// D17: no fresh connect ever adopts the client-supplied session ID —
+	// c.session stays the server-generated value, and the supplied ID has
+	// only ever been a resume match key (a successful local or remote resume
+	// continues the existing session above; a failed one keeps the generated
+	// ID, so the client cannot choose its own identity, which is visible in
+	// presence snapshots and addressable over the Server API).
 
 	// Bind the initial attachment: from here the session is Attached and the
 	// writer goroutine starts draining the queue. The Connected frame is sent
@@ -814,6 +930,7 @@ func (c *Session) finishConnect(ctx context.Context, in *clientpb.InboundMessage
 	}
 	if !resumed {
 		c.client = connect.ClientId
+		c.clientType = connect.ClientType
 	}
 	if c.clusterLeaseVersion == 0 {
 		c.clusterLeaseVersion = 1
@@ -844,11 +961,20 @@ func (c *Session) finishConnect(ctx context.Context, in *clientpb.InboundMessage
 		restoreFailures = c.rt.RestoreSessionSubscriptions(ctx, c, resumeSnapshot.Subscriptions)
 	}
 
-	// Notify proxy about client connection
+	// Notify proxy about client connection. The identity carries the
+	// authenticated user ID — not connect.client_id, which the pre-PRR-06
+	// shape misfiled into the username field — plus the client metadata and
+	// the namespace bound above. The receiver stays the proxy that answered
+	// the Authenticate call (unchanged topology).
 	if p != nil {
 		connectedReq := &proxy.OnConnectedProxyRequest{
-			SessionID: c.session,
-			Username:  connect.ClientId,
+			Identity: proxy.SessionIdentity{
+				SessionID:  c.session,
+				UserID:     authUser,
+				ClientID:   connect.ClientId,
+				ClientType: connect.ClientType,
+				Namespace:  authNamespace,
+			},
 		}
 		_, _ = p.OnConnected(ctx, connectedReq) // Ignore error for notification
 	}
@@ -870,6 +996,15 @@ func (c *Session) finishConnect(ctx context.Context, in *clientpb.InboundMessage
 	seenRecovery := make(map[string]struct{}, len(subs))
 
 	for _, sub := range subs {
+		// PRR-11: the rewind / since_time start points are mutually
+		// exclusive — a per-channel BAD_REQUEST naming the channel, the
+		// channel skipped, the connection stays up.
+		if badReq := checkReplayRequest(sub); badReq != nil {
+			_ = c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
+				out.Envelope = &clientpb.OutboundMessage_Error{Error: badReq}
+			}))
+			continue
+		}
 		// Per-channel ACL check. Denied channels get an error envelope and are
 		// skipped; the connection stays up.
 		if aclErr := c.checkSubscribeACL(ctx, in, sub); aclErr != nil {
@@ -966,11 +1101,14 @@ func (c *Session) finishConnect(ctx context.Context, in *clientpb.InboundMessage
 	if err := c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
 		out.Envelope = &clientpb.OutboundMessage_Connected{
 			Connected: &clientpb.Connected{
-				SessionId:     c.SessionID(),
-				Resumed:       resumed,
-				StreamEpoch:   currentEpoch,
-				Subscriptions: c.subscriptionList(),
-				AcceptedCaps:  connect.Caps,
+				SessionId:   c.SessionID(),
+				Resumed:     resumed,
+				StreamEpoch: currentEpoch,
+				// P1-4: the subscription list carries the authoritative
+				// ephemeral flag of each stored subscription, so a resume
+				// does not silently turn ephemeral subscriptions
+				// non-ephemeral on the client.
+				Subscriptions: c.connectedSubscriptionList(),
 				// S1M-19 (design §3.6:399): echo this process's cell identity
 				// so the client can carry it back on resume Connects for the
 				// cross-cell routing decision. "default" when unconfigured.
@@ -997,12 +1135,15 @@ func (c *Session) finishConnect(ctx context.Context, in *clientpb.InboundMessage
 		if metaErr != nil {
 			continue // unreachable for a string-only map
 		}
+		// Fixed wire copy (D8): failure.Err is already in the server log
+		// (Node.restoreSessionSubscriptions logs every hydrate failure); the
+		// channel that failed travels in metadata.
 		_ = c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
 			out.Envelope = &clientpb.OutboundMessage_Error{
 				Error: &sharedv2.Error{
 					Code:     "RECOVER_FAILED",
 					Type:     "recover_error",
-					Message:  fmt.Sprintf("failed to restore subscription to channel %q: %v", failure.Channel, failure.Err),
+					Message:  "failed to restore subscription",
 					Metadata: metadata,
 				},
 			}
@@ -1010,7 +1151,7 @@ func (c *Session) finishConnect(ctx context.Context, in *clientpb.InboundMessage
 	}
 	for _, snap := range c.presenceSnapshots(ctx) {
 		if err := c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
-			out.Envelope = &clientpb.OutboundMessage_Presence{Presence: snap}
+			out.Envelope = &clientpb.OutboundMessage_PresenceSnapshot{PresenceSnapshot: snap}
 		})); err != nil {
 			return err
 		}
@@ -1188,6 +1329,19 @@ func (c *Session) sendRequestError(ctx context.Context, in *clientpb.InboundMess
 	}))
 }
 
+// errorChannelMetadata builds the D16 subject metadata for a single-channel
+// error envelope: the failing channel travels in Error.metadata under the
+// "channel" key, so a batch rejection names its object even though the fixed
+// wire message no longer can. Returns nil on the unreachable marshal failure
+// (string-only map — same guard as the restore-failure precedent).
+func errorChannelMetadata(channel string) *structpb.Struct {
+	metadata, err := structpb.NewStruct(map[string]interface{}{"channel": channel})
+	if err != nil {
+		return nil
+	}
+	return metadata
+}
+
 // checkSubscribeACL evaluates one subscription through the namespace guard,
 // the Authorizer and the proxy (PR-KA-A4 §8.1) and returns the error envelope
 // to send to the client, or nil when the subscription is allowed. Order:
@@ -1223,10 +1377,12 @@ func (c *Session) checkSubscribeACL(ctx context.Context, in *clientpb.InboundMes
 	// punch a hole in a static deny.
 	if dec := c.rt.Authorizer().Decide(c.rt.UserPrincipal(userID), ActionSubscribePattern, ch.Channel); !dec.Allow {
 		log.WarnContext(ctx, "ACL denied subscribe", "channel", ch.Channel, "user", userID, "reason", dec.Reason)
+		// P1-10 / D16: in a batch subscribe the denial must name its object.
 		return &sharedv2.Error{
-			Code:    "PERMISSION_DENIED",
-			Type:    "acl_error",
-			Message: "subscribe denied by ACL rule",
+			Code:     "PERMISSION_DENIED",
+			Type:     "acl_error",
+			Message:  "subscribe denied by ACL rule",
+			Metadata: errorChannelMetadata(ch.Channel),
 		}
 	}
 
@@ -1446,11 +1602,13 @@ func (c *Session) handleRPC(ctx context.Context, in *clientpb.InboundMessage, rp
 				Error: proxyResp.Error,
 			}
 		} else {
+			// The reply is correlated by the envelope ID of the frame carrying
+			// it (MakeOutboundMessage echoes in.Id); the wire RpcReply itself
+			// no longer repeats a request id.
 			out.Envelope = &clientpb.OutboundMessage_RpcReply{
 				RpcReply: &clientpb.RpcReply{
-					RequestId: in.Id,
-					Payload:   proxyResp.Payload,
-					Metadata:  &sharedv2.Metadata{Entries: proxyResp.Meta},
+					Payload:  proxyResp.Payload,
+					Metadata: &sharedv2.Metadata{Entries: proxyResp.Meta},
 				},
 			}
 		}
@@ -1494,6 +1652,13 @@ func (c *Session) handlePublish(ctx context.Context, in *clientpb.InboundMessage
 		// being an addressable channel itself.
 		return c.sendRequestError(ctx, in, "publish channel must be an exact channel name, not a wildcard pattern")
 	}
+	// PRR-13 (P0-2/D2-B): the idempotency key is bounded — the broker stores
+	// it hashed, but an unbounded key would still blow the Redis key size and
+	// the memory broker's table. The wire limit is 128 bytes; empty keys skip
+	// the dedup entirely.
+	if len(publish.IdempotencyKey) > maxIdempotencyKeyLen {
+		return c.sendRequestError(ctx, in, fmt.Sprintf("publish idempotency_key must be at most %d bytes, got %d", maxIdempotencyKeyLen, len(publish.IdempotencyKey)))
+	}
 
 	// Namespace scope before authorization: neither an ACL rule nor a proxy
 	// approval may leak a cross-namespace publish.
@@ -1509,15 +1674,20 @@ func (c *Session) handlePublish(ctx context.Context, in *clientpb.InboundMessage
 	// Static authorization first (PR-KA-A4 §8.1): a proxy that allows must
 	// never override a static deny. The identity is snapshotted under the
 	// lock: a resume may rewrite it while this handler runs on the shell.
-	_, sessionID, userID := c.identitySnapshot()
+	// PRR-10: the same snapshot stamps the publication's client_info, so the
+	// wire identity and the publisher identity cannot tear apart across a
+	// concurrent resume either.
+	clientID, sessionID, userID := c.identitySnapshot()
 	if dec := c.rt.Authorizer().Decide(c.rt.UserPrincipal(userID), ActionPublish, channel); !dec.Allow {
 		log.WarnContext(ctx, "ACL denied publish", "channel", channel, "user", userID, "reason", dec.Reason)
+		// D16: the per-channel denial names its object in metadata.
 		return c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
 			out.Envelope = &clientpb.OutboundMessage_Error{
 				Error: &sharedv2.Error{
-					Code:    "PERMISSION_DENIED",
-					Type:    "acl_error",
-					Message: "publish denied by ACL rule",
+					Code:     "PERMISSION_DENIED",
+					Type:     "acl_error",
+					Message:  "publish denied by ACL rule",
+					Metadata: errorChannelMetadata(channel),
 				},
 			}
 		}))
@@ -1566,6 +1736,24 @@ func (c *Session) handlePublish(ctx context.Context, in *clientpb.InboundMessage
 	if publish.Metadata != nil {
 		pub.Metadata = publish.Metadata.Entries
 	}
+	// PRR-10 (P1-26): the server stamps the publisher identity; the Publish
+	// request carries no self-claimed identity fields, and metadata stays the
+	// publisher's own (possibly forged) non-identity data. The publish time
+	// is stamped by the broker (Publication.Time) and delivered as
+	// Message.publish_time on the fan-out and replay paths.
+	pub.ClientInfo = &stream.ClientInfo{
+		UserID:    userID,
+		ClientID:  clientID,
+		SessionID: sessionID,
+	}
+	// PRR-13 publish options: exclude_self travels on the publication to the
+	// delivering hub (the fan-out skips this session's subscriber entry but
+	// still advances its delivered checkpoint); the idempotency key is
+	// consumed by the broker's windowed dedup, and a duplicate publish
+	// returns the first publication's offset so the ack below echoes the
+	// original position unchanged.
+	pub.ExcludeSelf = publish.ExcludeSelf
+	pub.IdempotencyKey = publish.IdempotencyKey
 
 	pol := c.rt.ChannelPolicy(channel)
 	forceTransient := publish.Transient || pol.TransientOnly || !pol.History
@@ -1633,6 +1821,16 @@ func (c *Session) handleSubscribe(ctx context.Context, in *clientpb.InboundMessa
 
 	for _, ch := range sub.Subscriptions {
 		alreadySubscribed := c.hasSubscription(ch.Channel)
+		// PRR-11: the rewind / since_time start points are mutually
+		// exclusive — the combination is a per-channel BAD_REQUEST naming
+		// the channel (D16), the connection stays up, the channel is
+		// skipped.
+		if badReq := checkReplayRequest(ch); badReq != nil {
+			_ = c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
+				out.Envelope = &clientpb.OutboundMessage_Error{Error: badReq}
+			}))
+			continue
+		}
 		// Proxy ACL check - check if there's a proxy configured for subscription ACL
 		if aclErr := c.checkSubscribeACL(ctx, in, ch); aclErr != nil {
 			_ = c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
@@ -1687,12 +1885,13 @@ func (c *Session) handleSubscribe(ctx context.Context, in *clientpb.InboundMessa
 			c.rt.PresenceJoin(ctx, ch.Channel, c)
 		}
 
-		// Notify proxy about subscription
-		if p := c.rt.FindProxy(ch.Channel, "subscribe"); p != nil {
+		// Notify proxy about subscription. The hook carries its own $on_*
+		// routing method (PRR-06): a route registered for the "subscribe" ACL
+		// method no longer receives lifecycle notifications.
+		if p := c.rt.FindProxy(ch.Channel, SystemMethodOnSubscribed); p != nil {
 			subscribedReq := &proxy.OnSubscribedProxyRequest{
-				SessionID: sessionID,
-				Channel:   ch.Channel,
-				Username:  userID,
+				Identity: c.hookIdentity(sessionID, userID),
+				Channel:  ch.Channel,
 			}
 			_, _ = p.OnSubscribed(ctx, subscribedReq) // Ignore error for notification
 		}
@@ -1746,53 +1945,108 @@ func (c *Session) handleUnsubscribe(ctx context.Context, in *clientpb.InboundMes
 	_, sessionID, userID := c.identitySnapshot()
 	sem := make(chan struct{}, maxConcurrentPresenceEvents)
 	var wg sync.WaitGroup
-	for _, sub := range unsubscribe.Subscriptions {
-		alreadySubscribed := c.hasSubscription(sub.Channel)
-		// The unsubscribe request carries no ephemeral flag, so the stored
-		// subscription decides: ephemeral subscriptions never registered
-		// presence and must not publish a leave event.
-		ephemeral := false
-		if stored, ok := c.rt.Hub().LookupSubscriber(sub.Channel, c); ok {
-			ephemeral = stored.Ephemeral
-		}
-		// Remove subscription
-		_ = c.rt.RemoveSubscription(sub.Channel, c)
 
-		// Remove presence and publish leave only when this subscription was
-		// actually tracked (shouldTrackPresence excludes ephemeral, wildcard
-		// and presence=false channels). The unsubscribe request carries no
-		// ephemeral flag, so the stored subscription decides.
-		if alreadySubscribed && c.rt.ShouldTrackPresence(sub.Channel, ephemeral) {
-			sem <- struct{}{}
-			wg.Add(1)
-			go func(channel string) {
-				defer func() {
-					<-sem
-					wg.Done()
-				}()
-				c.rt.PresenceLeave(ctx, channel, sessionID, userID, ephemeral)
-			}(sub.Channel)
+	// A channel repeated in one request is one unsubscribe: the second entry
+	// would otherwise find nothing held and report a spurious failure.
+	seen := make(map[string]struct{}, len(unsubscribe.GetChannels()))
+	// acked carries only the channels that were actually unsubscribed; every
+	// failed channel is answered with its own top-level error envelope (D16:
+	// the subject travels in Error.metadata under the "channel" key).
+	acked := make([]string, 0, len(unsubscribe.GetChannels()))
+
+	for _, ch := range unsubscribe.GetChannels() {
+		if _, dup := seen[ch]; dup {
+			continue
+		}
+		seen[ch] = struct{}{}
+
+		// Defense in depth (the dispatch precheck owns the client-visible
+		// rejection): a channel outside the session namespace fails on its
+		// own, exactly like checkSubscribeACL step 0 does for subscribe.
+		if nsErr := c.checkNamespace(ch); nsErr != nil {
+			nsErr.Metadata = errorChannelMetadata(ch)
+			_ = c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
+				out.Envelope = &clientpb.OutboundMessage_Error{Error: nsErr}
+			}))
+			continue
 		}
 
-		// Notify proxy about unsubscription
-		p := c.rt.FindProxy(sub.Channel, "unsubscribe")
-		if p != nil {
-			unsubscribedReq := &proxy.OnUnsubscribedProxyRequest{
-				SessionID: sessionID,
-				Channel:   sub.Channel,
-				Username:  userID,
-			}
-			_, _ = p.OnUnsubscribed(ctx, unsubscribedReq) // Ignore error for notification
+		// Per-channel failure: a channel the session does not hold is
+		// reported as its own error envelope naming the channel and never
+		// enters the ack.
+		if !c.hasSubscription(ch) {
+			_ = c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
+				out.Envelope = &clientpb.OutboundMessage_Error{
+					Error: &sharedv2.Error{
+						Code:     "BAD_REQUEST",
+						Type:     "request_error",
+						Message:  fmt.Sprintf("not subscribed to channel %q", ch),
+						Metadata: errorChannelMetadata(ch),
+					},
+				}
+			}))
+			continue
 		}
+
+		// The stored subscription decides (the request carries no flags) and
+		// the full teardown (hub removal, presence leave, $on_unsubscribed
+		// hook) is the shared helper SubRefresh revocations reuse (PRR-12):
+		// a backend-driven revocation is indistinguishable from a client
+		// unsubscribe teardown.
+		c.teardownSubscription(ctx, ch, sessionID, userID, sem, &wg)
+		acked = append(acked, ch)
 	}
 	wg.Wait()
 	return c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
 		out.Envelope = &clientpb.OutboundMessage_UnsubscribeAck{
 			UnsubscribeAck: &clientpb.UnsubscribeAck{
-				Subscriptions: unsubscribe.Subscriptions,
+				Channels: acked,
 			},
 		}
 	}))
+}
+
+// teardownSubscription removes one held subscription and runs the full
+// unsubscribe teardown (PRR-08's function face): hub removal, the presence
+// leave event for tracked subscriptions, and the $on_unsubscribed proxy hook
+// (its own $on_* routing method, PRR-06 — the "unsubscribe"-routed surface
+// stays an ACL-only name today and the hook no longer shares it). The caller
+// must have verified that the session holds the channel. The presence leave
+// is bounded by sem and awaited through wg — the caller owns both, mirroring
+// handleUnsubscribe's bounded concurrency for batch requests.
+func (c *Session) teardownSubscription(ctx context.Context, ch, sessionID, userID string, sem chan struct{}, wg *sync.WaitGroup) {
+	// The stored subscription decides: ephemeral subscriptions never
+	// registered presence and must not publish a leave event.
+	ephemeral := false
+	if stored, ok := c.rt.Hub().LookupSubscriber(ch, c); ok {
+		ephemeral = stored.Ephemeral
+	}
+	// Remove subscription
+	_ = c.rt.RemoveSubscription(ch, c)
+
+	// Remove presence and publish leave only when this subscription was
+	// actually tracked (shouldTrackPresence excludes ephemeral, wildcard
+	// and presence=false channels).
+	if c.rt.ShouldTrackPresence(ch, ephemeral) {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(channel string) {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			c.rt.PresenceLeave(ctx, channel, sessionID, userID, ephemeral)
+		}(ch)
+	}
+
+	// Notify proxy about unsubscription.
+	if p := c.rt.FindProxy(ch, SystemMethodOnUnsubscribed); p != nil {
+		unsubscribedReq := &proxy.OnUnsubscribedProxyRequest{
+			Identity: c.hookIdentity(sessionID, userID),
+			Channel:  ch,
+		}
+		_, _ = p.OnUnsubscribed(ctx, unsubscribedReq) // Ignore error for notification
+	}
 }
 
 func (c *Session) handlePing(ctx context.Context, in *clientpb.InboundMessage, ping *clientpb.Ping) error {
@@ -1828,6 +2082,27 @@ func (c *Session) handlePong(ctx context.Context, in *clientpb.InboundMessage, p
 // sync), by the at-least-once Evict command, or by the node self-audit
 // (S1M-11) — never by liveness traffic anymore.
 
+// handleSubRefresh re-validates held subscriptions against the proxy
+// authorization backend (P1-6 / D13-A, PRR-12): each item pairs a channel
+// with that channel's refreshed subscription token, which is forwarded to the
+// SubscribeAcl check instead of the subscribe-time token. Per channel the
+// outcome is three-way:
+//
+//   - proxy approval or no matching route: the subscription is kept and the
+//     channel stays out of the ack;
+//   - explicit proxy denial: the subscription is revoked through the full
+//     unsubscribe teardown (PRR-08: hub removal, presence leave,
+//     $on_unsubscribed hook) plus the unsubscribed{ACL_REVOKED} notification
+//     (PRR-11), and the channel enters the ack's revoked list;
+//   - proxy call failure (timeout, network, decode): the subscription is
+//     kept, the channel is answered with a fixed-message PROXY_ERROR frame
+//     naming it in metadata, and the raw error goes to the server log only
+//     (P1-16) — a backend outage must not mass-revoke.
+//
+// The four per-item input rejections (empty channel, wildcard, cross
+// namespace, channel not held) are soft errors: each is answered with its
+// own top-level error envelope naming the channel in Error.metadata, the
+// connection stays up, and the request is always acked (PRR-08 precedent).
 func (c *Session) handleSubRefresh(ctx context.Context, in *clientpb.InboundMessage, refresh *clientpb.SubRefresh) error {
 	// Publish presence leave events with bounded concurrency, same as
 	// handleUnsubscribe: one goroutine per revoked channel would explode on a
@@ -1835,54 +2110,139 @@ func (c *Session) handleSubRefresh(ctx context.Context, in *clientpb.InboundMess
 	const maxConcurrentPresenceEvents = 16
 	sem := make(chan struct{}, maxConcurrentPresenceEvents)
 	var wg sync.WaitGroup
-	for _, ch := range refresh.Channels {
-		// Coverage gate: a refresh only applies to subscriptions this session
-		// actually holds. Without it, a client could name any in-namespace
-		// channel, get it denied by the subscribe ACL route, and still make
-		// the server broadcast a presence leave for a session that was never
-		// there (review 2026-09-14 #4, completed here). It also stops the
-		// per-channel proxy round trip for channels the session does not have.
-		if !c.hasSubscription(ch) {
+	// Identity under the lock: a resume may rewrite it while this handler
+	// still runs on the superseded shell's read loop (same fix as the
+	// unsubscribe path).
+	_, sessionID, userID := c.identitySnapshot()
+	// A channel repeated in one request is one refresh: the first item wins,
+	// so a duplicate never re-runs the proxy round trip after a possible
+	// revocation and then fails the not-held check spuriously.
+	seen := make(map[string]struct{}, len(refresh.GetItems()))
+	// PRR-11: channels revoked by this re-validation are reported to the
+	// session in one Unsubscribed envelope with reason ACL_REVOKED (the
+	// client cannot otherwise learn that a subscription disappeared).
+	revoked := make([]string, 0, len(refresh.GetItems()))
+
+	for _, item := range refresh.GetItems() {
+		ch := item.GetChannel()
+		if _, dup := seen[ch]; dup {
 			continue
 		}
+		seen[ch] = struct{}{}
+
+		// 0. Exact channel: an empty or wildcard name carries no subscription
+		// of its own, and a wildcard must not leak its pattern to the backend
+		// route. Soft error with the channel in metadata (D16).
+		if ch == "" || topics.IsWildcard(ch) {
+			_ = c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
+				out.Envelope = &clientpb.OutboundMessage_Error{
+					Error: &sharedv2.Error{
+						Code:     "BAD_REQUEST",
+						Type:     "request_error",
+						Message:  "sub refresh channel must be an exact channel",
+						Metadata: errorChannelMetadata(ch),
+					},
+				}
+			}))
+			continue
+		}
+
+		// 1. Namespace scope — defense in depth; the dispatch precheck owns
+		// the client-visible rejection (and the handler-level check keeps it
+		// identical to checkSubscribeACL step 0).
+		if nsErr := c.checkNamespace(ch); nsErr != nil {
+			nsErr.Metadata = errorChannelMetadata(ch)
+			_ = c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
+				out.Envelope = &clientpb.OutboundMessage_Error{Error: nsErr}
+			}))
+			continue
+		}
+
+		// 2. Coverage gate: a refresh only applies to subscriptions this
+		// session actually holds. Without it, a client could name any
+		// in-namespace channel, get it denied by the subscribe ACL route, and
+		// still make the server broadcast a presence leave for a session that
+		// was never there (review 2026-09-14 #4). PRR-12: the skip became a
+		// reported soft error so the client can tell a mistyped channel from
+		// an accepted one.
+		if !c.hasSubscription(ch) {
+			_ = c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
+				out.Envelope = &clientpb.OutboundMessage_Error{
+					Error: &sharedv2.Error{
+						Code:     "BAD_REQUEST",
+						Type:     "request_error",
+						Message:  fmt.Sprintf("not subscribed to channel %q", ch),
+						Metadata: errorChannelMetadata(ch),
+					},
+				}
+			}))
+			continue
+		}
+
 		p := c.rt.FindProxy(ch, "subscribe")
 		if p == nil {
+			// No matching route: nothing to re-validate against, the
+			// subscription stays and the channel stays out of the ack.
 			continue
 		}
 		// The request carries the caller's identity, like checkSubscribeACL:
 		// the backend must be able to decide on identity and to audit who
-		// asked, not just which channel was named.
+		// asked, not just which channel was named. The token is the item's
+		// refreshed one (D13-A), not the subscribe-time token.
 		aclReq := &proxy.SubscribeAclProxyRequest{
 			Channel:   ch,
-			UserID:    c.UserID(),
-			SessionID: c.SessionID(),
+			Token:     item.GetToken(),
+			UserID:    userID,
+			SessionID: sessionID,
 		}
 		aclResp, err := p.SubscribeAcl(ctx, aclReq)
-		if err != nil || aclResp.Error != nil {
-			// ACL check failed — revoke subscription for this channel.
-			ephemeral := false
-			if stored, ok := c.rt.Hub().LookupSubscriber(ch, c); ok {
-				ephemeral = stored.Ephemeral
-			}
-			_ = c.rt.RemoveSubscription(ch, c)
-			if c.rt.ShouldTrackPresence(ch, ephemeral) {
-				userID := c.UserID()
-				sem <- struct{}{}
-				wg.Add(1)
-				go func(channel string) {
-					defer func() {
-						<-sem
-						wg.Done()
-					}()
-					c.rt.PresenceLeave(ctx, channel, c.SessionID(), userID, ephemeral)
-				}(ch)
-			}
+		if err != nil {
+			// Backend failure (timeout, network, decode): keep the
+			// subscription. The wire frame carries the fixed message only;
+			// the raw error stays in the server log (P1-16: err.Error() can
+			// carry the backend's response body, its stack traces or internal
+			// endpoints — none of that belongs on the client wire).
+			log.WarnContext(ctx, "subscription refresh backend failed", "channel", ch, "error", err)
+			_ = c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
+				out.Envelope = &clientpb.OutboundMessage_Error{
+					Error: &sharedv2.Error{
+						Code:     "PROXY_ERROR",
+						Type:     "proxy_error",
+						Message:  "subscription refresh backend failed",
+						Metadata: errorChannelMetadata(ch),
+					},
+				}
+			}))
+			continue
 		}
+		if aclResp.Error != nil {
+			// Explicit proxy denial: the full revocation — the exact teardown
+			// the client unsubscribe path runs (PRR-08), the PRR-11
+			// notification below, and the ack's revoked list.
+			log.WarnContext(ctx, "proxy subscribe ACL returned error on refresh", "channel", ch, "error", aclResp.Error)
+			c.teardownSubscription(ctx, ch, sessionID, userID, sem, &wg)
+			revoked = append(revoked, ch)
+		}
+		// Proxy approval: keep the subscription, nothing to report.
 	}
 	wg.Wait()
+	// PRR-11 / P1-5: report the revocation before the ack. The envelope has
+	// no request side — the ID is a server-generated UUID.
+	if len(revoked) > 0 {
+		if err := c.Send(ctx, MakeOutboundMessage(nil, func(out *clientpb.OutboundMessage) {
+			out.Envelope = &clientpb.OutboundMessage_Unsubscribed{
+				Unsubscribed: &clientpb.Unsubscribed{
+					Channels: revoked,
+					Reason:   clientpb.SubscriptionReason_SUBSCRIPTION_REASON_ACL_REVOKED,
+				},
+			}
+		})); err != nil {
+			log.WarnContext(ctx, "acl revoked notification failed", err, "channels", revoked)
+		}
+	}
 	return c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
 		out.Envelope = &clientpb.OutboundMessage_SubRefreshAck{
-			SubRefreshAck: &clientpb.SubRefreshAck{},
+			SubRefreshAck: &clientpb.SubRefreshAck{Revoked: revoked},
 		}
 	}))
 }
@@ -1903,7 +2263,7 @@ func (c *Session) handleSurvey(ctx context.Context, in *clientpb.InboundMessage,
 		return c.sendSurveyError(ctx, in, nsErr.Code, nsErr.Type, nsErr.Message)
 	}
 	if !c.sessionCoversChannel(ch) {
-		return c.sendSurveyError(ctx, in, "PERMISSION_DENIED", "acl_error", "survey denied: channel not covered by session")
+		return c.sendSurveyChannelError(ctx, in, ch, "PERMISSION_DENIED", "acl_error", "survey denied: channel not covered by session")
 	}
 	// Authorizer decides survey: it already combines the Effects.Survey
 	// gate with the allow_survey rules and deny_all (PR-KA-A4 §8.1). The
@@ -1916,7 +2276,7 @@ func (c *Session) handleSurvey(ctx context.Context, in *clientpb.InboundMessage,
 		if !dec.Effects.Survey {
 			return c.sendSurveyError(ctx, in, "SURVEY_DISABLED", "policy_error", "survey disabled by channel policy")
 		}
-		return c.sendSurveyError(ctx, in, "PERMISSION_DENIED", "acl_error", "survey denied by ACL rule")
+		return c.sendSurveyChannelError(ctx, in, ch, "PERMISSION_DENIED", "acl_error", "survey denied by ACL rule")
 	}
 	pol := dec.Effects
 	if !c.surveyInFlight.CompareAndSwap(false, true) {
@@ -1954,7 +2314,7 @@ func (c *Session) handleSurvey(ctx context.Context, in *clientpb.InboundMessage,
 	if requestID == "" {
 		requestID = uuid.NewString()
 	}
-	c.runSurveyWorker(requestID, ch, payload, timeout)
+	c.runSurveyWorker(in, requestID, ch, payload, timeout)
 	return nil
 }
 
@@ -1971,13 +2331,29 @@ func (c *Session) sendSurveyError(ctx context.Context, in *clientpb.InboundMessa
 	}))
 }
 
-// sendSurveyTopError is the worker-side twin of sendSurveyError for
-// asynchronously discovered failures (no inbound message id to echo).
-func (c *Session) sendSurveyTopError(code, errType, message string) {
+// sendSurveyChannelError is sendSurveyError for the per-channel survey
+// rejections: the channel travels in Error.metadata (D16) so the denial names
+// its object.
+func (c *Session) sendSurveyChannelError(ctx context.Context, in *clientpb.InboundMessage, channel, code, errType, message string) error {
 	if c.rt.Metrics() != nil {
 		c.rt.Metrics().SurveyClientTotal.WithLabelValues(code).Inc()
 	}
-	_ = c.Send(c.contextSnapshot(), MakeOutboundMessage(nil, func(out *clientpb.OutboundMessage) {
+	return c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
+		out.Envelope = &clientpb.OutboundMessage_Error{
+			Error: &sharedv2.Error{Code: code, Type: errType, Message: message, Metadata: errorChannelMetadata(channel)},
+		}
+	}))
+}
+
+// sendSurveyTopError is the worker-side twin of sendSurveyError for
+// asynchronously discovered failures: like every frame answering a request
+// (D4/D5), it echoes the initiating SurveyRequest's envelope ID instead of a
+// fresh UUID, so both SDKs match it against the pending survey.
+func (c *Session) sendSurveyTopError(ctx context.Context, in *clientpb.InboundMessage, code, errType, message string) {
+	if c.rt.Metrics() != nil {
+		c.rt.Metrics().SurveyClientTotal.WithLabelValues(code).Inc()
+	}
+	_ = c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
 		out.Envelope = &clientpb.OutboundMessage_Error{
 			Error: &sharedv2.Error{Code: code, Type: errType, Message: message},
 		}
@@ -1987,8 +2363,10 @@ func (c *Session) sendSurveyTopError(code, errType, message string) {
 // runSurveyWorker runs the survey off the read loop: cluster-wide subscriber
 // count preflight, Node.Survey (local + cluster aggregation), answer
 // truncation, then the outbound SurveyResult. The in-flight flag is cleared
-// when the worker finishes.
-func (c *Session) runSurveyWorker(requestID, channel string, payload []byte, timeout time.Duration) {
+// when the worker finishes. Every frame the worker emits — the failure
+// envelopes and the success SurveyResult alike (D5) — echoes the request's
+// envelope ID; SurveyResult.request_id stays filled as before.
+func (c *Session) runSurveyWorker(in *clientpb.InboundMessage, requestID, channel string, payload []byte, timeout time.Duration) {
 	go func() {
 		defer c.surveyInFlight.Store(false)
 		ctx := c.contextSnapshot()
@@ -1996,25 +2374,27 @@ func (c *Session) runSurveyWorker(requestID, channel string, payload []byte, tim
 		total, err := c.rt.CountMatchingSubscribers(ctx, channel)
 		if err != nil {
 			log.WarnContext(ctx, "survey subscriber count failed", "channel", channel, "error", err)
-			c.sendSurveyTopError("INTERNAL_ERROR", "server_error", "survey subscriber count failed: "+err.Error())
+			// Fixed wire copy (D8): the raw error stays in the log line above.
+			c.sendSurveyTopError(ctx, in, "INTERNAL_ERROR", "server_error", "survey subscriber count failed")
 			return
 		}
 		if limit := c.rt.ChannelPolicy(channel).MaxSurveySubscribers; limit > 0 && total > limit {
-			c.sendSurveyTopError("SURVEY_TOO_MANY_SUBSCRIBERS", "survey_error", "survey refused: too many subscribers")
+			c.sendSurveyTopError(ctx, in, "SURVEY_TOO_MANY_SUBSCRIBERS", "survey_error", "survey refused: too many subscribers")
 			return
 		}
 
 		results, err := c.rt.Survey(ctx, channel, payload, timeout)
 		if err != nil {
 			log.WarnContext(ctx, "survey execution failed", "channel", channel, "error", err)
-			c.sendSurveyTopError("INTERNAL_ERROR", "server_error", err.Error())
+			// Fixed wire copy (D8): the raw error stays in the log line above.
+			c.sendSurveyTopError(ctx, in, "INTERNAL_ERROR", "server_error", "survey execution failed")
 			return
 		}
 		if c.rt.Metrics() != nil {
 			c.rt.Metrics().SurveyClientTotal.WithLabelValues("ok").Inc()
 		}
 		result := c.rt.BuildClientSurveyResult(requestID, channel, results)
-		if err := c.Send(ctx, MakeOutboundMessage(nil, func(out *clientpb.OutboundMessage) {
+		if err := c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
 			out.Envelope = &clientpb.OutboundMessage_SurveyResult{SurveyResult: result}
 		})); err != nil {
 			log.WarnContext(ctx, "failed to send survey result", "request_id", requestID, "error", err)
@@ -2034,17 +2414,15 @@ func (c *Session) handleSurveyReply(ctx context.Context, in *clientpb.InboundMes
 		err = fmt.Errorf("%s: %s", reply.Error.Code, reply.Error.Message)
 	}
 	if reply.Payload != nil {
+		// P2-9: error and payload are forwarded together when both are set —
+		// the aggregation side treats a reply with an error as failed. The
+		// legacy JSON-payload-resets-error quirk is gone; the two SDKs never
+		// set both fields.
 		pub, convErr := PublicationFromPayloadV2("", nil, reply.Payload)
 		if convErr != nil {
 			return convErr
 		}
 		payload = pub.Payload
-		// Legacy behavior: a successfully converted JSON payload resets the
-		// reply error (the old inline code reused one variable for both);
-		// kept for exact equivalence with the pre-refactor semantics.
-		if pub.Kind == PayloadKindJSON {
-			err = nil
-		}
 	}
 
 	// The reply must carry its own request ID: it is the server-generated
@@ -2118,6 +2496,21 @@ func (c *Session) subscriptionList() []*clientpb.Subscription {
 	})
 }
 
+// connectedSubscriptionList is subscriptionList with the authoritative
+// ephemeral flag of each stored subscription filled in from the hub record
+// (P1-4). Connected.subscriptions is the wire surface the SDK treats as
+// authoritative for which channels are subscribed and whether they are
+// ephemeral, so a resume must carry the true flag instead of the zero value.
+func (c *Session) connectedSubscriptionList() []*clientpb.Subscription {
+	subs := c.subscriptionList()
+	for _, sub := range subs {
+		if stored, ok := c.rt.Hub().LookupSubscriber(sub.Channel, c); ok {
+			sub.Ephemeral = stored.Ephemeral
+		}
+	}
+	return subs
+}
+
 // sessionCoversChannel reports whether the session is subscribed to ch
 // exactly or through a matching wildcard pattern. PresenceQuery requires
 // coverage before serving a snapshot: a broad ACL must not let a session
@@ -2158,12 +2551,14 @@ func (c *Session) handlePresenceQuery(ctx context.Context, in *clientpb.InboundM
 		}))
 	}
 	if !c.sessionCoversChannel(ch) {
+		// D16: the per-channel denial names its object in metadata.
 		return c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
 			out.Envelope = &clientpb.OutboundMessage_Error{
 				Error: &sharedv2.Error{
-					Code:    "PERMISSION_DENIED",
-					Type:    "acl_error",
-					Message: "presence query denied: channel not covered by session",
+					Code:     "PERMISSION_DENIED",
+					Type:     "acl_error",
+					Message:  "presence query denied: channel not covered by session",
+					Metadata: errorChannelMetadata(ch),
 				},
 			}
 		}))
@@ -2177,9 +2572,10 @@ func (c *Session) handlePresenceQuery(ctx context.Context, in *clientpb.InboundM
 			return c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
 				out.Envelope = &clientpb.OutboundMessage_Error{
 					Error: &sharedv2.Error{
-						Code:    "POLICY_DENIED",
-						Type:    "policy_error",
-						Message: "presence query denied by channel policy",
+						Code:     "POLICY_DENIED",
+						Type:     "policy_error",
+						Message:  "presence query denied by channel policy",
+						Metadata: errorChannelMetadata(ch),
 					},
 				}
 			}))
@@ -2187,16 +2583,85 @@ func (c *Session) handlePresenceQuery(ctx context.Context, in *clientpb.InboundM
 		return c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
 			out.Envelope = &clientpb.OutboundMessage_Error{
 				Error: &sharedv2.Error{
-					Code:    "PERMISSION_DENIED",
-					Type:    "acl_error",
-					Message: "presence query denied by ACL rule",
+					Code:     "PERMISSION_DENIED",
+					Type:     "acl_error",
+					Message:  "presence query denied by ACL rule",
+					Metadata: errorChannelMetadata(ch),
 				},
 			}
 		}))
 	}
 	return c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
-		out.Envelope = &clientpb.OutboundMessage_Presence{
-			Presence: c.rt.PresenceSnapshot(ctx, ch),
+		out.Envelope = &clientpb.OutboundMessage_PresenceSnapshot{
+			PresenceSnapshot: c.rt.PresenceSnapshot(ctx, ch),
+		}
+	}))
+}
+
+// sendPresenceChannelError answers one presence_update rejection with a
+// top-level soft error envelope (the presence_query precedent: the
+// connection stays up, only the request is denied) that names the failing
+// channel in metadata (D16).
+func (c *Session) sendPresenceChannelError(ctx context.Context, in *clientpb.InboundMessage, channel, code, typ, message string) error {
+	return c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
+		out.Envelope = &clientpb.OutboundMessage_Error{
+			Error: &sharedv2.Error{
+				Code:     code,
+				Type:     typ,
+				Message:  message,
+				Metadata: errorChannelMetadata(channel),
+			},
+		}
+	}))
+}
+
+// handlePresenceUpdate replaces the sending session's own presence data on
+// one exact channel (PRR-09) without leaving and rejoining. Validation
+// follows the presence_query family (empty/wildcard BAD_REQUEST before the
+// namespace check, namespace scope, then the tracking gate), and every
+// rejection is a soft error envelope with metadata.channel. On success the
+// id-correlated reply is the channel's fresh post-update snapshot, so the
+// caller synchronously observes its own new data — the UPDATE event fan-out
+// excludes the subject session, exactly like join/leave.
+func (c *Session) handlePresenceUpdate(ctx context.Context, in *clientpb.InboundMessage, upd *clientpb.PresenceUpdate) error {
+	ch := upd.GetChannel()
+	if ch == "" || topics.IsWildcard(ch) {
+		return c.sendPresenceChannelError(ctx, in, ch, "BAD_REQUEST", "request_error",
+			"presence update channel must be an exact channel")
+	}
+	if nsErr := c.checkNamespace(ch); nsErr != nil {
+		// Defense in depth: the dispatch precheck already rejects this; the
+		// handler-side copy carries the channel metadata like its siblings.
+		if nsErr.Metadata == nil {
+			nsErr.Metadata = errorChannelMetadata(ch)
+		}
+		return c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
+			out.Envelope = &clientpb.OutboundMessage_Error{Error: nsErr}
+		}))
+	}
+	// The tracking gate: the session must be presence-tracked on ch — an
+	// exact (never wildcard-covered), non-ephemeral subscription on a channel
+	// whose policy enables presence. Anything else is BAD_REQUEST, per the
+	// review's rejection family for presence_update.
+	if !c.hasSubscription(ch) {
+		return c.sendPresenceChannelError(ctx, in, ch, "BAD_REQUEST", "request_error",
+			"presence update denied: channel not tracked for presence")
+	}
+	ephemeral := false
+	if stored, ok := c.rt.Hub().LookupSubscriber(ch, c); ok {
+		ephemeral = stored.Ephemeral
+	}
+	if !c.rt.ShouldTrackPresence(ch, ephemeral) {
+		return c.sendPresenceChannelError(ctx, in, ch, "BAD_REQUEST", "request_error",
+			"presence update denied: channel not tracked for presence")
+	}
+	if err := c.rt.PresenceUpdate(ctx, ch, c, upd.GetData()); err != nil {
+		return c.sendPresenceChannelError(ctx, in, ch, "INTERNAL_ERROR", "server_error",
+			"presence update failed")
+	}
+	return c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
+		out.Envelope = &clientpb.OutboundMessage_PresenceSnapshot{
+			PresenceSnapshot: c.rt.PresenceSnapshot(ctx, ch),
 		}
 	}))
 }

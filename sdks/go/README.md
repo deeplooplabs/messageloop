@@ -56,6 +56,8 @@ if err := client.RPC(ctx, "user.service", "GetUser", req, resp); err != nil {
 - `SubscribeWith(channel, messageloopgo.WithSubscriptionToken("..."))`：订阅时携带订阅级 token，服务端会将其传给订阅 ACL proxy。重连自动重订阅时 token 随订阅状态保存与恢复。
   - 命名说明：`WithToken` 已被客户端级连接鉴权 token 占用（`Dial(..., WithToken(...))`），故订阅级选项命名为 `WithSubscriptionToken`。
 - `PublishWith(channel, msg, messageloopgo.WithPublishToken("..."))`：发布时携带发布级 token，服务端会将其传给发布 ACL proxy。
+- `PublishWith(channel, msg, messageloopgo.WithExcludeSelf())`：发布者不收自己这条消息的实时回声（消息照常入历史、别的订阅者照常收；发布者的恢复位点仍越过该 offset，resume 不重放）。
+- `PublishWith(channel, msg, messageloopgo.WithIdempotencyKey("key"))`：幂等发布——同 `(channel, key)` 在 2 分钟窗口内只发布一次，重复发布的 ack 带首次发布的 offset；键 ≤128 字节，空串不去重。
 - `WithEphemeral(true)`：订阅标记为 ephemeral（不注册 presence、重连不持久化）。
 
 ```go
@@ -107,7 +109,7 @@ if err := client.SubscribeAsync("chat.general"); err != nil { ... }
 
 ## 带数值码的断连错误
 
-服务端主动断连时会下发带数值断连码（3000、3500-3513）的通知：WebSocket 路径走 close frame，gRPC / QUIC 路径走 `DISCONNECT_ERROR` 信封的 `metadata.disconnect_code`（QUIC 同时用 application error code 携带该数值）。SDK 把这些路径统一为 `*DisconnectError`，可用 `errors.As` 取出：
+服务端主动断连时会下发带数值断连码（3000、3500-3516）的通知：WebSocket 路径走 close frame，gRPC / QUIC 路径走 `DISCONNECT_ERROR` 信封的 `metadata.disconnect_code`（QUIC 同时用 application error code 携带该数值）。SDK 把这些路径统一为 `*DisconnectError`，可用 `errors.As` 取出：
 
 ```go
 client.OnError(func(err error) {
@@ -117,6 +119,26 @@ client.OnError(func(err error) {
     }
 })
 ```
+
+## 连接事件与 resumed
+
+`OnConnectedEvent(func(messageloopgo.ConnectedEvent))` 在每次 `Connected` 握手成功时触发一次（新连与重连都是，PRR-14）：事件的 `SessionID` 是本次会话 ID，`Resumed` 取自 `Connected.resumed`——true 表示服务端恢复了上一个会话（订阅与恢复状态随之延续），false 表示新建了会话。`OnConnected` / `OnReconnected` 的原签名与行为不变，事件回调在其之外额外触发。
+
+```go
+client.OnConnectedEvent(func(ev messageloopgo.ConnectedEvent) {
+    if ev.Resumed {
+        log.Println("resumed session:", ev.SessionID)
+    }
+})
+```
+
+## 手动重连与 Redirect
+
+只有 SDK 的**自动重连**路径会消费挂起的 `Redirect` 信封（S1M-06）：该次重连至少等待 `retry_after_ms`，且在 endpoint 与当前连接同 scheme 时改拨一次 endpoint（原地址不会被覆盖，下次重连自动回到原地址）。应用**手动**发起的重连（自行 `Close()` / `Connect()`）不消费 `Redirect`：既不等待 `retry_after`，也不会改拨 Redirect 的 endpoint——拨的始终是原地址。
+
+## 按位点去重（可选）
+
+`Dial(..., messageloopgo.WithDedupeByPosition())` 开启按投递位点的去重（PRR-14，默认关闭）。开启后，每条带位点的 `publication`（含攒批帧内逐条）按三元组 `(stream_epoch, channel, offset)` 去重——这是服务端 at-least-once 投递的位点键，不是 `Message.id`（id 是 `<channel>-<offset>`，epoch 重置后会重复）。同一 epoch 内某频道 offset 不高于已投递最高水位即视为重复并抑制，乱序或重投只投一次；transient 消息无位点，不去重。已见集合是进程内存中每 `(epoch, channel)` 一个高水位条目（有界），不跨进程持久化，也不在重连时清空——resume 后对已见 offset 的重放同样会被去重；相应地，对已投递过位点的频道做显式全量重恢复（`WithFresh` / `WithRewind`）也会被抑制。
 
 ## 恢复订阅
 
@@ -137,19 +159,35 @@ if err := client.SubscribeWith("chat.nohint", messageloopgo.WithRecover(nil)); e
 if err := client.SubscribeWith("chat.fresh", messageloopgo.WithFresh()); err != nil {
     panic(err)
 }
+
+// 最近 N 条（新订阅无恢复位点时生效），回放完进入实时
+if err := client.SubscribeWith("chat.recent", messageloopgo.WithRewind(20)); err != nil {
+    panic(err)
+}
+
+// 某时刻之后（Unix 毫秒），回放完进入实时
+if err := client.SubscribeWith("chat.since", messageloopgo.WithSinceTime(1700000000000)); err != nil {
+    panic(err)
+}
 ```
 
-没有「offset 0 = 从头」：需要从头就用 `WithFresh()`。
+没有「offset 0 = 从头」：需要从头就用 `WithFresh()`。`WithRewind` / `WithSinceTime` 只对没有恢复位点的订阅生效（位点优先、fresh 优先），二者互斥；`rewind` 超过恢复上限会被钳制并在 `RecoverComplete` 标记 `truncated`。
+
+## 服务端发起的订阅变更与 SubRefresh
+
+- `OnSubscribedChange(func(messageloopgo.SubscriptionChange))`：Server API 代订/代退订或 SubRefresh 吊销时触发（`reason` 为 `SERVER_API` 或 `ACL_REVOKED`）；客户端自己发起的 subscribe/unsubscribe 只走各自的 ack，不触发该回调。
+- `SubRefresh(ctx, []messageloopgo.SubRefreshItem{{Channel, Token}})`：逐频道送刷新后的 token 重过授权后端；返回的 ack `Revoked` 只列被代理明确拒绝的频道，后端故障不吊销（以 `PROXY_ERROR` 顶层错误上报，订阅保留）。
 
 ## Presence
 
 ```go
-client.OnPresence(func(ev messageloopgo.PresenceEvent) { ... })                       // join/leave
+client.OnPresence(func(ev messageloopgo.PresenceEvent) { ... })                       // join/leave/update
 client.OnPresenceSnapshot(func(snap messageloopgo.PresenceSnapshot) { ... })          // Connected/Ack 快照
 snap, err := client.Presence(ctx, "room.x")                                            // 主动查询
+snap, err := client.UpdatePresence(ctx, "room.x", map[string]string{"typing": "1"})   // 更新自己的成员数据
 ```
 
-Connect 后的 presence 快照是独立的 `Presence` 信封；`SubscribeAck.presence` 快照在状态写回后触发 `OnPresenceSnapshot`；`Presence(ctx, channel)` 返回同 id 快照并再触发一次该回调。
+Connect 后的 presence 快照是独立的 `Presence` 信封；`SubscribeAck.presence` 快照在状态写回后触发 `OnPresenceSnapshot`；`Presence(ctx, channel)` 返回同 id 快照并再触发一次该回调。事件 `action` 为 `JOIN`/`LEAVE`/`UPDATE` 枚举，成员带自定义 `data`；`UpdatePresence` 整体覆盖本会话在精确频道的成员数据（无需退出重进），成功返回更新后的新快照。
 
 ## Survey
 

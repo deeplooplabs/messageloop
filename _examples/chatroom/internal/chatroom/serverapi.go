@@ -95,7 +95,7 @@ func (a *APIClient) Channels(ctx context.Context) ([]*serverv2.ChannelInfo, erro
 }
 
 // Presence returns the presence snapshot of a channel (Server API GetPresence).
-func (a *APIClient) Presence(ctx context.Context, channel string) (map[string]*serverv2.PresenceInfo, error) {
+func (a *APIClient) Presence(ctx context.Context, channel string) (map[string]*sharedv2.PresenceInfo, error) {
 	resp, err := a.client.GetPresence(a.ctxAuth(ctx), &serverv2.GetPresenceRequest{Channel: channel})
 	if err != nil {
 		return nil, err

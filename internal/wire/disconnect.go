@@ -46,14 +46,18 @@ var (
 		Code:   3501,
 		Reason: "bad request",
 	}
-	// DisconnectStale issued to close connection that did not become
-	// authenticated in configured interval after dialing.
+	// DisconnectStale is issued when the session's ownership has moved
+	// elsewhere: a cross-node takeover command fences the old connection,
+	// self-audit fences a local attachment whose lease moved to another
+	// owner, and a resume that loses the lease claim is refused.
 	DisconnectStale = Disconnect{
 		Code:   3502,
 		Reason: "stale",
 	}
-	// DisconnectForceNoReconnect issued when server disconnects connection
-	// and asks it to not reconnect again.
+	// DisconnectForceNoReconnect is reserved for a no-reconnect disconnect
+	// explicitly requested through the Server API Disconnect call. No
+	// server-internal path issues it (the drain path deliberately avoids
+	// it); shutdown draining uses 3516.
 	DisconnectForceNoReconnect = Disconnect{
 		Code:   3503,
 		Reason: "force disconnect",
@@ -70,28 +74,26 @@ var (
 		Code:   3505,
 		Reason: "channel limit",
 	}
-	// DisconnectInappropriateProtocol can be issued when client connection format can not
-	// handle incoming data. For example, this happens when JSON-based clients receive
-	// binary data in a channel. This is usually an indicator of programmer error, JSON
-	// clients can not handle binary.
+	// DisconnectInappropriateProtocol is kept for protocol compatibility;
+	// no path in this server issues it.
 	DisconnectInappropriateProtocol = Disconnect{
 		Code:   3506,
 		Reason: "inappropriate protocol",
 	}
-	// DisconnectPermissionDenied may be issued when client attempts accessing a server without
-	// enough permissions.
+	// DisconnectPermissionDenied is kept for protocol compatibility; no path
+	// in this server issues it.
 	DisconnectPermissionDenied = Disconnect{
 		Code:   3507,
 		Reason: "permission denied",
 	}
-	// DisconnectNotAvailable may be issued when ErrorNotAvailable does not fit message type, for example
-	// we issue DisconnectNotAvailable when client sends asynchronous message without MessageHandler set
-	// on server side.
+	// DisconnectNotAvailable is kept for protocol compatibility; no path in
+	// this server issues it.
 	DisconnectNotAvailable = Disconnect{
 		Code:   3508,
 		Reason: "not available",
 	}
-	// DisconnectTooManyErrors may be issued when client generates too many errors.
+	// DisconnectTooManyErrors is kept for protocol compatibility; no path in
+	// this server issues it.
 	DisconnectTooManyErrors = Disconnect{
 		Code:   3509,
 		Reason: "too many errors",

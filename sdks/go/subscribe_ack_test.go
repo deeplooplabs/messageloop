@@ -84,7 +84,7 @@ func awaitUnsubscribeAck(t *testing.T, trans *fakeTransport, call func() error) 
 		Id: sent.GetId(),
 		Envelope: &clientpb.OutboundMessage_UnsubscribeAck{
 			UnsubscribeAck: &clientpb.UnsubscribeAck{
-				Subscriptions: sent.GetUnsubscribe().GetSubscriptions(),
+				Channels: sent.GetUnsubscribe().GetChannels(),
 			},
 		},
 	})

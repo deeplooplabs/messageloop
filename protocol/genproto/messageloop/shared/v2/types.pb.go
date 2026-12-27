@@ -4,6 +4,11 @@
 // 	protoc        (unknown)
 // source: messageloop/shared/v2/types.proto
 
+// MessageLoop shared protocol types v2
+//
+// Types shared across the client, proxy, and server surfaces: stream
+// positions, gap reasons, payloads, and metadata.
+
 package sharedv2
 
 import (
@@ -22,7 +27,7 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// 恢复 / 历史读取时的缺口原因
+// Why a gap was encountered during recovery or a history read.
 type GapReason int32
 
 const (
@@ -31,10 +36,12 @@ const (
 	GapReason_GAP_REASON_HEAD_TRIMMED  GapReason = 2
 	GapReason_GAP_REASON_EMPTY_EXPIRED GapReason = 3
 	GapReason_GAP_REASON_EPOCH_RESET   GapReason = 4
-	// 页内/保留区中间缺条目：相邻条目稠密 seq 不连续（C4）。
+	// Entries are missing in the middle of a page or retention range:
+	// adjacent entries have non-consecutive dense sequence numbers.
 	GapReason_GAP_REASON_MIDDLE GapReason = 5
-	// 重连 catch-up 回放批被 limit 截断：stream 仍有更新条目未送达（C6）。
-	// 历史里还在，客户端可 recover 补齐。
+	// The reconnect catch-up replay batch was truncated by a limit: the
+	// stream still has newer entries that were not delivered. They remain in
+	// history; the client can recover them.
 	GapReason_GAP_REASON_REPLAY_TRUNCATED GapReason = 6
 )
 
@@ -87,8 +94,9 @@ func (GapReason) EnumDescriptor() ([]byte, []int) {
 	return file_messageloop_shared_v2_types_proto_rawDescGZIP(), []int{0}
 }
 
-// 流内位置：epoch + 偏移。offset 缺省 = unset（无历史 / transient）；
-// 禁止用 0 表示 unset 或「从头」。
+// Position in a stream: stream epoch plus offset. An unset offset means no
+// position (no history, or a transient publication); offset 0 must not be
+// used to mean unset or "from the beginning".
 type Position struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	StreamEpoch   string                 `protobuf:"bytes,1,opt,name=stream_epoch,json=streamEpoch,proto3" json:"stream_epoch,omitempty"`
@@ -141,10 +149,10 @@ func (x *Position) GetOffset() uint64 {
 	return 0
 }
 
-// 统一的数据载荷类型
+// The data payload carried by messages.
 type Payload struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
-	ContentType string                 `protobuf:"bytes,1,opt,name=content_type,json=contentType,proto3" json:"content_type,omitempty"` // 数据内容类型 (e.g., "application/json", "text/plain", "application/octet-stream")
+	ContentType string                 `protobuf:"bytes,1,opt,name=content_type,json=contentType,proto3" json:"content_type,omitempty"` // Content type of the data, e.g. "application/json", "text/plain", "application/octet-stream".
 	// Types that are valid to be assigned to Data:
 	//
 	//	*Payload_Json
@@ -231,15 +239,15 @@ type isPayload_Data interface {
 }
 
 type Payload_Json struct {
-	Json *structpb.Struct `protobuf:"bytes,2,opt,name=json,proto3,oneof"` // JSON 对象，编码时可读
+	Json *structpb.Struct `protobuf:"bytes,2,opt,name=json,proto3,oneof"` // Structured object data; readable in encoded form.
 }
 
 type Payload_Binary struct {
-	Binary []byte `protobuf:"bytes,3,opt,name=binary,proto3,oneof"` // 二进制数据
+	Binary []byte `protobuf:"bytes,3,opt,name=binary,proto3,oneof"` // Binary data.
 }
 
 type Payload_Text struct {
-	Text string `protobuf:"bytes,4,opt,name=text,proto3,oneof"` // 文本数据
+	Text string `protobuf:"bytes,4,opt,name=text,proto3,oneof"` // Text data.
 }
 
 func (*Payload_Json) isPayload_Data() {}
@@ -248,7 +256,7 @@ func (*Payload_Binary) isPayload_Data() {}
 
 func (*Payload_Text) isPayload_Data() {}
 
-// 统一的元数据类型
+// String-to-string metadata attached to messages.
 type Metadata struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Entries       map[string]string      `protobuf:"bytes,1,rep,name=entries,proto3" json:"entries,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
@@ -293,6 +301,90 @@ func (x *Metadata) GetEntries() map[string]string {
 	return nil
 }
 
+// One member of a channel's presence: the session, its authenticated user,
+// the client that owns the session, the connect time, and the member's
+// self-reported custom state. Shared by the client presence snapshot/event
+// surfaces and the Server API GetPresence.
+type PresenceInfo struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	SessionId string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	UserId    string                 `protobuf:"bytes,2,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	// The Connect.client_id (device or client kind), not the session.
+	ClientId string `protobuf:"bytes,3,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
+	// Connection time, Unix epoch milliseconds.
+	ConnectedAt int64 `protobuf:"varint,4,opt,name=connected_at,json=connectedAt,proto3" json:"connected_at,omitempty"`
+	// Member-supplied custom state (PRR-09), set through presence_update.
+	// The map is replaced wholesale on every update; empty = unset.
+	Data          map[string]string `protobuf:"bytes,5,rep,name=data,proto3" json:"data,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PresenceInfo) Reset() {
+	*x = PresenceInfo{}
+	mi := &file_messageloop_shared_v2_types_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PresenceInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PresenceInfo) ProtoMessage() {}
+
+func (x *PresenceInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_messageloop_shared_v2_types_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PresenceInfo.ProtoReflect.Descriptor instead.
+func (*PresenceInfo) Descriptor() ([]byte, []int) {
+	return file_messageloop_shared_v2_types_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *PresenceInfo) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *PresenceInfo) GetUserId() string {
+	if x != nil {
+		return x.UserId
+	}
+	return ""
+}
+
+func (x *PresenceInfo) GetClientId() string {
+	if x != nil {
+		return x.ClientId
+	}
+	return ""
+}
+
+func (x *PresenceInfo) GetConnectedAt() int64 {
+	if x != nil {
+		return x.ConnectedAt
+	}
+	return 0
+}
+
+func (x *PresenceInfo) GetData() map[string]string {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
 var File_messageloop_shared_v2_types_proto protoreflect.FileDescriptor
 
 const file_messageloop_shared_v2_types_proto_rawDesc = "" +
@@ -311,6 +403,16 @@ const file_messageloop_shared_v2_types_proto_rawDesc = "" +
 	"\bMetadata\x12F\n" +
 	"\aentries\x18\x01 \x03(\v2,.messageloop.shared.v2.Metadata.EntriesEntryR\aentries\x1a:\n" +
 	"\fEntriesEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x82\x02\n" +
+	"\fPresenceInfo\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x17\n" +
+	"\auser_id\x18\x02 \x01(\tR\x06userId\x12\x1b\n" +
+	"\tclient_id\x18\x03 \x01(\tR\bclientId\x12!\n" +
+	"\fconnected_at\x18\x04 \x01(\x03R\vconnectedAt\x12A\n" +
+	"\x04data\x18\x05 \x03(\v2-.messageloop.shared.v2.PresenceInfo.DataEntryR\x04data\x1a7\n" +
+	"\tDataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\xcb\x01\n" +
 	"\tGapReason\x12\x1a\n" +
@@ -335,23 +437,26 @@ func file_messageloop_shared_v2_types_proto_rawDescGZIP() []byte {
 }
 
 var file_messageloop_shared_v2_types_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_messageloop_shared_v2_types_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
+var file_messageloop_shared_v2_types_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
 var file_messageloop_shared_v2_types_proto_goTypes = []any{
 	(GapReason)(0),          // 0: messageloop.shared.v2.GapReason
 	(*Position)(nil),        // 1: messageloop.shared.v2.Position
 	(*Payload)(nil),         // 2: messageloop.shared.v2.Payload
 	(*Metadata)(nil),        // 3: messageloop.shared.v2.Metadata
-	nil,                     // 4: messageloop.shared.v2.Metadata.EntriesEntry
-	(*structpb.Struct)(nil), // 5: google.protobuf.Struct
+	(*PresenceInfo)(nil),    // 4: messageloop.shared.v2.PresenceInfo
+	nil,                     // 5: messageloop.shared.v2.Metadata.EntriesEntry
+	nil,                     // 6: messageloop.shared.v2.PresenceInfo.DataEntry
+	(*structpb.Struct)(nil), // 7: google.protobuf.Struct
 }
 var file_messageloop_shared_v2_types_proto_depIdxs = []int32{
-	5, // 0: messageloop.shared.v2.Payload.json:type_name -> google.protobuf.Struct
-	4, // 1: messageloop.shared.v2.Metadata.entries:type_name -> messageloop.shared.v2.Metadata.EntriesEntry
-	2, // [2:2] is the sub-list for method output_type
-	2, // [2:2] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	7, // 0: messageloop.shared.v2.Payload.json:type_name -> google.protobuf.Struct
+	5, // 1: messageloop.shared.v2.Metadata.entries:type_name -> messageloop.shared.v2.Metadata.EntriesEntry
+	6, // 2: messageloop.shared.v2.PresenceInfo.data:type_name -> messageloop.shared.v2.PresenceInfo.DataEntry
+	3, // [3:3] is the sub-list for method output_type
+	3, // [3:3] is the sub-list for method input_type
+	3, // [3:3] is the sub-list for extension type_name
+	3, // [3:3] is the sub-list for extension extendee
+	0, // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_messageloop_shared_v2_types_proto_init() }
@@ -371,7 +476,7 @@ func file_messageloop_shared_v2_types_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_messageloop_shared_v2_types_proto_rawDesc), len(file_messageloop_shared_v2_types_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   4,
+			NumMessages:   6,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

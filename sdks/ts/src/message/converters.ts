@@ -8,6 +8,7 @@ import {
   UnsubscribeSchema,
   SubscriptionSchema,
   SubRefreshSchema,
+  SubRefreshItemSchema,
   PingSchema,
   PongSchema,
   PublishSchema,
@@ -15,6 +16,8 @@ import {
   SurveyReplySchema,
   SurveyRequestSchema,
   PresenceQuerySchema,
+  PresenceUpdateSchema,
+  SubscriptionReason as SubscriptionReasonProto,
 } from "../proto/messageloop/client/v2/service_pb";
 
 import { PayloadSchema, MetadataSchema } from "../proto/messageloop/shared/v2/types_pb";
@@ -24,19 +27,18 @@ import type {
   InboundMessage,
   OutboundMessage,
   Message as ProtoMessage,
-  Publication,
+  MessageBatch,
   Publish,
   RpcRequest,
   RpcReply,
   PresenceEvent as PresenceEventPB,
   PresenceSnapshot as PresenceSnapshotPB,
-  PresenceInfo as PresenceInfoPB,
   SurveyAnswer as SurveyAnswerPB,
   GapNotice as GapNoticePB,
   RecoverComplete as RecoverCompletePB,
   Subscription,
 } from "../proto/messageloop/client/v2/service_pb";
-import type { Payload, Metadata } from "../proto/messageloop/shared/v2/types_pb";
+import type { Payload, Metadata, PresenceInfo as PresenceInfoPB } from "../proto/messageloop/shared/v2/types_pb";
 
 import type {
   SubscriptionSpec,
@@ -47,6 +49,7 @@ import type {
   SurveyAnswer,
   GapNotice,
   RecoveryCompleteInfo,
+  SubscriptionChange,
 } from "../client/types";
 
 import {
@@ -101,7 +104,8 @@ export interface WireCursor {
 
 /**
  * Input shape for building a wire Subscription: channel plus optional token,
- * ephemeral, recover flag, recovery cursor and explicit fresh flag.
+ * ephemeral, recover flag, recovery cursor, explicit fresh flag and the
+ * PRR-11 rewind / since_time replay start points.
  */
 export interface WireSubscriptionSpec {
   channel: string;
@@ -112,6 +116,10 @@ export interface WireSubscriptionSpec {
   cursor?: WireCursor;
   /** Explicit from-the-start replay. */
   fresh?: boolean;
+  /** Replay the newest N retained messages before continuing live. */
+  rewind?: number;
+  /** Replay messages published at or after this Unix epoch millisecond. */
+  sinceTime?: bigint;
 }
 
 /**
@@ -146,12 +154,19 @@ export function createConnectMessage(
  * Build one client-v2 wire Subscription from a spec.
  */
 function buildWireSubscription(spec: WireSubscriptionSpec): Subscription {
+  const rewind = typeof spec.rewind === "number" && spec.rewind > 0 ? spec.rewind : 0;
+  const sinceTime = typeof spec.sinceTime === "bigint" && spec.sinceTime > 0n ? spec.sinceTime : 0n;
   return create(SubscriptionSchema, {
     channel: spec.channel,
     ephemeral: spec.ephemeral,
     token: spec.token || "",
     // fresh 蕴含 recover（Go WithFresh 契约：Recover=true+Fresh=true）——服务端 recover 门只认 recover，单发 fresh 裁决 NONE（2026-09-20 活桥实证）
-    recover: spec.recover === true || spec.fresh === true,
+    // rewind / since_time 同理蕴含 recover（PRR-11：二者本身就是回放起点请求）
+    recover:
+      spec.recover === true ||
+      spec.fresh === true ||
+      rewind > 0 ||
+      sinceTime > 0n,
     cursor: spec.cursor
       ? {
           streamEpoch: spec.cursor.streamEpoch || "",
@@ -159,6 +174,8 @@ function buildWireSubscription(spec: WireSubscriptionSpec): Subscription {
         }
       : undefined,
     fresh: spec.fresh === true,
+    rewind: rewind > 0 ? rewind : undefined,
+    sinceTime: sinceTime > 0n ? sinceTime : undefined,
   });
 }
 
@@ -193,7 +210,12 @@ export function createSubscribeMessage(
         ephemeral,
         token: spec.token || "",
         // fresh 蕴含 recover（Go WithFresh 契约：Recover=true+Fresh=true）——服务端 recover 门只认 recover，单发 fresh 裁决 NONE（2026-09-20 活桥实证）
-    recover: spec.recover === true || spec.fresh === true,
+        // rewind / since_time 同理蕴含 recover（PRR-11：二者本身就是回放起点请求）
+        recover:
+          spec.recover === true ||
+          spec.fresh === true ||
+          (typeof spec.rewind === "number" && spec.rewind > 0) ||
+          (typeof spec.sinceTime === "bigint" && spec.sinceTime > 0n),
         cursor: spec.cursor
           ? {
               streamEpoch: spec.cursor.streamEpoch || "",
@@ -201,6 +223,14 @@ export function createSubscribeMessage(
             }
           : undefined,
         fresh: spec.fresh === true,
+        rewind:
+          typeof spec.rewind === "number" && spec.rewind > 0
+            ? spec.rewind
+            : undefined,
+        sinceTime:
+          typeof spec.sinceTime === "bigint" && spec.sinceTime > 0n
+            ? spec.sinceTime
+            : undefined,
       });
     }),
   });
@@ -213,18 +243,12 @@ export function createSubscribeMessage(
 
 /**
  * Create an InboundMessage with Unsubscribe envelope.
- * @param channels - Channel names or SubscriptionSpec objects with optional per-channel tokens.
+ * @param channels - Exact channel names (or wildcard patterns exactly as
+ * subscribed). The wire message carries no per-channel tokens or flags.
  */
-export function createUnsubscribeMessage(channels: ChannelOrSpec[]): InboundMessage {
+export function createUnsubscribeMessage(channels: string[]): InboundMessage {
   const unsubscribe = create(UnsubscribeSchema, {
-    subscriptions: channels.map((ch) => {
-      const spec = typeof ch === "string" ? { channel: ch } : ch;
-      return create(SubscriptionSchema, {
-        channel: spec.channel,
-        ephemeral: false,
-        token: spec.token || "",
-      });
-    }),
+    channels,
   });
 
   return create(InboundMessageSchema, {
@@ -236,17 +260,31 @@ export function createUnsubscribeMessage(channels: ChannelOrSpec[]): InboundMess
 /**
  * Create an InboundMessage with Publish envelope.
  * @param transient - When true, skip persistence and only deliver to currently connected subscribers.
+ * @param options.excludeSelf - Ask the server not to deliver this publication
+ *   back to the publishing session's own subscription; history and other
+ *   subscribers are unaffected, and a resume never replays it back (PRR-13).
+ * @param options.idempotencyKey - Deduplicate the publication: the same
+ *   (channel, key) pair publishes once inside the server's 2-minute window,
+ *   and the duplicate still receives the FIRST publication's ack position.
+ *   At most 128 bytes; empty/absent never deduplicates (PRR-13).
+ * @param options.token - Per-publish authorization token forwarded to the
+ *   publish ACL proxy (PRR-14, Go `WithPublishToken` parity); empty/absent
+ *   carries no token.
  */
 export function createPublishMessage(
   channel: string,
   msg: Message,
-  transient: boolean = false
+  transient: boolean = false,
+  options?: { excludeSelf?: boolean; idempotencyKey?: string; token?: string }
 ): InboundMessage {
   const payload = messageToPayload(msg);
   const publish = create(PublishSchema, {
     channel,
     payload,
     transient,
+    excludeSelf: options?.excludeSelf ?? false,
+    idempotencyKey: options?.idempotencyKey ?? "",
+    token: options?.token ?? "",
   });
   return create(InboundMessageSchema, {
     id: generateMessageId(),
@@ -309,6 +347,22 @@ export function createPresenceQueryMessage(channel: string): InboundMessage {
 }
 
 /**
+ * Create an InboundMessage with PresenceUpdate envelope (PRR-09): replaces
+ * this client's own presence data on one exact channel. The map replaces the
+ * member data wholesale; an empty map clears it.
+ */
+export function createPresenceUpdateMessage(
+  channel: string,
+  data: { [key: string]: string }
+): InboundMessage {
+  const presenceUpdate = create(PresenceUpdateSchema, { channel, data });
+  return create(InboundMessageSchema, {
+    id: generateMessageId(),
+    envelope: { case: "presenceUpdate", value: presenceUpdate },
+  });
+}
+
+/**
  * Create an InboundMessage with SurveyRequest envelope initiating a
  * channel-scoped survey. A timeoutMs <= 0 sends 0 and lets the server apply
  * its policy cap.
@@ -333,13 +387,20 @@ export function createSurveyRequestMessage(
 }
 
 /**
- * Create an InboundMessage with SubRefresh envelope.
+ * Create an InboundMessage with SubRefresh envelope. Each item pairs a
+ * channel with that channel's refreshed subscription token (PRR-12); an
+ * omitted/empty token means the re-validation runs without one.
  */
 export function createSubRefreshMessage(
-  channels: string[]
+  items: { channel: string; token?: string }[]
 ): InboundMessage {
   const subRefresh = create(SubRefreshSchema, {
-    channels,
+    items: items.map((item) =>
+      create(SubRefreshItemSchema, {
+        channel: item.channel,
+        token: item.token ?? "",
+      })
+    ),
   });
 
   return create(InboundMessageSchema, {
@@ -378,26 +439,32 @@ export function createSurveyReplyMessage(
 }
 
 /**
- * Extract messages from a Publication.
+ * Extract messages from a MessageBatch (the Publication wire envelope).
  */
-export function extractMessages(publication: Publication): ProtoMessage[] {
+export function extractMessages(publication: MessageBatch): ProtoMessage[] {
   return publication.messages || [];
 }
 
 /**
- * Convert a proto Message to ReceivedMessage.
+ * Convert a proto Message to ReceivedMessage. The server-stamped publish
+ * time and publisher identity (PRR-10) surface as publishTime/clientInfo.
  */
 export function messageToReceived(msg: ProtoMessage): ReceivedMessage {
   const emptyPayload = create(PayloadSchema, {
     contentType: "",
     data: { case: "binary", value: new Uint8Array(0) },
   });
+  const ci = msg.clientInfo;
   return {
     id: msg.id,
     channel: msg.channel,
     offset: msg.position?.offset ?? 0n,
     offsetSet: msg.position?.offset !== undefined,
     replay: msg.replay || false,
+    publishTime: msg.publishTime ?? 0n,
+    clientInfo: ci
+      ? { userId: ci.userId, clientId: ci.clientId, sessionId: ci.sessionId }
+      : null,
     message: payloadToMessage(msg.payload ?? emptyPayload, msg.id),
   };
 }
@@ -408,7 +475,7 @@ export function messageToReceived(msg: ProtoMessage): ReceivedMessage {
 export function parseOutboundMessage(
   msg: OutboundMessage
 ): {
-  type: "connected" | "error" | "subscribeAck" | "unsubscribeAck" | "publishAck" | "publication" | "rpcReply" | "pong" | "subRefreshAck" | "surveyRequest" | "surveyReply" | "presence" | "presenceEvent" | "presenceBatch" | "ping" | "surveyResult" | "recoverComplete" | "gapNotice";
+  type: "connected" | "error" | "subscribeAck" | "unsubscribeAck" | "publishAck" | "publication" | "rpcReply" | "pong" | "subRefreshAck" | "surveyRequest" | "presenceSnapshot" | "presenceEvent" | "presenceBatch" | "ping" | "surveyResult" | "recoverComplete" | "gapNotice" | "subscribed" | "unsubscribed";
   data: any;
   id: string;
 } {
@@ -435,10 +502,10 @@ export function parseOutboundMessage(
     return { type: "subRefreshAck", data: envelope.value, id };
   } else if (envelope.case === "surveyRequest") {
     return { type: "surveyRequest", data: envelope.value, id };
-  } else if (envelope.case === "surveyReply") {
-    return { type: "surveyReply", data: envelope.value, id };
-  } else if (envelope.case === "presence") {
-    return { type: "presence", data: envelope.value, id };
+  } else if (envelope.case === "presenceSnapshot") {
+    // Presence snapshot: pushed after Connected, after SubscribeAck, or as
+    // the answer to a presence query.
+    return { type: "presenceSnapshot", data: envelope.value, id };
   } else if (envelope.case === "presenceEvent") {
     return { type: "presenceEvent", data: envelope.value, id };
   } else if (envelope.case === "presenceBatch") {
@@ -455,23 +522,38 @@ export function parseOutboundMessage(
     return { type: "recoverComplete", data: envelope.value, id };
   } else if (envelope.case === "gapNotice") {
     return { type: "gapNotice", data: envelope.value, id };
+  } else if (envelope.case === "subscribed") {
+    // Server-initiated subscription addition (PRR-11): the Server API
+    // subscribed this session. Mapped as first-class data so it never
+    // reaches the "Unknown message type" error path.
+    return { type: "subscribed", data: envelope.value, id };
+  } else if (envelope.case === "unsubscribed") {
+    // Server-initiated subscription removal (PRR-11): a Server API
+    // unsubscribe or a SubRefresh ACL revocation.
+    return { type: "unsubscribed", data: envelope.value, id };
   }
 
   return { type: "error", data: new Error("Unknown message type"), id };
 }
 
 /**
- * Convert a protocol PresenceInfo to the SDK type.
+ * Convert a protocol PresenceInfo to the SDK type. The data map is copied,
+ * so the SDK type never aliases the wire message.
  */
 export function presenceInfoFromPB(info?: PresenceInfoPB): PresenceInfo {
   if (!info) {
-    return { sessionId: "", userId: "", clientId: "", connectedAt: BigInt(0) };
+    return { sessionId: "", userId: "", clientId: "", connectedAt: BigInt(0), data: {} };
+  }
+  const data: { [key: string]: string } = {};
+  for (const k of Object.keys(info.data ?? {})) {
+    data[k] = info.data[k];
   }
   return {
     sessionId: info.sessionId,
     userId: info.userId,
     clientId: info.clientId,
     connectedAt: info.connectedAt,
+    data,
   };
 }
 
@@ -548,15 +630,51 @@ export function surveyAnswerFromPB(answer: SurveyAnswerPB): SurveyAnswer {
 }
 
 /**
- * Extract payload and error from RpcReply.
+ * Convert a protocol Subscribed envelope to the SDK SubscriptionChange type
+ * (PRR-11): the subscriptions the Server API added to this session, as the
+ * server stores them.
+ */
+export function subscribedChangeFromPB(s: {
+  subscriptions?: { channel?: string; ephemeral?: boolean }[] | null;
+  reason?: SubscriptionReasonProto;
+}): SubscriptionChange {
+  return {
+    subscribed: true,
+    reason: s.reason ?? SubscriptionReasonProto.UNSPECIFIED,
+    subscriptions: (s.subscriptions || []).map((sub) => ({
+      channel: sub.channel || "",
+      ephemeral: sub.ephemeral || false,
+    })),
+    channels: [],
+  };
+}
+
+/**
+ * Convert a protocol Unsubscribed envelope to the SDK SubscriptionChange
+ * type (PRR-11): the channels a Server API unsubscribe or a SubRefresh ACL
+ * revocation removed from this session.
+ */
+export function unsubscribedChangeFromPB(u: {
+  channels?: string[] | null;
+  reason?: SubscriptionReasonProto;
+}): SubscriptionChange {
+  return {
+    subscribed: false,
+    reason: u.reason ?? SubscriptionReasonProto.UNSPECIFIED,
+    subscriptions: [],
+    channels: [...(u.channels || [])],
+  };
+}
+
+/**
+ * Extract payload and error from RpcReply. Correlation is by the envelope ID
+ * of the frame carrying the reply; the wire RpcReply carries no request id.
  */
 export function extractRpcReply(reply: RpcReply): {
-  requestId: string;
   payload: Payload | undefined;
   error: { code: string; message: string } | undefined;
 } {
   return {
-    requestId: reply.requestId,
     payload: reply.payload,
     error: reply.error ? { code: reply.error.code, message: reply.error.message } : undefined,
   };
@@ -564,5 +682,5 @@ export function extractRpcReply(reply: RpcReply): {
 
 // Re-export types that might be needed
 export { create };
-export type { InboundMessage, OutboundMessage, Message as ProtoMessage, Publication, Publish, RpcRequest, RpcReply, Subscription } from "../proto/messageloop/client/v2/service_pb";
-export type { Payload, Metadata } from "../proto/messageloop/shared/v2/types_pb";
+export type { InboundMessage, OutboundMessage, Message as ProtoMessage, MessageBatch, Publish, RpcRequest, RpcReply, Subscription } from "../proto/messageloop/client/v2/service_pb";
+export type { Payload, Metadata, PresenceInfo as ProtoPresenceInfo } from "../proto/messageloop/shared/v2/types_pb";

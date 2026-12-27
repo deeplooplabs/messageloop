@@ -65,11 +65,20 @@ type Client interface {
 	OnReconnecting(fn func(attempt int))
 	// OnReconnected sets the reconnected handler, called after successful reconnect.
 	OnReconnected(fn func(sessionID string))
+	// OnConnectedEvent sets the handler for Connected events carrying the
+	// resumed flag (PRR-14). It fires on every successful Connected
+	// handshake — fresh connect and reconnect alike — in addition to
+	// OnConnected / OnReconnected, which keep their original signatures.
+	OnConnectedEvent(fn func(ConnectedEvent))
 	// SubscribeWith subscribes to a single channel with per-subscription options.
 	SubscribeWith(channel string, opts ...SubscribeOption) error
-	// SubRefresh asks the server to re-validate the subscriptions for the given
-	// channels (e.g. after an ACL change on the backend).
-	SubRefresh(ctx context.Context, channels ...string) error
+	// SubRefresh asks the server to re-validate the subscriptions for the
+	// given channel/token items (e.g. after an ACL change on the backend)
+	// and waits for the ack (PRR-12). The ack's Revoked lists the channels
+	// the server revoked (proxy ACL denials); a backend failure keeps the
+	// subscription and is reported as a top-level PROXY_ERROR frame on
+	// OnError instead.
+	SubRefresh(ctx context.Context, items []SubRefreshItem) (*SubRefreshAck, error)
 	// SendSurveyReply sends a reply to a survey request issued by the server.
 	SendSurveyReply(ctx context.Context, requestID string, reply *Message, replyErr error) error
 	// OnSurvey sets the handler for survey requests from the server. The
@@ -94,9 +103,21 @@ type Client interface {
 	// OnGapNotice sets the handler for catch-up gap notices (C6). The notice
 	// is informational and never advances the recovery cursor.
 	OnGapNotice(fn func(GapNotice))
+	// OnSubscribedChange sets the handler for server-initiated subscription
+	// changes (PRR-11): the Server API subscribed or unsubscribed this
+	// session (reason SERVER_API), or a SubRefresh re-validation revoked a
+	// subscription (reason ACL_REVOKED). Client-initiated subscribe and
+	// unsubscribe never produce one — their own acks cover them. Without a
+	// handler the change is silently ignored.
+	OnSubscribedChange(fn func(SubscriptionChange))
 	// Presence queries the current presence snapshot of an exact channel and
 	// waits for the server's reply on the caller's goroutine.
 	Presence(ctx context.Context, channel string) (*PresenceSnapshot, error)
+	// UpdatePresence replaces this client's own presence data on an exact
+	// channel (PRR-09) and waits for the server's reply on the caller's
+	// goroutine. The reply is the channel's fresh post-update snapshot; a
+	// rejection surfaces as an error carrying the server code/message.
+	UpdatePresence(ctx context.Context, channel string, data map[string]string) (*PresenceSnapshot, error)
 	// SessionID returns the session ID
 	SessionID() string
 	// IsConnected returns the connection status
@@ -109,6 +130,18 @@ type Client interface {
 type rpcPending struct {
 	ch   chan *clientpb.OutboundMessage
 	once sync.Once
+}
+
+// ConnectedEvent describes one successful Connected handshake (PRR-14). It
+// carries the Connected.resumed flag the SDK previously dropped: Resumed is
+// true when the server resumed the previous session (the session's
+// subscriptions and recovery state carried over) and false when a fresh
+// session was created. Delivered through OnConnectedEvent.
+type ConnectedEvent struct {
+	// SessionID is the server-assigned session ID of this connection.
+	SessionID string
+	// Resumed mirrors Connected.resumed.
+	Resumed bool
 }
 
 // close closes the response channel exactly once.
@@ -199,48 +232,59 @@ type client struct {
 	handlerMu               sync.RWMutex
 	msgHandler              func([]*Message)
 	errorHandler            func(error)
-	connectedHandler        func(string)
+	connectedHandler        func(sessionID string)
 	reconnectingHandler     func(int)
-	reconnectedHandler      func(string)
+	reconnectedHandler      func(sessionID string)
+	connectedEventHandler   func(ConnectedEvent)
 	surveyHandler           func(requestID string, req *Message) (*Message, error)
 	surveyRequestHandler    func(requestID, channel string, req *Message) (*Message, error)
 	presenceHandler         func(PresenceEvent)
 	presenceSnapshotHandler func(PresenceSnapshot)
 	gapNoticeHandler        func(GapNotice)
 	recoveryHandler         func(RecoveryComplete)
+	subscribedChangeHandler func(SubscriptionChange)
 
 	// dispatch* implement the ordered hand-off queue that keeps user
 	// OnMessage code off the receive loop (see enqueueDispatch / P1-21).
-	dispatchLock      sync.Mutex
-	dispatchCond      *sync.Cond
-	dispatchHead      *dispatchNode
-	dispatchTail      *dispatchNode
-	dispatchStarted   bool
-	dispatchStopping  bool
-	dispatchWG        sync.WaitGroup
-	pendingRPC        map[string]*rpcPending
-	pendingRPCMu      sync.RWMutex
-	pendingAck        map[string]*ackPending // Publish id -> pending publish awaiting its PublishAck
-	pendingAckMu      sync.RWMutex
-	pendingPresence   map[string]*rpcPending // PresenceQuery id -> pending query
-	pendingPresenceMu sync.RWMutex
-	pendingSurvey     map[string]*surveyPending // Survey inbound id -> pending survey
-	pendingSurveyMu   sync.RWMutex
-	pendingSubAck     map[string]*subAckPending // Subscribe request id -> pending subscribe
-	pendingSubAckMu   sync.RWMutex
-	pendingUnsubAck   map[string]*subAckPending // Unsubscribe request id -> pending unsubscribe
-	pendingUnsubAckMu sync.RWMutex
-	nextMsgID         atomic.Uint64
-	subscriptions     map[string]*subscriptionState // Channel -> subscription state
-	subMu             sync.RWMutex
-	pingCancel        context.CancelFunc
-	pongCh            chan struct{} // Signals pong receipt to the ping loop
-	lastPong          atomic.Int64  // UnixNano of the last received pong
+	dispatchLock        sync.Mutex
+	dispatchCond        *sync.Cond
+	dispatchHead        *dispatchNode
+	dispatchTail        *dispatchNode
+	dispatchStarted     bool
+	dispatchStopping    bool
+	dispatchWG          sync.WaitGroup
+	pendingRPC          map[string]*rpcPending
+	pendingRPCMu        sync.RWMutex
+	pendingAck          map[string]*ackPending // Publish id -> pending publish awaiting its PublishAck
+	pendingAckMu        sync.RWMutex
+	pendingPresence     map[string]*rpcPending // PresenceQuery id -> pending query
+	pendingPresenceMu   sync.RWMutex
+	pendingSurvey       map[string]*surveyPending // Survey inbound id -> pending survey
+	pendingSurveyMu     sync.RWMutex
+	pendingSubAck       map[string]*subAckPending // Subscribe request id -> pending subscribe
+	pendingSubAckMu     sync.RWMutex
+	pendingUnsubAck     map[string]*subAckPending // Unsubscribe request id -> pending unsubscribe
+	pendingUnsubAckMu   sync.RWMutex
+	pendingSubRefresh   map[string]*rpcPending // SubRefresh request id -> pending refresh
+	pendingSubRefreshMu sync.RWMutex
+	nextMsgID           atomic.Uint64
+	subscriptions       map[string]*subscriptionState // Channel -> subscription state
+	subMu               sync.RWMutex
+	pingCancel          context.CancelFunc
+	pongCh              chan struct{} // Signals pong receipt to the ping loop
+	lastPong            atomic.Int64  // UnixNano of the last received pong
 
 	// Session resumption state
 	epoch          string
 	channelOffsets map[string]uint64
 	offsetMu       sync.RWMutex
+
+	// Position-deduplication state (PRR-14, used only when
+	// opts.DedupeByPosition is on): the highest delivered offset per
+	// (stream_epoch, channel), guarded by dedupeMu. See dedupeAllow for the
+	// semantics.
+	dedupeMu         sync.Mutex
+	dedupeWatermarks map[string]uint64
 
 	// Reconnection: stores connection parameters for re-dialing
 	dialURL  string // WebSocket URL (empty for gRPC/QUIC/KCP)
@@ -518,21 +562,23 @@ func synthesizeReconnectDelay(jitter, retryAfter time.Duration, hasRedirect bool
 // newClient creates a new client with the given transport.
 func newClient(ctx context.Context, cancel context.CancelFunc, trans transport, opts *Options) *client {
 	c := &client{
-		ctx:             ctx,
-		cancel:          cancel,
-		transport:       trans,
-		opts:            opts,
-		connectedCh:     make(chan struct{}),
-		connectErrCh:    make(chan error, 1),
-		pendingRPC:      make(map[string]*rpcPending),
-		pendingAck:      make(map[string]*ackPending),
-		pendingPresence: make(map[string]*rpcPending),
-		pendingSurvey:   make(map[string]*surveyPending),
-		pendingSubAck:   make(map[string]*subAckPending),
-		pendingUnsubAck: make(map[string]*subAckPending),
-		subscriptions:   make(map[string]*subscriptionState),
-		channelOffsets:  make(map[string]uint64),
-		pongCh:          make(chan struct{}, 1),
+		ctx:               ctx,
+		cancel:            cancel,
+		transport:         trans,
+		opts:              opts,
+		connectedCh:       make(chan struct{}),
+		connectErrCh:      make(chan error, 1),
+		pendingRPC:        make(map[string]*rpcPending),
+		pendingAck:        make(map[string]*ackPending),
+		pendingPresence:   make(map[string]*rpcPending),
+		pendingSurvey:     make(map[string]*surveyPending),
+		pendingSubAck:     make(map[string]*subAckPending),
+		pendingUnsubAck:   make(map[string]*subAckPending),
+		pendingSubRefresh: make(map[string]*rpcPending),
+		subscriptions:     make(map[string]*subscriptionState),
+		channelOffsets:    make(map[string]uint64),
+		dedupeWatermarks:  make(map[string]uint64),
+		pongCh:            make(chan struct{}, 1),
 	}
 	return c
 }
@@ -733,6 +779,7 @@ func (c *client) receiveLoop(trans transport, gen uint64) {
 				c.rejectPendingPresence(err)
 				c.rejectPendingSubAcks(err)
 				c.rejectPendingUnsubAcks(err)
+				c.rejectPendingSubRefresh(err)
 				// Attempt reconnection if enabled
 				if c.opts.AutoReconnect && !c.closed.Load() {
 					go c.reconnectLoop()
@@ -820,13 +867,13 @@ func (c *client) handleMessage(msg *clientpb.OutboundMessage, gen uint64) {
 		// nothing.
 		c.handlePresenceBatch(env.PresenceBatch)
 
-	case *clientpb.OutboundMessage_Presence:
+	case *clientpb.OutboundMessage_PresenceSnapshot:
 		// Snapshot reply to our PresenceQuery, matched by the inbound id, or
 		// an unsolicited snapshot pushed after Connected / on a dynamic
 		// subscribe: dispatch it to OnPresenceSnapshot when it does not match
 		// a pending query.
 		if !c.deliverPresence(msg) {
-			c.notifyPresenceSnapshot(env.Presence)
+			c.notifyPresenceSnapshot(env.PresenceSnapshot)
 		}
 
 	case *clientpb.OutboundMessage_RecoverComplete:
@@ -837,21 +884,31 @@ func (c *client) handleMessage(msg *clientpb.OutboundMessage, gen uint64) {
 		// stream and never touches the per-channel cursor.
 		c.handleGapNotice(env.GapNotice)
 
+	case *clientpb.OutboundMessage_Subscribed:
+		// Server-initiated subscription addition (PRR-11): the Server API
+		// subscribed this session. A notification only — the local
+		// subscription bookkeeping below keeps it in sync so a later
+		// reconnect resubscribes correctly.
+		c.handleSubscribed(env.Subscribed)
+
+	case *clientpb.OutboundMessage_Unsubscribed:
+		// Server-initiated subscription removal (PRR-11): a Server API
+		// unsubscribe or a SubRefresh ACL revocation. The local bookkeeping
+		// forgets the channels so reconnect bookkeeping stays correct.
+		c.handleUnsubscribed(env.Unsubscribed)
+
 	case *clientpb.OutboundMessage_SurveyResult:
 		c.handleSurveyResult(env.SurveyResult)
 
 	case *clientpb.OutboundMessage_SubRefreshAck:
-		// The server acknowledged our SubRefresh request; there is nothing
-		// to do client-side.
+		// Resolve the waiting SubRefresh caller with the ack's revoked list
+		// (PRR-12); per-item failures traveled as separate top-level error
+		// frames, so the ack is the call's completion. An ack without a
+		// pending match (stale, or after a disconnect cleanup) is dropped.
+		c.deliverSubRefreshAck(msg.GetId(), env.SubRefreshAck)
 
 	case *clientpb.OutboundMessage_SurveyRequest:
 		c.handleSurveyRequest(env.SurveyRequest)
-
-	case *clientpb.OutboundMessage_SurveyReply:
-		// Outbound SurveyReply is a legacy server echo of a survey reply;
-		// the SDK answers surveys with inbound SurveyReply messages and
-		// aggregates client-initiated surveys via SurveyResult, so replies
-		// from the server are ignored.
 	}
 }
 
@@ -872,6 +929,10 @@ func (c *client) handleConnected(connected *clientpb.Connected, gen uint64) {
 	// Record the serving cell (S1M-06) so resume Connects echo it back in
 	// Connect.cell_id. The SDK only echoes the value, never interprets it.
 	c.cellID = connected.GetCellId()
+	// Carry Connected.resumed out to the OnConnected / OnReconnected handlers
+	// (PRR-14): true means the server resumed the previous session, so the
+	// session's subscriptions and recovery state carried over.
+	resumed := connected.GetResumed()
 	// A live connection is the new baseline: a disconnect verdict from the
 	// previous connection must not decide the next reconnection episode, and
 	// any pending Redirect guidance was meant for the reconnect that just
@@ -917,9 +978,10 @@ func (c *client) handleConnected(connected *clientpb.Connected, gen uint64) {
 			state = &subscriptionState{}
 		}
 		// The server's list is authoritative for which channels are
-		// subscribed and for their ephemeral flag. Tokens are client-supplied
-		// credentials the server does not persist, so the local token is kept
-		// when the server does not echo one.
+		// subscribed and for their ephemeral flag (the server fills the flag
+		// of the stored subscription, including across a resume). Tokens are
+		// client-supplied credentials the server does not persist, so the
+		// local token is kept when the server does not echo one.
 		state.ephemeral = sub.GetEphemeral()
 		if sub.GetToken() != "" {
 			state.token = sub.GetToken()
@@ -950,9 +1012,13 @@ func (c *client) handleConnected(connected *clientpb.Connected, gen uint64) {
 	}
 	c.handlerMu.RLock()
 	connectedHandler := c.connectedHandler
+	connectedEvent := c.connectedEventHandler
 	c.handlerMu.RUnlock()
 	if connectedHandler != nil {
 		connectedHandler(c.sessionID)
+	}
+	if connectedEvent != nil {
+		connectedEvent(ConnectedEvent{SessionID: c.sessionID, Resumed: resumed})
 	}
 }
 
@@ -1012,12 +1078,15 @@ func (c *client) handleRecoverComplete(complete *clientpb.RecoverComplete) {
 	}
 }
 
-// handlePublication delivers one Publication envelop to the OnMessage
-// handler. Replay and live publications share this single consumer path (§5).
-// Only live (non-replay) messages advance the per-channel cursor: a replayed
-// run waits for the RecoverComplete position so a reconnect resumes from the
-// server-confirmed point instead of a mid-replay one.
-func (c *client) handlePublication(pub *clientpb.Publication) {
+// handlePublication delivers one MessageBatch envelope (the Publication
+// wire frame) to the OnMessage handler. Replay and live publications share
+// this single consumer path (§5). Only live (non-replay) messages advance
+// the per-channel cursor: a replayed run waits for the RecoverComplete
+// position so a reconnect resumes from the server-confirmed point instead
+// of a mid-replay one. With DedupeByPosition enabled (PRR-14) each entry of
+// the batch is position-checked individually — the server may merge several
+// same-channel messages into one frame (P1-19).
+func (c *client) handlePublication(pub *clientpb.MessageBatch) {
 	if pub == nil {
 		return
 	}
@@ -1033,12 +1102,44 @@ func (c *client) handlePublication(pub *clientpb.Publication) {
 				c.offsetMu.Unlock()
 			}
 		}
+		// Position dedupe (PRR-14, WithDedupeByPosition): messages without a
+		// position (transient) are never deduplicated.
+		if c.opts.DedupeByPosition {
+			if off, set := posOffset(env.GetPosition()); set {
+				if !c.dedupeAllow(env.GetPosition().GetStreamEpoch(), env.GetChannel(), off) {
+					continue
+				}
+			}
+		}
 		msgs = append(msgs, messageFromEnv(env))
 	}
 	if len(msgs) == 0 {
 		return
 	}
 	c.enqueueDispatch(msgs)
+}
+
+// dedupeAllow reports whether a publication at (epoch, channel, offset)
+// should be delivered when DedupeByPosition is enabled (PRR-14). The dedupe
+// key is the delivery-position triple, not Message.id (P1-19): the id is
+// "<channel>-<offset>" and repeats after an epoch reset, and transient
+// messages have no position at all. The seen set is a high-water mark per
+// (epoch, channel): within one broker epoch same-channel publications are
+// ordered, so an offset at or below the mark was already delivered once — a
+// server re-delivery or a replay of a seen position — and is suppressed;
+// a higher offset (or a new epoch, whose key differs) is delivered and
+// raises the mark. Memory stays bounded at one entry per (epoch, channel);
+// nothing is persisted, and the map is deliberately not reset on reconnect
+// so a resumed session's replay of already-seen offsets is deduplicated too.
+func (c *client) dedupeAllow(epoch, channel string, offset uint64) bool {
+	c.dedupeMu.Lock()
+	defer c.dedupeMu.Unlock()
+	key := epoch + "\x00" + channel
+	if hi, ok := c.dedupeWatermarks[key]; ok && offset <= hi {
+		return false
+	}
+	c.dedupeWatermarks[key] = offset
+	return true
 }
 
 // --- user-handler dispatch (P1-21) ---
@@ -1163,18 +1264,74 @@ func (c *client) notifyPresenceSnapshot(snap *clientpb.PresenceSnapshot) {
 	}
 }
 
-// handleUnsubscribeAck handles the UnsubscribeAck message.
+// handleUnsubscribeAck handles the UnsubscribeAck message: the ack lists the
+// channels of the request that were successfully unsubscribed (a failed
+// channel arrives as its own top-level error envelope instead).
 func (c *client) handleUnsubscribeAck(ack *clientpb.UnsubscribeAck) {
-	for _, sub := range ack.GetSubscriptions() {
+	for _, channel := range ack.GetChannels() {
 		c.subMu.Lock()
-		delete(c.subscriptions, sub.GetChannel())
+		delete(c.subscriptions, channel)
 		c.subMu.Unlock()
 		// Drop the recovery offset so a later re-subscribe does not resume
 		// from a stale offset and re-deliver history from the unsubscribed
 		// period.
 		c.offsetMu.Lock()
-		delete(c.channelOffsets, sub.GetChannel())
+		delete(c.channelOffsets, channel)
 		c.offsetMu.Unlock()
+	}
+}
+
+// handleSubscribed processes a server-initiated Subscribed envelope (PRR-11):
+// the Server API added subscriptions to this session. The entries enter the
+// local bookkeeping — a later reconnect resubscribes to them like to any
+// subscription the session holds — and the change is dispatched to the
+// OnSubscribedChange handler. Without a handler the bookkeeping still runs
+// and the change is silently ignored.
+func (c *client) handleSubscribed(sub *clientpb.Subscribed) {
+	if sub == nil {
+		return
+	}
+	for _, entry := range sub.GetSubscriptions() {
+		c.subMu.Lock()
+		state := c.subscriptions[entry.GetChannel()]
+		if state == nil {
+			state = &subscriptionState{}
+		}
+		state.ephemeral = entry.GetEphemeral()
+		c.subscriptions[entry.GetChannel()] = state
+		c.subMu.Unlock()
+	}
+	c.handlerMu.RLock()
+	handler := c.subscribedChangeHandler
+	c.handlerMu.RUnlock()
+	if handler != nil {
+		handler(subscribedChangeFromPB(sub))
+	}
+}
+
+// handleUnsubscribed processes a server-initiated Unsubscribed envelope
+// (PRR-11): a Server API unsubscribe or a SubRefresh ACL revocation removed
+// subscriptions of this session. The channels leave the local bookkeeping
+// (mirroring the UnsubscribeAck path: their recovery offsets drop too, so a
+// later re-subscribe does not resume from the unsubscribed period), and the
+// change is dispatched to the OnSubscribedChange handler.
+func (c *client) handleUnsubscribed(unsub *clientpb.Unsubscribed) {
+	if unsub == nil {
+		return
+	}
+	for _, channel := range unsub.GetChannels() {
+		c.subMu.Lock()
+		delete(c.subscriptions, channel)
+		c.subMu.Unlock()
+		c.offsetMu.Lock()
+		delete(c.channelOffsets, channel)
+		c.offsetMu.Unlock()
+	}
+	c.handlerMu.RLock()
+	handler := c.subscribedChangeHandler
+	c.handlerMu.RUnlock()
+	if handler != nil {
+		handler(unsubscribedChangeFromPB(unsub))
 	}
 }
 
@@ -1373,6 +1530,34 @@ func WithFresh() SubscribeOption {
 	}
 }
 
+// WithRewind asks the server to replay the newest n retained messages for a
+// subscription that has no recovery position (no cursor and no
+// server-recorded offset — the "subscribe and catch up with the last n"
+// pattern), then continue live. It implies recover=true. A recovery position
+// wins over rewind when one exists, and an explicit WithFresh wins over it;
+// rewind is mutually exclusive with WithSinceTime (the server rejects the
+// combination with a per-channel BAD_REQUEST).
+func WithRewind(n uint32) SubscribeOption {
+	return func(s *clientpb.Subscription) {
+		s.Recover = true
+		s.Rewind = n
+	}
+}
+
+// WithSinceTime asks the server to replay the messages published at or after
+// the given Unix epoch millisecond timestamp for a subscription that has no
+// recovery position, then continue live. It implies recover=true. The
+// precedence and clamping rules are the rewind ones: a recovery position
+// wins, WithFresh wins, and a start earlier than the retained head replays
+// from the head with a head-trimmed gap on the RecoverComplete. Mutually
+// exclusive with WithRewind.
+func WithSinceTime(ms uint64) SubscribeOption {
+	return func(s *clientpb.Subscription) {
+		s.Recover = true
+		s.SinceTime = ms
+	}
+}
+
 // Subscribe subscribes to channels and waits for the server's SubscribeAck:
 // when it returns nil the server has registered the subscriptions, so a
 // publish issued afterwards — even from another connection — can no longer
@@ -1508,15 +1693,6 @@ func (c *client) Unsubscribe(channels ...string) error {
 		return fmt.Errorf("not connected")
 	}
 
-	subs := make([]*clientpb.Subscription, len(channels))
-	for i, ch := range channels {
-		subs[i] = &clientpb.Subscription{
-			Channel:   ch,
-			Ephemeral: c.isEphemeral(ch),
-			Token:     c.subToken(ch),
-		}
-	}
-
 	id := c.generateID()
 	p := &subAckPending{ch: make(chan error, 1)}
 
@@ -1535,7 +1711,7 @@ func (c *client) Unsubscribe(channels ...string) error {
 		Id: id,
 		Envelope: &clientpb.InboundMessage_Unsubscribe{
 			Unsubscribe: &clientpb.Unsubscribe{
-				Subscriptions: subs,
+				Channels: channels,
 			},
 		},
 	}
@@ -1567,20 +1743,11 @@ func (c *client) UnsubscribeAsync(channels ...string) error {
 		return fmt.Errorf("not connected")
 	}
 
-	subs := make([]*clientpb.Subscription, len(channels))
-	for i, ch := range channels {
-		subs[i] = &clientpb.Subscription{
-			Channel:   ch,
-			Ephemeral: c.isEphemeral(ch),
-			Token:     c.subToken(ch),
-		}
-	}
-
 	msg := &clientpb.InboundMessage{
 		Id: c.generateID(),
 		Envelope: &clientpb.InboundMessage_Unsubscribe{
 			Unsubscribe: &clientpb.Unsubscribe{
-				Subscriptions: subs,
+				Channels: channels,
 			},
 		},
 	}
@@ -1691,27 +1858,6 @@ func (c *client) rejectPendingUnsubAcks(err error) {
 	c.pendingUnsubAckMu.Unlock()
 }
 
-// isEphemeral reports whether the given channel was last subscribed with the
-// ephemeral flag.
-func (c *client) isEphemeral(ch string) bool {
-	c.subMu.RLock()
-	defer c.subMu.RUnlock()
-	if s := c.subscriptions[ch]; s != nil {
-		return s.ephemeral
-	}
-	return false
-}
-
-// subToken returns the token the given channel was last subscribed with.
-func (c *client) subToken(ch string) string {
-	c.subMu.RLock()
-	defer c.subMu.RUnlock()
-	if s := c.subscriptions[ch]; s != nil {
-		return s.token
-	}
-	return ""
-}
-
 // PublishOption configures a single publish.
 type PublishOption func(*clientpb.Publish)
 
@@ -1721,6 +1867,29 @@ type PublishOption func(*clientpb.Publish)
 func WithPublishToken(token string) PublishOption {
 	return func(p *clientpb.Publish) {
 		p.Token = token
+	}
+}
+
+// WithExcludeSelf asks the server not to deliver this publication back to the
+// publishing session's own subscription. The message still enters history and
+// still reaches every other subscriber, and the session's delivered
+// checkpoint advances past the excluded offset, so a resume never replays it
+// back.
+func WithExcludeSelf() PublishOption {
+	return func(p *clientpb.Publish) {
+		p.ExcludeSelf = true
+	}
+}
+
+// WithIdempotencyKey sets the idempotent publishing key. Publications with
+// the same (channel, key) pair are deduplicated by the server inside a
+// 2-minute window: only the first is delivered and stored, and the duplicate
+// publish still receives a normal PublishAck whose offset is the FIRST
+// publication's offset. The key is at most 128 bytes (longer keys are
+// rejected with BAD_REQUEST) and an empty key never deduplicates.
+func WithIdempotencyKey(key string) PublishOption {
+	return func(p *clientpb.Publish) {
+		p.IdempotencyKey = key
 	}
 }
 
@@ -1957,7 +2126,7 @@ func (c *client) OnError(fn func(error)) {
 }
 
 // OnConnected sets the connected handler.
-func (c *client) OnConnected(fn func(string)) {
+func (c *client) OnConnected(fn func(sessionID string)) {
 	c.handlerMu.Lock()
 	c.connectedHandler = fn
 	c.handlerMu.Unlock()
@@ -1974,6 +2143,17 @@ func (c *client) OnReconnecting(fn func(attempt int)) {
 func (c *client) OnReconnected(fn func(sessionID string)) {
 	c.handlerMu.Lock()
 	c.reconnectedHandler = fn
+	c.handlerMu.Unlock()
+}
+
+// OnConnectedEvent sets the handler for Connected events carrying the
+// resumed flag (PRR-14). Every successful Connected handshake fires it once,
+// in addition to OnConnected / OnReconnected: Resumed is true when the
+// server resumed the previous session (Connected.resumed) and false for a
+// fresh session. Without a handler the flag is dropped again.
+func (c *client) OnConnectedEvent(fn func(ConnectedEvent)) {
+	c.handlerMu.Lock()
+	c.connectedEventHandler = fn
 	c.handlerMu.Unlock()
 }
 
@@ -2041,6 +2221,18 @@ func (c *client) OnRecoveryComplete(fn func(RecoveryComplete)) {
 	c.handlerMu.Unlock()
 }
 
+// OnSubscribedChange sets the handler for server-initiated subscription
+// changes (PRR-11): the Server API subscribed or unsubscribed this session,
+// or a SubRefresh re-validation revoked a subscription. Client-initiated
+// subscribe and unsubscribe never produce one — their own acks cover them.
+// Without a handler the change is silently ignored (the local subscription
+// bookkeeping still stays in sync).
+func (c *client) OnSubscribedChange(fn func(SubscriptionChange)) {
+	c.handlerMu.Lock()
+	c.subscribedChangeHandler = fn
+	c.handlerMu.Unlock()
+}
+
 // handlePresenceEvent dispatches a presence event to the OnPresence handler.
 // Unknown actions are still delivered.
 func (c *client) handlePresenceEvent(ev *clientpb.PresenceEvent) {
@@ -2076,32 +2268,6 @@ func (c *client) handlePresenceBatch(batch *clientpb.PresenceBatch) {
 		}
 		handler(presenceEventFromPB(ev))
 	}
-}
-
-// SubRefresh asks the server to re-validate the subscriptions for the given
-// channels (e.g. after an ACL change on the backend).
-func (c *client) SubRefresh(ctx context.Context, channels ...string) error {
-	if !c.connected.Load() {
-		return fmt.Errorf("not connected")
-	}
-
-	msg := &clientpb.InboundMessage{
-		Id: c.generateID(),
-		Envelope: &clientpb.InboundMessage_SubRefresh{
-			SubRefresh: &clientpb.SubRefresh{
-				Channels: channels,
-			},
-		},
-	}
-
-	c.mu.RLock()
-	trans := c.transport
-	c.mu.RUnlock()
-	if err := trans.Send(ctx, msg); err != nil {
-		return fmt.Errorf("sub refresh failed: %w", err)
-	}
-
-	return nil
 }
 
 // Presence queries the current presence snapshot of an exact channel. The
@@ -2156,9 +2322,77 @@ func (c *client) Presence(ctx context.Context, channel string) (*PresenceSnapsho
 		if err := outMsg.GetError(); err != nil {
 			return nil, fmt.Errorf("presence error: %s (code: %s)", err.GetMessage(), err.GetCode())
 		}
-		snap := outMsg.GetPresence()
+		snap := outMsg.GetPresenceSnapshot()
 		if snap == nil {
 			return nil, fmt.Errorf("presence failed: no snapshot")
+		}
+		ps := presenceSnapshotFromPB(snap)
+		c.handlerMu.RLock()
+		handler := c.presenceSnapshotHandler
+		c.handlerMu.RUnlock()
+		if handler != nil {
+			handler(ps)
+		}
+		return &ps, nil
+	}
+}
+
+// UpdatePresence replaces this client's own presence data on an exact
+// channel (PRR-09: the inbound presence_update envelope) without leaving and
+// rejoining. The server answers with the channel's fresh post-update
+// snapshot matched by this call's id, which is returned and also dispatched
+// to the OnPresenceSnapshot handler; rejections surface as a soft error —
+// an error carrying the server code/message — with the connection kept up.
+// The wait happens on the caller's goroutine, so it must not be invoked
+// synchronously from receive-loop callbacks (OnMessage, OnPresence,
+// OnSurvey*, OnPresenceSnapshot).
+func (c *client) UpdatePresence(ctx context.Context, channel string, data map[string]string) (*PresenceSnapshot, error) {
+	if !c.connected.Load() {
+		return nil, fmt.Errorf("not connected")
+	}
+
+	id := c.generateID()
+	rp := &rpcPending{ch: make(chan *clientpb.OutboundMessage, 1)}
+
+	// Register the pending query before sending so the reply can never be
+	// missed between the send and the registration.
+	c.pendingPresenceMu.Lock()
+	c.pendingPresence[id] = rp
+	c.pendingPresenceMu.Unlock()
+	defer func() {
+		c.pendingPresenceMu.Lock()
+		delete(c.pendingPresence, id)
+		c.pendingPresenceMu.Unlock()
+		rp.close()
+	}()
+
+	msg := &clientpb.InboundMessage{
+		Id: id,
+		Envelope: &clientpb.InboundMessage_PresenceUpdate{
+			PresenceUpdate: &clientpb.PresenceUpdate{Channel: channel, Data: data},
+		},
+	}
+
+	c.mu.RLock()
+	trans := c.transport
+	c.mu.RUnlock()
+	if err := trans.Send(c.ctx, msg); err != nil {
+		return nil, fmt.Errorf("presence update failed: %w", err)
+	}
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case outMsg := <-rp.ch:
+		if outMsg == nil {
+			return nil, fmt.Errorf("presence update failed: no response")
+		}
+		if err := outMsg.GetError(); err != nil {
+			return nil, fmt.Errorf("presence update error: %s (code: %s)", err.GetMessage(), err.GetCode())
+		}
+		snap := outMsg.GetPresenceSnapshot()
+		if snap == nil {
+			return nil, fmt.Errorf("presence update failed: no snapshot")
 		}
 		ps := presenceSnapshotFromPB(snap)
 		c.handlerMu.RLock()
@@ -2889,18 +3123,10 @@ func BuildSubscribeMessage(channels ...string) *clientpb.InboundMessage {
 
 // BuildUnsubscribeMessage builds an Unsubscribe message.
 func BuildUnsubscribeMessage(channels ...string) *clientpb.InboundMessage {
-	subs := make([]*clientpb.Subscription, len(channels))
-	for i, ch := range channels {
-		subs[i] = &clientpb.Subscription{
-			Channel:   ch,
-			Ephemeral: false,
-		}
-	}
-
 	return &clientpb.InboundMessage{
 		Envelope: &clientpb.InboundMessage_Unsubscribe{
 			Unsubscribe: &clientpb.Unsubscribe{
-				Subscriptions: subs,
+				Channels: channels,
 			},
 		},
 	}
@@ -2980,11 +3206,12 @@ func BuildSubscribeAckMessage(subscriptions []*clientpb.Subscription) *clientpb.
 	}
 }
 
-// BuildPublicationMessage builds a Publication message.
+// BuildPublicationMessage builds a Publication message (a MessageBatch
+// envelope).
 func BuildPublicationMessage(messages []*clientpb.Message) *clientpb.OutboundMessage {
 	return &clientpb.OutboundMessage{
 		Envelope: &clientpb.OutboundMessage_Publication{
-			Publication: &clientpb.Publication{
+			Publication: &clientpb.MessageBatch{
 				Messages: messages,
 			},
 		},
@@ -3002,8 +3229,7 @@ func BuildRPCReplyMessage(id string, msg *Message) *clientpb.OutboundMessage {
 		Id: id,
 		Envelope: &clientpb.OutboundMessage_RpcReply{
 			RpcReply: &clientpb.RpcReply{
-				RequestId: id,
-				Payload:   payload,
+				Payload: payload,
 			},
 		},
 	}

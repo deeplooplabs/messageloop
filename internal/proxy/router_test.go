@@ -429,3 +429,41 @@ func TestRouter_CloseClearsByName(t *testing.T) {
 	require.NoError(t, r.Close())
 	assert.Nil(t, r.ByName("named"))
 }
+
+// TestRouter_Match_HookMethodsAreIndependent pins the PRR-06 routing split:
+// the four lifecycle hooks resolve under their own $on_* method names, so a
+// route registered for the "subscribe" ACL method no longer receives
+// OnSubscribed notifications, while a broad "*" route still serves them (and
+// the empty-channel OnDisconnected lookup keeps working like the
+// $authenticate one).
+func TestRouter_Match_HookMethodsAreIndependent(t *testing.T) {
+	r := NewRouter()
+	aclProxy := &mockRPCProxy{name: "acl-proxy"}
+	wideProxy := &mockRPCProxy{name: "wide-proxy"}
+
+	// Phase one — only the ACL route: the shape config samples use for the
+	// subscribe ACL, channel-scoped and ACL-method-only.
+	require.NoError(t, r.Add(aclProxy, "chat.*", "subscribe"))
+
+	// A "subscribe"-routed proxy must NOT receive the OnSubscribed hook.
+	assert.Nil(t, r.Match("chat.room1", "$on_subscribed"),
+		"the subscribe ACL method must not receive lifecycle hooks (PRR-06)")
+	assert.NotNil(t, r.Match("chat.room1", "subscribe"),
+		"the subscribe method still routes the ACL check")
+
+	// Phase two — a broad catch-all route: must keep receiving hooks.
+	require.NoError(t, r.Add(wideProxy, "*", "*"))
+
+	// A "*" route still receives every hook method.
+	for _, method := range []string{"$on_subscribed", "$on_unsubscribed"} {
+		p := r.Match("chat.room1", method)
+		require.NotNil(t, p, "a wildcard route must keep receiving %s", method)
+		assert.Equal(t, "wide-proxy", p.Name())
+	}
+
+	// OnDisconnected resolves on the empty channel, like $authenticate does.
+	require.NoError(t, r.Add(aclProxy, "*", "$on_disconnected"))
+	p := r.Match("", "$on_disconnected")
+	require.NotNil(t, p, "channel \"*\" must match the empty channel for the disconnect hook")
+	assert.Equal(t, "acl-proxy", p.Name())
+}

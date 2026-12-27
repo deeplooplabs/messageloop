@@ -426,6 +426,160 @@ func TestRedisBroker_History_MiddleGapDetected(t *testing.T) {
 	require.False(t, page2.Gap, "a page with consecutive dense seqs is not a middle gap")
 }
 
+// --- PRR-07: exact paging metadata and the latest-N read mode ---
+
+// publishN publishes n binary publications to ch and returns their offsets.
+func publishN(t *testing.T, broker *redisBroker, ch string, n int) []uint64 {
+	t.Helper()
+	offsets := make([]uint64, 0, n)
+	for i := 0; i < n; i++ {
+		offset, err := broker.Publish(ch, &stream.Publication{Payload: []byte{byte('a' + i)}, Kind: stream.PayloadKindBinary})
+		require.NoError(t, err)
+		require.NotZero(t, offset)
+		offsets = append(offsets, offset)
+	}
+	return offsets
+}
+
+// TestRedisBroker_History_PagingMetadata verifies the PRR-07 §2.2 contract
+// against real Redis: the cursor is the last returned offset + 1, an empty
+// page echoes the requested offset, and HasMore is exact — including the
+// page that exactly covers the retained range (Truncated without HasMore).
+func TestRedisBroker_History_PagingMetadata(t *testing.T) {
+	redisCfg := requireCommandBusRedis(t)
+	broker := New(redisCfg).(*redisBroker)
+	t.Cleanup(func() { _ = broker.client.Close() })
+
+	ch := "history-paging"
+	offsets := publishN(t, broker, ch, 5)
+	o1, o2, o3, o4, o5 := offsets[0], offsets[1], offsets[2], offsets[3], offsets[4]
+
+	// Page 1 from the head: o1,o2 with cursor o2+1 and more newer entries.
+	page, err := broker.History(ch, 0, 2)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{o1, o2}, offsetsOf(page.Pubs()))
+	require.Equal(t, o2+1, page.NextSince, "next_since must be the last returned offset + 1")
+	require.True(t, page.HasMore)
+
+	// Continue from the cursor: o3,o4 then the tail entry.
+	page, err = broker.History(ch, o3, 2)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{o3, o4}, offsetsOf(page.Pubs()))
+	require.True(t, page.HasMore)
+	require.Equal(t, o4+1, page.NextSince)
+
+	page, err = broker.History(ch, o5, 2)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{o5}, offsetsOf(page.Pubs()))
+	require.False(t, page.HasMore, "the tail page has nothing newer")
+	require.Equal(t, o5+1, page.NextSince)
+
+	// A page that exactly covers the retained range: Truncated by the old
+	// heuristic but HasMore must stay false (no extra round trip may claim
+	// entries that do not exist).
+	page, err = broker.History(ch, 0, 5)
+	require.NoError(t, err)
+	require.Len(t, page.Pubs(), 5)
+	require.True(t, page.Truncated)
+	require.False(t, page.HasMore, "HasMore must be exact, not the len==limit heuristic")
+
+	// An empty page (offset past the tail) echoes the requested offset. The
+	// unverifiable positive cursor still reports EmptyExpired as before.
+	past := o5 + 12345
+	page, err = broker.History(ch, past, 2)
+	require.NoError(t, err)
+	require.Empty(t, page.Pubs())
+	require.False(t, page.HasMore)
+	require.Equal(t, past, page.NextSince, "an empty page must echo the requested offset")
+	require.True(t, page.Gap)
+	require.Equal(t, stream.HistoryGapEmptyExpired, page.GapReason)
+}
+
+func offsetsOf(pubs []*stream.Publication) []uint64 {
+	offsets := make([]uint64, 0, len(pubs))
+	for _, p := range pubs {
+		offsets = append(offsets, p.Offset)
+	}
+	return offsets
+}
+
+// TestRedisBroker_HistoryLatest_Boundaries covers the PRR-07 latest read
+// mode across the 0 / <N / ==N / >N retained-entry boundaries.
+func TestRedisBroker_HistoryLatest_Boundaries(t *testing.T) {
+	redisCfg := requireCommandBusRedis(t)
+	broker := New(redisCfg).(*redisBroker)
+	t.Cleanup(func() { _ = broker.client.Close() })
+
+	t.Run("empty", func(t *testing.T) {
+		page, err := broker.HistoryLatest("history-latest-empty", 3)
+		require.NoError(t, err)
+		require.Empty(t, page.Pubs())
+		require.False(t, page.HasMore)
+		require.False(t, page.Truncated)
+		require.Zero(t, page.NextSince, "latest mode never sets a forward cursor")
+	})
+
+	t.Run("fewer than limit", func(t *testing.T) {
+		ch := "history-latest-few"
+		offsets := publishN(t, broker, ch, 3)
+		page, err := broker.HistoryLatest(ch, 10)
+		require.NoError(t, err)
+		require.Equal(t, offsets, offsetsOf(page.Pubs()), "ascending order")
+		require.False(t, page.HasMore)
+		require.False(t, page.Truncated)
+		require.Equal(t, offsets[0], page.FirstRetained, "a whole-stream read knows the retained head")
+	})
+
+	t.Run("exactly limit", func(t *testing.T) {
+		ch := "history-latest-exact"
+		offsets := publishN(t, broker, ch, 4)
+		page, err := broker.HistoryLatest(ch, 4)
+		require.NoError(t, err)
+		require.Equal(t, offsets, offsetsOf(page.Pubs()))
+		require.False(t, page.HasMore, "a full-window read has nothing older")
+		require.True(t, page.Truncated)
+	})
+
+	t.Run("more than limit", func(t *testing.T) {
+		ch := "history-latest-more"
+		offsets := publishN(t, broker, ch, 6)
+		page, err := broker.HistoryLatest(ch, 2)
+		require.NoError(t, err)
+		require.Equal(t, offsets[4:], offsetsOf(page.Pubs()), "the newest window, ascending")
+		require.True(t, page.HasMore, "older retained entries exist")
+		require.Zero(t, page.FirstRetained, "the true retained head was not read")
+	})
+}
+
+// TestRedisBroker_HistoryLatest_MiddleGapDetected verifies that the latest
+// window reports middle gaps like the since read: XDEL one entry inside the
+// window and HistoryLatest must flag HistoryGapMiddle (PRR-07 §2.2: gap
+// metadata is reported truthfully in both modes).
+func TestRedisBroker_HistoryLatest_MiddleGapDetected(t *testing.T) {
+	redisCfg := requireCommandBusRedis(t)
+	broker := New(redisCfg).(*redisBroker)
+	t.Cleanup(func() { _ = broker.client.Close() })
+
+	ch := "history-latest-gap"
+	offsets := publishN(t, broker, ch, 3)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	msgs, err := broker.client.XRangeN(ctx, broker.opts.StreamPrefix+ch, "-", "+", 10).Result()
+	require.NoError(t, err)
+	require.Len(t, msgs, 3)
+	deleted, err := broker.client.XDel(ctx, broker.opts.StreamPrefix+ch, msgs[1].ID).Result()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), deleted)
+
+	page, err := broker.HistoryLatest(ch, 10)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{offsets[0], offsets[2]}, offsetsOf(page.Pubs()))
+	require.True(t, page.Gap, "the middle hole must surface in the latest window too")
+	require.Equal(t, stream.HistoryGapMiddle, page.GapReason)
+	require.False(t, page.HasMore, "nothing older than the page remains")
+}
+
 // TestRedisBroker_History_LegacyEntriesBreakChain verifies C4 §7.4: entries
 // without the dense seq field (written before C4) break the evidence chain —
 // a legacy entry sandwiched between sequenced entries, and an all-legacy
@@ -483,4 +637,73 @@ func TestRedisBroker_History_LegacyEntriesBreakChain(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, page.Pubs(), 2)
 	require.False(t, page.Gap, "an all-legacy page must not report a middle gap")
+}
+
+// TestRedisBroker_HistorySinceTime pins the PRR-11 since_time read mode over
+// the real Redis stream: the millisecond bound converts once into the offset
+// encoding (offsetAtTime) and the verdicts follow the evidence rules —
+//
+//   - a start earlier than the retained head replays from the head with a
+//     head-trimmed gap (nothing below the bound is retained: the suffix
+//     probe cannot clear the verdict);
+//   - a start inside the retained range replays the entries at or after it
+//     with no gap (a retained entry below the bound proves the retained
+//     region is a suffix starting below it);
+//   - a start after everything retained stays EmptyExpired (trimmed entries
+//     can never be ruled out from the offset evidence alone).
+func TestRedisBroker_HistorySinceTime(t *testing.T) {
+	redisCfg := requireCommandBusRedis(t)
+	broker := New(redisCfg).(*redisBroker)
+	t.Cleanup(func() { _ = broker.client.Close() })
+
+	assert.Equal(t, uint64(0), offsetAtTime(0))
+	assert.Equal(t, uint64(0), offsetAtTime(-5))
+	assert.Equal(t, uint64(1234)<<20, offsetAtTime(1234))
+
+	ch := "since-time"
+	// Distinct milliseconds, so time comparisons between entries are exact.
+	var times []int64
+	for i := 0; i < 4; i++ {
+		off, err := broker.Publish(ch, &stream.Publication{
+			Payload: []byte{byte('a' + i)},
+			Kind:    stream.PayloadKindBinary,
+		})
+		require.NoError(t, err)
+		require.NotZero(t, off)
+		time.Sleep(5 * time.Millisecond)
+	}
+	page, err := broker.History(ch, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, page.Publications, 4)
+	for _, pub := range page.Publications {
+		times = append(times, pub.Time)
+	}
+	for i := 1; i < len(times); i++ {
+		require.Greater(t, times[i], times[i-1], "fixture requires distinct entry milliseconds")
+	}
+
+	// Start earlier than the retained head: from the head, head-trimmed gap.
+	page, err = broker.HistorySinceTime(ch, times[0]-1000, 10)
+	require.NoError(t, err)
+	require.Len(t, page.Publications, 4)
+	assert.True(t, page.Gap, "the skipped region between the start and the head is unprovable")
+	assert.Equal(t, stream.HistoryGapHeadTrimmed, page.GapReason)
+
+	// Start inside the retained range (the third entry's millisecond): the
+	// entries at or after it replay, no gap — a retained entry below the
+	// bound proves the suffix starts below it.
+	page, err = broker.HistorySinceTime(ch, times[2], 10)
+	require.NoError(t, err)
+	require.Len(t, page.Publications, 2)
+	assert.False(t, page.Gap, "a retained entry below the bound rules out prefix trimming")
+	assert.Equal(t, stream.HistoryGapNone, page.GapReason)
+	assert.GreaterOrEqual(t, page.Publications[0].Time, times[2])
+
+	// Start after everything retained: provably? No — trimmed entries can
+	// never be ruled out, so the empty page keeps the EmptyExpired verdict.
+	page, err = broker.HistorySinceTime(ch, times[3]+60_000, 10)
+	require.NoError(t, err)
+	assert.Empty(t, page.Publications)
+	assert.True(t, page.Gap)
+	assert.Equal(t, stream.HistoryGapEmptyExpired, page.GapReason)
 }

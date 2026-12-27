@@ -1,7 +1,8 @@
 {
   "swagger": "2.0",
   "info": {
-    "title": "messageloop/client/v2/service.proto",
+    "title": "MessageLoop client protocol v2",
+    "description": "Envelopes for the bidirectional client stream: connect, subscribe,\npublish, RPC, survey, presence, heartbeat, and connection move guidance.\nA client session runs over the single MessageLoop streaming RPC.",
     "version": "version not set"
   },
   "tags": [
@@ -36,7 +37,12 @@
           "type": "boolean"
         },
         "idempotencyKey": {
-          "type": "string"
+          "type": "string",
+          "description": "Idempotent publishing key. Publications with the same (channel,\nidempotency_key) pair are deduplicated within a 2-minute window: only the\nfirst publication is delivered and stored, and the duplicate publish\nstill receives a normal PublishAck whose position carries the FIRST\npublication's position. An empty key never deduplicates. The key is at\nmost 128 bytes; a longer key is rejected with BAD_REQUEST. Server API\npublications do not participate in the dedup."
+        },
+        "excludeSelf": {
+          "type": "boolean",
+          "description": "Skip delivering this publication back to the publishing session. The\nmessage still enters history and still reaches every other subscriber of\nthe channel; the publishing session's delivered checkpoint advances past\nthe excluded offset, so a resume never replays it back. Server API\npublications have no publishing session and never self-exclude."
         }
       }
     },
@@ -55,43 +61,12 @@
     "clientv2Unsubscribe": {
       "type": "object",
       "properties": {
-        "subscriptions": {
+        "channels": {
           "type": "array",
           "items": {
-            "type": "object",
-            "$ref": "#/definitions/v2Subscription"
-          }
-        }
-      }
-    },
-    "messageloopclientv2PresenceInfo": {
-      "type": "object",
-      "properties": {
-        "sessionId": {
-          "type": "string"
-        },
-        "userId": {
-          "type": "string"
-        },
-        "clientId": {
-          "type": "string",
-          "title": "Connect.client_id（设备/端），不是 session"
-        },
-        "connectedAt": {
-          "type": "string",
-          "format": "int64"
-        }
-      }
-    },
-    "messageloopclientv2Publication": {
-      "type": "object",
-      "properties": {
-        "messages": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "$ref": "#/definitions/v2Message"
-          }
+            "type": "string"
+          },
+          "description": "Channels to unsubscribe from, exactly as subscribed (a wildcard pattern\nnames the pattern itself). A channel the session does not hold is\nreported as a per-channel top-level Error and never enters the\nUnsubscribeAck."
         }
       }
     },
@@ -114,7 +89,8 @@
           "type": "integer",
           "format": "int32"
         }
-      }
+      },
+      "description": "A survey question addressed to sessions on a channel. Each receiving\nsession answers with a SurveyReply carrying the same request_id; the\ninitiator collects the answers into a SurveyResult. timeout_ms bounds how\nlong the initiator waits."
     },
     "messageloopclientv2SurveyResult": {
       "type": "object",
@@ -136,7 +112,7 @@
           "$ref": "#/definitions/v2Error"
         }
       },
-      "title": "客户端 Survey 汇总。与 server.v2.SurveyResult 同名不同包。"
+      "description": "Aggregated answers of a client-initiated survey. Same message name as\nserver.v2.SurveyResult, but a different package."
     },
     "protobufAny": {
       "type": "object",
@@ -174,6 +150,22 @@
         }
       }
     },
+    "v2ClientInfo": {
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string"
+        },
+        "clientId": {
+          "type": "string",
+          "description": "Connect.client_id (device/endpoint)."
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "description": "The publisher identity of a Message (P1-26), filled by the server on the\npublish path. The publishing client cannot influence any of the fields."
+    },
     "v2Connect": {
       "type": "object",
       "properties": {
@@ -198,17 +190,11 @@
         },
         "sessionId": {
           "type": "string",
-          "title": "上次会话 ID，为空表示新连接"
-        },
-        "caps": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
+          "description": "Session ID of a previous connection, to resume that session; empty for a\nnew connection."
         },
         "cellId": {
           "type": "string",
-          "title": "resume 时回带被恢复会话的 Connected.cell_id；新连接不带（设计 §3.6 Cell）"
+          "description": "On resume, carries back the Connected.cell_id of the resumed session;\nabsent on new connections."
         }
       }
     },
@@ -224,25 +210,19 @@
             "type": "object",
             "$ref": "#/definitions/v2Subscription"
           },
-          "title": "必须带回 ephemeral"
+          "description": "The session's subscriptions, with the authoritative ephemeral flag of\neach stored subscription."
         },
         "resumed": {
           "type": "boolean",
-          "title": "是否成功恢复会话"
+          "description": "True when an existing session was resumed rather than a new one created."
         },
         "streamEpoch": {
           "type": "string",
-          "title": "broker 实例标识，用于防止重启后 offset 混淆"
-        },
-        "acceptedCaps": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
+          "description": "Identity of the current stream epoch; lets the client avoid mixing\noffsets recorded before a server restart."
         },
         "cellId": {
           "type": "string",
-          "title": "本会话归属 Cell 的标识，客户端 resume 时回带到 Connect.cell_id（设计 §3.6 Cell）"
+          "description": "Identifier of the cell hosting this session; the client carries it back\nin Connect.cell_id when resuming."
         }
       }
     },
@@ -251,7 +231,7 @@
       "properties": {
         "code": {
           "type": "string",
-          "description": "authentication/version:\n    AUTH_REQUIRED (auth_error), AUTH_ERROR (auth_error),\n    VERSION_UNSUPPORTED (version_error)\n  request/permission:\n    BAD_REQUEST (client_error for undecodable frames, request_error for\n    invalid requests), PERMISSION_DENIED (acl_error),\n    POLICY_DENIED (policy_error), PATTERN_NOT_ROUTABLE (request_error),\n    RATE_LIMITED (rate_limit)\n  proxy/RPC:\n    NO_PROXY (request_error), PROXY_ERROR (proxy_error),\n    RPC_TIMEOUT (timeout)\n  recovery:\n    RECOVER_FAILED (recover_error), RECOVER_SKIPPED (recover_error)\n  survey top-level:\n    SURVEY_DISABLED (policy_error),\n    SURVEY_TOO_MANY_SUBSCRIBERS (survey_error)\n  survey per-answer:\n    SURVEY_FAILED (survey_error),\n    SURVEY_ANSWER_TOO_LARGE (survey_error)\n  server/transport:\n    INTERNAL_ERROR (server_error), DISCONNECT_ERROR (transport_error)",
+          "description": "authentication/version:\n    AUTH_REQUIRED (auth_error), AUTH_ERROR (auth_error),\n    NAMESPACE_REQUIRED (auth_error: no namespace resolved at connect),\n    VERSION_UNSUPPORTED (version_error)\n  request/permission:\n    BAD_REQUEST (client_error for undecodable frames, request_error for\n    invalid requests), PERMISSION_DENIED (acl_error),\n    NAMESPACE_MISMATCH (acl_error: channel outside the session\n    namespace), POLICY_DENIED (policy_error: emitted only when a\n    presence query is denied by channel policy),\n    PATTERN_NOT_ROUTABLE (request_error),\n    RATE_LIMITED (rate_limit: publish rate exceeded, a survey already\n    in flight for the session, or survey rate exceeded)\n  proxy/RPC:\n    NO_PROXY (request_error), PROXY_ERROR (proxy_error),\n    RPC_TIMEOUT (timeout)\n  recovery:\n    RECOVER_FAILED (recover_error), RECOVER_SKIPPED (recover_error)\n  survey top-level:\n    SURVEY_DISABLED (policy_error),\n    SURVEY_TOO_MANY_SUBSCRIBERS (survey_error)\n  survey per-answer:\n    SURVEY_FAILED (survey_error),\n    SURVEY_ANSWER_TOO_LARGE (survey_error)\n  server/transport:\n    INTERNAL_ERROR (server_error), DISCONNECT_ERROR (transport_error)",
           "title": "Well-known string codes (not an enum). This is the single code table;\nthe Error Codes section of docs/protocol.md mirrors it and must stay in\nsync. Grouped:"
         },
         "type": {
@@ -278,7 +258,7 @@
           "$ref": "#/definitions/v2GapReason"
         }
       },
-      "title": "GapNotice：重连 catch-up 检出洞（C6）。position = 最后已知安全位置；\noffset 缺省 = 未知。它是通知：不进消息流，不与回放消息排序。"
+      "description": "Sent when reconnect catch-up detected a gap in the replayed range. It is a\nnotification only: it does not enter the message stream and is not ordered\nagainst replayed messages. position is the last known safe position; an\nunset position.offset means the offset is unknown."
     },
     "v2GapReason": {
       "type": "string",
@@ -292,14 +272,14 @@
         "GAP_REASON_REPLAY_TRUNCATED"
       ],
       "default": "GAP_REASON_UNSPECIFIED",
-      "description": "- GAP_REASON_MIDDLE: 页内/保留区中间缺条目：相邻条目稠密 seq 不连续（C4）。\n - GAP_REASON_REPLAY_TRUNCATED: 重连 catch-up 回放批被 limit 截断：stream 仍有更新条目未送达（C6）。\n历史里还在，客户端可 recover 补齐。",
-      "title": "恢复 / 历史读取时的缺口原因"
+      "description": "Why a gap was encountered during recovery or a history read.\n\n - GAP_REASON_MIDDLE: Entries are missing in the middle of a page or retention range:\nadjacent entries have non-consecutive dense sequence numbers.\n - GAP_REASON_REPLAY_TRUNCATED: The reconnect catch-up replay batch was truncated by a limit: the\nstream still has newer entries that were not delivered. They remain in\nhistory; the client can recover them."
     },
     "v2Message": {
       "type": "object",
       "properties": {
         "id": {
-          "type": "string"
+          "type": "string",
+          "description": "Message ID: `\u003cchannel\u003e-\u003coffset\u003e`. Transient publications, which have no\noffset, carry a generated per-event ID instead."
         },
         "channel": {
           "type": "string"
@@ -315,9 +295,31 @@
         },
         "replay": {
           "type": "boolean",
-          "title": "恢复流回放"
+          "description": "True when the message is part of a recovery replay."
+        },
+        "publishTime": {
+          "type": "string",
+          "format": "int64",
+          "description": "Original publish time, Unix epoch milliseconds, stamped by the server\nand persisted with history; replays carry the original time (unlike\nthe envelope time, which is the send time)."
+        },
+        "clientInfo": {
+          "$ref": "#/definitions/v2ClientInfo",
+          "description": "Server-stamped publisher identity. Client-published messages carry the\nauthenticated session's identity; Server API publications leave it\nempty. Never client-fillable."
         }
       }
+    },
+    "v2MessageBatch": {
+      "type": "object",
+      "properties": {
+        "messages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v2Message"
+          }
+        }
+      },
+      "description": "A batch of messages delivered on one channel. Delivered on the\n`publication` envelope of OutboundMessage; the message name is distinct\nfrom server.v2.Publication, which is a publish request."
     },
     "v2Metadata": {
       "type": "object",
@@ -329,17 +331,19 @@
           }
         }
       },
-      "title": "统一的元数据类型"
+      "description": "String-to-string metadata attached to messages."
     },
     "v2OutboundMessage": {
       "type": "object",
       "properties": {
         "id": {
-          "type": "string"
+          "type": "string",
+          "description": "Envelope ID: echoes the ID of the request it answers; server-generated\notherwise."
         },
         "time": {
           "type": "string",
-          "format": "uint64"
+          "format": "uint64",
+          "description": "Server-assigned timestamp, Unix epoch milliseconds."
         },
         "error": {
           "$ref": "#/definitions/v2Error"
@@ -357,7 +361,7 @@
           "$ref": "#/definitions/v2PublishAck"
         },
         "publication": {
-          "$ref": "#/definitions/messageloopclientv2Publication"
+          "$ref": "#/definitions/v2MessageBatch"
         },
         "recoverComplete": {
           "$ref": "#/definitions/v2RecoverComplete"
@@ -371,14 +375,12 @@
         "surveyRequest": {
           "$ref": "#/definitions/messageloopclientv2SurveyRequest"
         },
-        "surveyReply": {
-          "$ref": "#/definitions/v2SurveyReply"
-        },
         "surveyResult": {
           "$ref": "#/definitions/messageloopclientv2SurveyResult"
         },
-        "presence": {
-          "$ref": "#/definitions/v2PresenceSnapshot"
+        "presenceSnapshot": {
+          "$ref": "#/definitions/v2PresenceSnapshot",
+          "description": "Presence snapshot of one channel: pushed after Connected, after\nSubscribeAck, and as the answer to PresenceQuery."
         },
         "presenceEvent": {
           "$ref": "#/definitions/v2PresenceEvent"
@@ -394,37 +396,44 @@
         },
         "redirect": {
           "$ref": "#/definitions/v2Redirect",
-          "title": "排空 / 跨 Cell / 限流时的迁移指引，随后以 3515/3516 断连"
+          "description": "Connection move guidance on drain, cross-cell routing, or admission rejection; followed by a 3515/3516 disconnect."
         },
         "presenceBatch": {
           "$ref": "#/definitions/v2PresenceBatch",
-          "title": "presence 攒批合帧"
+          "description": "Batched presence join/leave/update events."
+        },
+        "subscribed": {
+          "$ref": "#/definitions/v2Subscribed",
+          "description": "Server-initiated subscription change notifications (PRR-11): sent when\nthe Server API adds or removes a subscription of this session, or when\na SubRefresh re-validation revokes one. Client-initiated subscribe and\nunsubscribe keep their own ack envelopes and never duplicate these."
+        },
+        "unsubscribed": {
+          "$ref": "#/definitions/v2Unsubscribed"
         }
       },
-      "title": "服务端 -\u003e 客户端"
+      "description": "A message sent from the server to the client."
     },
     "v2Payload": {
       "type": "object",
       "properties": {
         "contentType": {
           "type": "string",
-          "title": "数据内容类型 (e.g., \"application/json\", \"text/plain\", \"application/octet-stream\")"
+          "description": "Content type of the data, e.g. \"application/json\", \"text/plain\", \"application/octet-stream\"."
         },
         "json": {
           "type": "object",
-          "title": "JSON 对象，编码时可读"
+          "description": "Structured object data; readable in encoded form."
         },
         "binary": {
           "type": "string",
           "format": "byte",
-          "title": "二进制数据"
+          "description": "Binary data."
         },
         "text": {
           "type": "string",
-          "title": "文本数据"
+          "description": "Text data."
         }
       },
-      "title": "统一的数据载荷类型"
+      "description": "The data payload carried by messages."
     },
     "v2Ping": {
       "type": "object"
@@ -443,7 +452,18 @@
           "format": "uint64"
         }
       },
-      "title": "流内位置：epoch + 偏移。offset 缺省 = unset（无历史 / transient）；\n禁止用 0 表示 unset 或「从头」。"
+      "description": "Position in a stream: stream epoch plus offset. An unset offset means no\nposition (no history, or a transient publication); offset 0 must not be\nused to mean unset or \"from the beginning\"."
+    },
+    "v2PresenceAction": {
+      "type": "string",
+      "enum": [
+        "PRESENCE_ACTION_UNSPECIFIED",
+        "JOIN",
+        "LEAVE",
+        "UPDATE"
+      ],
+      "default": "PRESENCE_ACTION_UNSPECIFIED",
+      "description": "The action of one presence event. The values are unprefixed so the JSON\nwire renders exactly \"JOIN\"/\"LEAVE\"/\"UPDATE\" (spec §2's wire contract,\nprotojson emits the enum value name); the standard buf prefix rule is\nwaived deliberately.\n\n - PRESENCE_ACTION_UNSPECIFIED: buf:lint:ignore ENUM_VALUE_PREFIX\n - JOIN: buf:lint:ignore ENUM_VALUE_PREFIX\n - LEAVE: buf:lint:ignore ENUM_VALUE_PREFIX\n - UPDATE: A member's data changed; the session stays present (PRR-09).\nbuf:lint:ignore ENUM_VALUE_PREFIX"
     },
     "v2PresenceBatch": {
       "type": "object",
@@ -456,35 +476,64 @@
           }
         }
       },
-      "title": "PresenceBatch：同一频道攒批窗口内的 join/leave 合帧（设计 §3.4）。\n批内按事件 gen 序；事件本身仍是逐条 transient（gen、快照自愈语义不变），\n只是合帧。本 PR 不加发送点（S1M-22 落地）。"
+      "description": "Presence join/leave/update events of one channel merged within a batching\nwindow. Events in a batch are ordered by gen; each event remains a\ntransient publication, with the gen- and snapshot-based self-healing\nsemantics unchanged."
     },
     "v2PresenceEvent": {
       "type": "object",
       "properties": {
         "channel": {
           "type": "string",
-          "title": "始终是精确频道"
+          "description": "Always the exact channel."
         },
         "action": {
-          "type": "string",
-          "title": "\"join\" | \"leave\""
+          "$ref": "#/definitions/v2PresenceAction",
+          "description": "JOIN, LEAVE, or UPDATE."
         },
         "info": {
-          "$ref": "#/definitions/messageloopclientv2PresenceInfo"
+          "$ref": "#/definitions/v2PresenceInfo"
         },
         "gen": {
           "type": "string",
           "format": "uint64",
-          "title": "OccupancyGen"
+          "description": "Per-channel monotonic occupancy generation used to order events."
         }
-      }
+      },
+      "description": "A single presence join, leave, or update event on a channel. Every member\nstate change — join, leave, and data update — advances gen."
+    },
+    "v2PresenceInfo": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "userId": {
+          "type": "string"
+        },
+        "clientId": {
+          "type": "string",
+          "description": "The Connect.client_id (device or client kind), not the session."
+        },
+        "connectedAt": {
+          "type": "string",
+          "format": "int64",
+          "description": "Connection time, Unix epoch milliseconds."
+        },
+        "data": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Member-supplied custom state (PRR-09), set through presence_update.\nThe map is replaced wholesale on every update; empty = unset."
+        }
+      },
+      "description": "One member of a channel's presence: the session, its authenticated user,\nthe client that owns the session, the connect time, and the member's\nself-reported custom state. Shared by the client presence snapshot/event\nsurfaces and the Server API GetPresence."
     },
     "v2PresenceQuery": {
       "type": "object",
       "properties": {
         "channel": {
           "type": "string",
-          "title": "精确频道"
+          "description": "Exact channel name; wildcards are rejected."
         }
       }
     },
@@ -498,28 +547,48 @@
           "type": "array",
           "items": {
             "type": "object",
-            "$ref": "#/definitions/messageloopclientv2PresenceInfo"
-          }
+            "$ref": "#/definitions/v2PresenceInfo"
+          },
+          "description": "Member sessions, capped at the channel's snapshot limit."
         },
         "truncated": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "True when clients was capped by the limit."
         },
         "occupancy": {
           "type": "integer",
-          "format": "int32"
+          "format": "int32",
+          "description": "Total occupancy of the channel, including members cut off by the cap."
         }
-      }
+      },
+      "description": "Presence snapshot of one channel."
+    },
+    "v2PresenceUpdate": {
+      "type": "object",
+      "properties": {
+        "channel": {
+          "type": "string"
+        },
+        "data": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Replaces the session's member data wholesale; empty clears it."
+        }
+      },
+      "description": "A member data update (PRR-09): replaces the sending session's own\npresence data on one exact channel without leaving and rejoining. The\nchannel must be exact, inside the session's namespace, and tracked for\nthe session's presence (exact subscription, non-ephemeral, presence\nenabled); every rejection surfaces as a top-level error envelope with the\nchannel in Error.metadata and keeps the connection up."
     },
     "v2PublishAck": {
       "type": "object",
       "properties": {
         "id": {
           "type": "string",
-          "title": "消息 ID，便于追踪"
+          "description": "Echo of the request envelope ID, for correlation. This is not the\nmessage ID; message IDs are `\u003cchannel\u003e-\u003coffset\u003e` (see Message.id)."
         },
         "position": {
           "$ref": "#/definitions/v2Position",
-          "title": "transient / 无历史 → offset 缺省"
+          "description": "Position assigned to the published message; offset is unset for\ntransient publishes and for channels without history."
         }
       }
     },
@@ -530,22 +599,26 @@
           "type": "string"
         },
         "position": {
-          "$ref": "#/definitions/v2Position"
+          "$ref": "#/definitions/v2Position",
+          "description": "The recovery checkpoint the channel ended at."
         },
         "truncated": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "True when the replay was truncated by a limit."
         },
         "gap": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "True when the replay skipped over a gap."
         },
         "gapReason": {
           "$ref": "#/definitions/v2GapReason"
         },
         "error": {
           "$ref": "#/definitions/v2Error",
-          "title": "SKIPPED/FAILED 细节"
+          "description": "Failure or skip details; set when the outcome is FAILED or SKIPPED."
         }
-      }
+      },
+      "description": "Final report for one channel's recovery; exactly one is sent per\nrecover=true channel."
     },
     "v2RecoverState": {
       "type": "string",
@@ -553,28 +626,28 @@
         "RECOVER_STATE_UNSPECIFIED",
         "RECOVER_STATE_NONE",
         "RECOVER_STATE_PENDING",
-        "RECOVER_STATE_SKIPPED",
-        "RECOVER_STATE_FAILED"
+        "RECOVER_STATE_SKIPPED"
       ],
-      "default": "RECOVER_STATE_UNSPECIFIED"
+      "default": "RECOVER_STATE_UNSPECIFIED",
+      "description": " - RECOVER_STATE_NONE: No channel in the request asked for recovery.\n - RECOVER_STATE_PENDING: At least one channel is replaying history; RecoverComplete frames\nfollow.\n - RECOVER_STATE_SKIPPED: Recovery was skipped for at least one channel."
     },
     "v2Redirect": {
       "type": "object",
       "properties": {
         "endpoint": {
           "type": "string",
-          "title": "建议重连的传输地址"
+          "description": "Transport address to reconnect to. Empty for DRAIN and SERVER_BUSY\n(they steer reconnect timing, not destination); for WRONG_CELL it is\nthe owning cell's endpoint when configured, empty when the client\nshould retry its own entry point."
         },
         "retryAfterMs": {
           "type": "integer",
           "format": "int64",
-          "title": "重连前需等待的毫秒数"
+          "description": "Milliseconds to wait before reconnecting."
         },
         "reason": {
           "$ref": "#/definitions/v2RedirectReason"
         }
       },
-      "title": "Redirect：连接迁移指引，随后以断连码 3515/3516 关闭。发送次序固定：\n先发本信封，再发携带断连码的 Error 信封并关闭传输；客户端可重连，\n且必须遵循 retry_after_ms。本 PR 不加发送点（S1M-15/19 落地）。"
+      "description": "Connection move guidance. The server always sends this envelope first and\nthen closes the connection with the matching disconnect code (3515 or\n3516). The client may reconnect and must wait retry_after_ms first. The\nserver emits it in three cases: drain, cross-cell routing, and admission\nrejection."
     },
     "v2RedirectReason": {
       "type": "string",
@@ -585,15 +658,11 @@
         "REDIRECT_REASON_SERVER_BUSY"
       ],
       "default": "REDIRECT_REASON_UNSPECIFIED",
-      "description": "- REDIRECT_REASON_DRAIN: 节点排空（设计 §3.3；发送点 S1M-15/19）\n - REDIRECT_REASON_WRONG_CELL: 命名空间归属其他 Cell（设计 §3.6；发送点 S1M-15/19）\n - REDIRECT_REASON_SERVER_BUSY: 准入控制拒绝，对应断连码 3515",
-      "title": "RedirectReason：服务端要求客户端迁移连接的原因。"
+      "description": "Why the server asks the client to move its connection.\n\n - REDIRECT_REASON_DRAIN: The node is draining, e.g. for shutdown.\n - REDIRECT_REASON_WRONG_CELL: The session's namespace belongs to another cell.\n - REDIRECT_REASON_SERVER_BUSY: Admission control rejected the connect; followed by a 3515 disconnect."
     },
     "v2RpcReply": {
       "type": "object",
       "properties": {
-        "requestId": {
-          "type": "string"
-        },
         "payload": {
           "$ref": "#/definitions/v2Payload"
         },
@@ -625,16 +694,40 @@
     "v2SubRefresh": {
       "type": "object",
       "properties": {
-        "channels": {
+        "items": {
           "type": "array",
           "items": {
-            "type": "string"
-          }
+            "type": "object",
+            "$ref": "#/definitions/v2SubRefreshItem"
+          },
+          "description": "Per-channel refresh entries; only channels the session holds are\nre-checked against the proxy backend."
         }
       }
     },
     "v2SubRefreshAck": {
-      "type": "object"
+      "type": "object",
+      "properties": {
+        "revoked": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The channels this refresh revoked (proxy ACL denials only). Every other\nchannel keeps its subscription, including channels whose re-validation\nhit a backend failure (reported as a top-level PROXY_ERROR envelope\ninstead)."
+        }
+      }
+    },
+    "v2SubRefreshItem": {
+      "type": "object",
+      "properties": {
+        "channel": {
+          "type": "string",
+          "description": "Exact channel name; empty and wildcard names are rejected."
+        },
+        "token": {
+          "type": "string",
+          "description": "The channel's refreshed subscription token, re-checked by the\nauthorization backend; empty means the client has no token to carry and\nthe check runs without one."
+        }
+      }
     },
     "v2SubscribeAck": {
       "type": "object",
@@ -648,7 +741,7 @@
         },
         "recover": {
           "$ref": "#/definitions/v2RecoverState",
-          "title": "批量里任一频道 pending 则 PENDING"
+          "description": "Aggregate recovery outcome for the request: PENDING when any channel has\nrecovery pending."
         },
         "streamEpoch": {
           "type": "string"
@@ -659,13 +752,27 @@
             "type": "object",
             "$ref": "#/definitions/v2PresenceSnapshot"
           },
-          "title": "仅精确且非 ephemeral"
-        },
-        "error": {
-          "$ref": "#/definitions/v2Error",
-          "title": "仅 recover=FAILED 时"
+          "description": "Catch-up presence snapshots, only for exact channels that are tracked\nfor presence (never wildcard or ephemeral)."
         }
       }
+    },
+    "v2Subscribed": {
+      "type": "object",
+      "properties": {
+        "subscriptions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v2Subscription"
+          },
+          "description": "The subscriptions that were added."
+        },
+        "reason": {
+          "$ref": "#/definitions/v2SubscriptionReason",
+          "description": "Why the server added them."
+        }
+      },
+      "description": "Server-initiated subscription additions (PRR-11): one envelope per Server\nAPI Subscribe command, carrying the added subscriptions as the server sees\nthem (channel plus the stored flags; request-time replay hints are not\npart of the stored entry)."
     },
     "v2Subscription": {
       "type": "object",
@@ -681,17 +788,38 @@
         },
         "recover": {
           "type": "boolean",
-          "title": "是否需要恢复离线消息"
+          "description": "True when the client wants offline messages replayed."
         },
         "cursor": {
           "$ref": "#/definitions/v2Position",
-          "title": "恢复起点提示；unset 表示无提示"
+          "description": "Recovery start hint; unset means no hint."
         },
         "fresh": {
           "type": "boolean",
-          "title": "显式从头；禁止用 cursor.offset==0 表示从头"
+          "description": "Explicit request to start from the beginning of the stream; never\nexpress this as cursor.offset == 0."
+        },
+        "rewind": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Replay the newest N retained messages for a fresh subscription, then\ncontinue live. Ignored when a recovery position exists (cursor,\nserver-recorded offset or resume snapshot) and when fresh is set (fresh\nis the explicit from-the-start request and wins). Mutually exclusive\nwith since_time: setting both is a BAD_REQUEST rejection."
+        },
+        "sinceTime": {
+          "type": "string",
+          "format": "uint64",
+          "description": "Replay messages published at or after this Unix epoch millisecond\ntimestamp, then continue live. Same precedence rules as rewind: any\nrecovery position wins and fresh wins; mutually exclusive with rewind.\nA start earlier than the retained head replays from the head and is\nreported as a head-trimmed gap."
         }
-      }
+      },
+      "description": "One subscription entry, in a request or echoed in an ack."
+    },
+    "v2SubscriptionReason": {
+      "type": "string",
+      "enum": [
+        "SUBSCRIPTION_REASON_UNSPECIFIED",
+        "SUBSCRIPTION_REASON_SERVER_API",
+        "SUBSCRIPTION_REASON_ACL_REVOKED"
+      ],
+      "default": "SUBSCRIPTION_REASON_UNSPECIFIED",
+      "description": "Why the server changed a subscription on its own initiative (PRR-11).\n\n - SUBSCRIPTION_REASON_SERVER_API: The Server API's Subscribe / Unsubscribe RPC changed the subscription.\n - SUBSCRIPTION_REASON_ACL_REVOKED: A SubRefresh re-validation was rejected by the authorization backend and\nthe subscription was revoked."
     },
     "v2SurveyAnswer": {
       "type": "object",
@@ -708,7 +836,8 @@
         "error": {
           "$ref": "#/definitions/v2Error"
         }
-      }
+      },
+      "description": "One session's answer within a SurveyResult."
     },
     "v2SurveyReply": {
       "type": "object",
@@ -725,19 +854,37 @@
         "error": {
           "$ref": "#/definitions/v2Error"
         }
-      }
+      },
+      "description": "A session's answer to a SurveyRequest; request_id echoes the request\nbeing answered."
     },
     "v2UnsubscribeAck": {
       "type": "object",
       "properties": {
-        "subscriptions": {
+        "channels": {
           "type": "array",
           "items": {
-            "type": "object",
-            "$ref": "#/definitions/v2Subscription"
-          }
+            "type": "string"
+          },
+          "description": "The channels of the request that were successfully unsubscribed. A\nchannel that failed is reported as a top-level Error envelope with the\nchannel in Error.metadata instead."
         }
       }
+    },
+    "v2Unsubscribed": {
+      "type": "object",
+      "properties": {
+        "channels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The channels that were removed."
+        },
+        "reason": {
+          "$ref": "#/definitions/v2SubscriptionReason",
+          "description": "Why the server removed them."
+        }
+      },
+      "description": "Server-initiated subscription removals (PRR-11): one envelope per Server\nAPI Unsubscribe command or SubRefresh revocation, naming the channels that\nwere removed."
     }
   }
 }

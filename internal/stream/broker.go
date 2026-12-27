@@ -22,6 +22,12 @@ import (
 // authoritative ownership store. Such publishes fail closed.
 var ErrFencedPublishUnsupported = errors.New("broker does not support ownership fencing")
 
+// ErrIdempotentPublishUnsupported is returned when a publish carrying an
+// idempotency key reaches a broker without the IdempotentBroker capability.
+// The client contract (P0-2: same key publishes at most once inside the
+// window) must fail loudly instead of silently degrading to duplicates.
+var ErrIdempotentPublishUnsupported = errors.New("broker does not support idempotent publishing")
+
 // PayloadKind identifies the original Payload oneof variant of a publication.
 type PayloadKind int
 
@@ -33,6 +39,17 @@ const (
 	// PayloadKindJSON marks a JSON payload (Payload_Payload_Json on the wire).
 	PayloadKindJSON
 )
+
+// ClientInfo is the server-stamped publisher identity of a Publication
+// (PRR-10, P1-26). The publish path fills it from the authenticated
+// session's identity; server-side publications (Server API, presence
+// events) carry nil, and the client Message leaves client_info empty for
+// them. It is set once at publish time and is read-only afterwards.
+type ClientInfo struct {
+	UserID    string
+	ClientID  string
+	SessionID string
+}
 
 // Publication is a message published to a channel.
 // Offset is 0 when history is disabled for the channel.
@@ -51,6 +68,12 @@ type Publication struct {
 	Seq   uint64
 	Time  int64 // Unix milliseconds
 	Epoch string
+	// ClientInfo is the server-stamped publisher identity (PRR-10). Nil for
+	// server-side publications; the fan-out and replay assembly map it to
+	// the client Message.client_info. It travels with the publication through
+	// both brokers' storage and live paths, so replays keep the original
+	// identity alongside the original Time.
+	ClientInfo *ClientInfo
 	// HistorySize caps this publication's channel history ring/stream when
 	// the channel is first created. 0 = the broker global default. Only
 	// Publish uses it; PublishTransient never writes history.
@@ -59,6 +82,21 @@ type Publication struct {
 	// publication (Redis only; the memory broker ignores it and warns once
 	// per channel). 0 = the broker global default.
 	HistoryTTL time.Duration
+	// ExcludeSelf is the PRR-13 publish option (P2-13): the fan-out skips
+	// the publishing session's own subscriber entry while the message still
+	// enters history for everyone else, and the publishing session's
+	// delivered checkpoint advances past the offset. It is a delivery-time
+	// instruction keyed by ClientInfo.SessionID: it travels with the
+	// publication through the brokers (the Redis live envelope carries it;
+	// the publishing session only ever lives on the publishing node, so the
+	// flag is a no-op elsewhere). Server-side publications (nil ClientInfo)
+	// cannot self-exclude.
+	ExcludeSelf bool
+	// IdempotencyKey is the PRR-13 publish option (P0-2/D2-B), consumed by
+	// the broker's PublishIdempotent/PublishTransientIdempotent at publish
+	// time. It is never persisted and never serialized onto the wire by the
+	// brokers; empty means the publish is not deduplicated.
+	IdempotencyKey string
 }
 
 // PayloadProtoV2 rebuilds the shared.v2 Payload message from the
@@ -118,6 +156,41 @@ type FencedBroker interface {
 	PublishTransientFenced(ctx context.Context, ch string, pub *Publication, fence PublishFence) error
 }
 
+// IdempotentPublishWindow is how long a broker remembers an idempotency key
+// (PRR-13 §3.2, D2 option B: Ably and JetStream both use a 2-minute window).
+// The same (channel, key) pair published again inside the window is
+// deduplicated: nothing is published and the caller learns the first
+// publication's offset. After the window the key may be published again.
+const IdempotentPublishWindow = 2 * time.Minute
+
+// IdempotentBroker is the optional broker capability behind Publish's
+// idempotency_key (PRR-13, P0-2 / D2-B). The same (channel, key) pair inside
+// IdempotentPublishWindow publishes once: a duplicate is detected before any
+// side effect (no history entry, no live fan-out) and reported through the
+// duplicate result, with offset carrying the FIRST publication's offset so
+// the ack can echo it. The key is stored hashed; the raw key never reaches
+// storage. fence follows the FencedBroker rules: a non-nil fence makes the
+// implementation check session ownership atomically with the commit, and a
+// broker without an ownership store fails closed (ErrFencedPublishUnsupported)
+// — callers only pass a fence when the underlying broker is the cluster
+// backend. Publications without a key never reach this interface.
+//
+// Server-side publishes (PublishForAPI) never carry a key and therefore never
+// deduplicate.
+type IdempotentBroker interface {
+	// PublishIdempotent is Publish plus the (channel, key) dedup: on a
+	// duplicate it returns duplicate=true with the first publication's
+	// offset (0 when the windowed first publication was transient) and no
+	// side effect. On a fresh publish it returns the assigned offset and
+	// duplicate=false, exactly like Publish.
+	PublishIdempotent(ctx context.Context, ch string, pub *Publication, key string, fence *PublishFence) (offset uint64, duplicate bool, err error)
+
+	// PublishTransientIdempotent is PublishTransient plus the same dedup.
+	// Transient publications carry no offset, so the windowed entry stores
+	// none; a duplicate returns duplicate=true and nothing is published.
+	PublishTransientIdempotent(ctx context.Context, ch string, pub *Publication, key string, fence *PublishFence) (duplicate bool, err error)
+}
+
 // OccupancyHandler is invoked for live occupancy events. It must not be the
 // publication handler. Errors are logged; they never fail Join/Leave
 // (KD-K14).
@@ -173,13 +246,22 @@ const (
 	HistoryGapReplayTruncated
 )
 
-// HistoryPage is one page of channel history plus gap metadata.
+// HistoryPage is one page of channel history plus paging and gap metadata.
 type HistoryPage struct {
 	Publications  []*Publication
 	Truncated     bool // len(Publications) == limit && limit > 0
 	Gap           bool // GapReason != HistoryGapNone
 	GapReason     HistoryGapReason
 	FirstRetained uint64 // oldest retained offset; 0 = unknown / never published
+	// NextSince is the exact since-mode cursor for the next page: the last
+	// returned publication's offset + 1, or the requested offset when the
+	// page is empty (PRR-07 §2.2). Always 0 in latest mode.
+	NextSince uint64
+	// HasMore reports whether the retained region still holds entries beyond
+	// this page: newer than the page in since mode, older than the page's
+	// oldest entry in latest mode. Exact (no len==limit heuristic); computed
+	// without an extra storage round trip.
+	HasMore bool
 }
 
 // Pubs returns the page publications, nil for a nil page.
@@ -263,14 +345,29 @@ type Broker interface {
 	SetGapHandler(handler GapHandler)
 
 	// History returns a page of publications stored for ch with offset >=
-	// sinceOffset, plus gap metadata (see HistoryPage). limit <= 0 uses
-	// DefaultHistoryLimit as a safety cap. An empty page is not an error;
+	// sinceOffset, plus gap and paging metadata (see HistoryPage). limit <= 0
+	// uses DefaultHistoryLimit as a safety cap. An empty page is not an error;
 	// error is reserved for transport/storage failures. Gap detection must
 	// never report HistoryGapNone for an empty batch with sinceOffset > 0.
 	// A retained range whose dense per-channel seqs (Publication.Seq) are
 	// not consecutive reports HistoryGapMiddle (C4); entries without a dense
-	// seq (legacy) never trigger it.
+	// seq (legacy) never trigger it. HasMore is exact: the read looks one
+	// entry past the page instead of relying on len==limit. NextSince is the
+	// last returned offset + 1, or sinceOffset for an empty page.
 	History(ch string, sinceOffset uint64, limit int) (*HistoryPage, error)
+
+	// HistoryLatest returns the newest limit publications retained for ch,
+	// in ascending offset order (PRR-07: the "latest N" read mode behind the
+	// Server API GetHistory latest flag). limit <= 0 uses DefaultHistoryLimit.
+	// HasMore reports whether older retained entries exist beyond the page;
+	// NextSince is always 0 (latest mode has no forward cursor — callers keep
+	// reading forward by switching to History with the page's oldest offset).
+	// Middle gaps are reported like History; head trimming relative to the
+	// caller's expectation is unknowable without a caller-supplied offset and
+	// is conveyed by HasMore instead of a gap. An empty (or absent) retained
+	// history is a clean empty page, not a gap. error is reserved for
+	// transport/storage failures.
+	HistoryLatest(ch string, limit int) (*HistoryPage, error)
 
 	// Epoch returns the broker's current history generation identity (the
 	// StreamEpoch stamped into Positions and the BrokerEpoch recorded in
@@ -282,4 +379,15 @@ type Broker interface {
 	// first-class interface capability — brokers may not leave it to
 	// callers' type assertions.
 	Epoch() string
+
+	// HistorySinceTime returns a page of publications stored for ch whose
+	// publish time is at or after sinceTimeMs (Unix epoch milliseconds),
+	// in ascending offset order (PRR-11: the since_time replay start point
+	// behind Subscription.since_time). limit <= 0 uses DefaultHistoryLimit.
+	// Gap detection follows the History head rules translated to time: a
+	// start earlier than the retained head reports HistoryGapHeadTrimmed
+	// when the broker cannot prove the skipped region never existed; an
+	// empty result the broker can prove was never published is a clean
+	// empty page. HasMore/NextSince follow the History contract.
+	HistorySinceTime(ch string, sinceTimeMs int64, limit int) (*HistoryPage, error)
 }

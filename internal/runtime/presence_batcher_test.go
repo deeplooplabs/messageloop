@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	clientpb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2"
+	sharedv2 "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/shared/v2"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/deeplooplabs/messageloop/internal/config"
@@ -27,6 +28,9 @@ type presenceBatchRecorder struct {
 	events    []string   // "batch:g,g,..." / "one:g" in interleaved order
 	block     chan struct{}
 	unblocked sync.Once
+	// lastBatchEvents is the most recent flushed batch verbatim (PRR-09:
+	// the update-batching assertions read actions and data off it).
+	lastBatchEvents []presenceBatchEvent
 }
 
 func (r *presenceBatchRecorder) setBlock() {
@@ -53,6 +57,7 @@ func (r *presenceBatchRecorder) recordBatch(ch string, events []presenceBatchEve
 	defer r.mu.Unlock()
 	r.batches = append(r.batches, gens)
 	r.events = append(r.events, fmt.Sprintf("batch:%v", gens))
+	r.lastBatchEvents = append([]presenceBatchEvent(nil), events...)
 }
 
 func (r *presenceBatchRecorder) recordSingle(ch string, evt *clientpb.PresenceEvent, excludeSession string) {
@@ -107,9 +112,9 @@ func newPresenceBatcherHarness(t *testing.T, s config.PresenceBatchingSettings) 
 func pbevt(gen uint64, sid string) *clientpb.PresenceEvent {
 	return &clientpb.PresenceEvent{
 		Channel: "chat.room1",
-		Action:  "join",
+		Action:  PresenceActionJoin,
 		Gen:     gen,
-		Info:    &clientpb.PresenceInfo{SessionId: sid},
+		Info:    &sharedv2.PresenceInfo{SessionId: sid},
 	}
 }
 
@@ -222,6 +227,47 @@ func TestPresenceBatcher_GenOrderInBatch(t *testing.T) {
 	b.Close()
 	require.Len(t, rec.batchesSnapshot(), 1)
 	assert.Equal(t, []uint64{1, 2, 3}, rec.batchesSnapshot()[0], "the batch must be gen-ordered regardless of arrival order")
+}
+
+// TestPresenceBatcher_UpdateBatchesWithJoinAndLeave pins the PRR-09 batcher
+// face: an UPDATE occupancy event rides the same per-channel accumulator,
+// the same flush window and the same gen-ordered frame as join/leave —
+// batching only merges frames, so no action-specific handling exists.
+func TestPresenceBatcher_UpdateBatchesWithJoinAndLeave(t *testing.T) {
+	b, rec := newPresenceBatcherHarness(t, config.PresenceBatchingSettings{
+		MaxDelay: 20 * time.Millisecond, MaxEvents: 8, MaxBatchBytes: 64 * 1024, IdleReap: time.Second,
+	})
+	deliverPbevt(b, pbevt(1, "s-1"))
+	deliverPbevt(b, &clientpb.PresenceEvent{
+		Channel: "chat.room1",
+		Action:  PresenceActionUpdate,
+		Gen:     2,
+		Info:    &sharedv2.PresenceInfo{SessionId: "s-1", Data: map[string]string{"status": "typing"}},
+	})
+	deliverPbevt(b, &clientpb.PresenceEvent{
+		Channel: "chat.room1",
+		Action:  PresenceActionLeave,
+		Gen:     3,
+		Info:    &sharedv2.PresenceInfo{SessionId: "s-1"},
+	})
+	waitForPresenceBatch(t, rec, 1, time.Second)
+	batches := rec.batchesSnapshot()
+	require.Len(t, batches, 1, "all three actions ride one window")
+	assert.Equal(t, []uint64{1, 2, 3}, batches[0], "the mixed batch is gen-ordered")
+
+	// The buffered events keep their actions and the update's data.
+	rec.mu.Lock()
+	var actions []clientpb.PresenceAction
+	var data map[string]string
+	for _, e := range rec.lastBatchEvents {
+		actions = append(actions, e.evt.GetAction())
+		if e.evt.GetAction() == PresenceActionUpdate {
+			data = e.evt.GetInfo().GetData()
+		}
+	}
+	rec.mu.Unlock()
+	assert.Equal(t, []clientpb.PresenceAction{PresenceActionJoin, PresenceActionUpdate, PresenceActionLeave}, actions)
+	assert.Equal(t, map[string]string{"status": "typing"}, data, "the UPDATE event keeps its data through the batch")
 }
 
 // TestPresenceBatcher_BackpressureBlocks pins the memory contract: when the
@@ -464,7 +510,7 @@ func TestPresenceBatching_EndToEndBatchesJoins(t *testing.T) {
 	assert.Equal(t, clientB.SessionID(), events[0].GetInfo().GetSessionId())
 	assert.Equal(t, clientC.SessionID(), events[1].GetInfo().GetSessionId(), "the batch must be gen-ordered")
 	assert.Less(t, events[0].GetGen(), events[1].GetGen())
-	assert.Equal(t, "join", events[0].GetAction())
+	assert.Equal(t, PresenceActionJoin, events[0].GetAction())
 	assert.Zero(t, presenceEventFramesOf(t, transportA), "batched channels must not also emit per-event frames")
 
 	// Shared serialization: the two same-encoding full-batch recipients

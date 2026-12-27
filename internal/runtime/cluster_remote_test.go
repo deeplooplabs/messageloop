@@ -407,13 +407,15 @@ func TestNode_Survey_ClusterReturnsPartialFailures(t *testing.T) {
 	node := NewNode(nil)
 	node.SetCluster(runtime)
 
-	results, err := node.Survey(context.Background(), "chat.room", []byte("ping"), 200*time.Millisecond)
+	outcome, err := node.Survey(context.Background(), "chat.room", []byte("ping"), 200*time.Millisecond)
 	require.NoError(t, err)
-	require.Len(t, results, 1)
-	assert.Equal(t, "node-b", results[0].NodeID)
-	assert.Equal(t, "inc-b", results[0].IncarnationID)
-	require.Error(t, results[0].Error)
-	assert.Contains(t, results[0].Error.Error(), "CLUSTER_COMMAND_SEND_FAILED")
+	require.Len(t, outcome.Results, 1)
+	assert.Equal(t, "node-b", outcome.Results[0].NodeID)
+	assert.Equal(t, "inc-b", outcome.Results[0].IncarnationID)
+	require.Error(t, outcome.Results[0].Error)
+	assert.Contains(t, outcome.Results[0].Error.Error(), "CLUSTER_COMMAND_SEND_FAILED")
+	// PRR-07: the failed remote node contributes 0 to asked.
+	assert.Zero(t, outcome.Asked)
 }
 
 // TestNode_Survey_BroadcastFailureKeepsLocalResults pins the P0-1 fix's
@@ -458,12 +460,17 @@ func TestNode_Survey_BroadcastFailureKeepsLocalResults(t *testing.T) {
 
 	type surveyOutcome struct {
 		results []*SurveyResult
+		asked   int
 		err     error
 	}
 	done := make(chan surveyOutcome, 1)
 	go func() {
-		results, err := node.Survey(ctx, "survey.local", []byte("ping"), 500*time.Millisecond)
-		done <- surveyOutcome{results: results, err: err}
+		out, err := node.Survey(ctx, "survey.local", []byte("ping"), 500*time.Millisecond)
+		record := surveyOutcome{err: err}
+		if out != nil {
+			record.results, record.asked = out.Results, out.Asked
+		}
+		done <- record
 	}()
 
 	// Answer the local survey request when it lands on the transport.
@@ -495,6 +502,8 @@ func TestNode_Survey_BroadcastFailureKeepsLocalResults(t *testing.T) {
 	outcome := <-done
 	require.NoError(t, outcome.err, "a broadcast failure must not discard the collected local answers")
 	require.NotEmpty(t, outcome.results)
+	// PRR-07: with the broadcast dead, asked covers the local sends only.
+	require.Equal(t, 1, outcome.asked, "asked must count the local send even when the broadcast fails")
 	found := false
 	for _, r := range outcome.results {
 		if r.SessionID == client.SessionID() {

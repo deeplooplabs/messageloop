@@ -1,7 +1,8 @@
 {
   "swagger": "2.0",
   "info": {
-    "title": "messageloop/shared/v2/types.proto",
+    "title": "MessageLoop shared protocol types v2",
+    "description": "Types shared across the client, proxy, and server surfaces: stream\npositions, gap reasons, payloads, and metadata.",
     "version": "version not set"
   },
   "consumes": [

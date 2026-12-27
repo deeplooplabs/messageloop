@@ -15,6 +15,7 @@ import (
 	"github.com/deeplooplabs/messageloop/internal/survey"
 	"github.com/deeplooplabs/messageloop/internal/wire"
 	"github.com/deeplooplabs/messageloop/protocol"
+	clientpb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2"
 )
 
 // --- internal/protocol ---
@@ -114,9 +115,13 @@ type (
 	SyntheticLeaveReporter = occupancy.SyntheticLeaveReporter
 )
 
+// Presence action constants (PRR-09 / P1-2): the wire action is the
+// client-v2 PresenceAction enum, so every join/leave/update emit and every
+// test comparison uses these three values.
 const (
-	PresenceActionJoin  = occupancy.PresenceActionJoin
-	PresenceActionLeave = occupancy.PresenceActionLeave
+	PresenceActionJoin   = clientpb.PresenceAction_JOIN
+	PresenceActionLeave  = clientpb.PresenceAction_LEAVE
+	PresenceActionUpdate = clientpb.PresenceAction_UPDATE
 )
 
 var (

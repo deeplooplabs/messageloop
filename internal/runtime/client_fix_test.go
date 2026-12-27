@@ -209,7 +209,7 @@ func TestClientSession_HandleMessage_Connect_ACLDeniedSubscription(t *testing.T)
 
 	var presenceMsg clientpb.OutboundMessage
 	require.NoError(t, JSONMarshaler{}.Unmarshal(transport.getMessage(2), &presenceMsg))
-	presence := presenceMsg.GetPresence()
+	presence := presenceMsg.GetPresenceSnapshot()
 	require.NotNil(t, presence, "third message should be the presence snapshot for the allowed channel")
 	assert.Equal(t, "public.room", presence.GetChannel())
 }
@@ -1122,6 +1122,16 @@ func (f *fakeEpochHistoryBroker) History(ch string, sinceOffset uint64, limit in
 	return &HistoryPage{Publications: result}, nil
 }
 
+// HistoryLatest serves the newest limit publications in ascending order
+// (PRR-07 latest read mode).
+func (f *fakeEpochHistoryBroker) HistoryLatest(ch string, limit int) (*HistoryPage, error) {
+	start := 0
+	if limit > 0 && len(f.pubs) > limit {
+		start = len(f.pubs) - limit
+	}
+	return &HistoryPage{Publications: f.pubs[start:]}, nil
+}
+
 func TestClient_Connect_RecoveryFreshFromStart(t *testing.T) {
 	ctx := context.Background()
 	node := NewNode(nil)
@@ -1485,7 +1495,7 @@ func TestClient_EphemeralSubscription_NoPresenceOrEvents(t *testing.T) {
 		Id: "msg-3",
 		Envelope: &clientpb.InboundMessage_Unsubscribe{
 			Unsubscribe: &clientpb.Unsubscribe{
-				Subscriptions: []*clientpb.Subscription{{Channel: ch + "-2"}},
+				Channels: []string{ch + "-2"},
 			},
 		},
 	}
@@ -1539,7 +1549,7 @@ func TestClient_NonEphemeralSubscription_PresenceAndEvents(t *testing.T) {
 		Id: "msg-2",
 		Envelope: &clientpb.InboundMessage_Unsubscribe{
 			Unsubscribe: &clientpb.Unsubscribe{
-				Subscriptions: []*clientpb.Subscription{{Channel: ch}},
+				Channels: []string{ch},
 			},
 		},
 	}
@@ -1920,6 +1930,8 @@ func TestClient_ClientInfo_ConcurrentWithConnect(t *testing.T) {
 
 	client, _, err := NewClient(ctx, node, transport, JSONMarshaler{})
 	require.NoError(t, err)
+	serverID := client.SessionID()
+	require.NotEqual(t, "sess-1", serverID)
 
 	connectMsg := &clientpb.InboundMessage{
 		Id: "msg-1",
@@ -1942,9 +1954,12 @@ func TestClient_ClientInfo_ConcurrentWithConnect(t *testing.T) {
 	}()
 	wg.Wait()
 
+	// D17: the client-supplied session ID is never adopted — even a fresh
+	// connect under a completed authentication keeps the server-generated ID.
 	info := client.ClientInfo()
 	assert.Equal(t, "client-1", info.ClientID)
-	assert.Equal(t, "sess-1", info.SessionID)
+	assert.Equal(t, serverID, info.SessionID)
+	assert.NotEqual(t, "sess-1", info.SessionID)
 	assert.Equal(t, "user-1", info.UserID)
 }
 
@@ -1965,6 +1980,7 @@ func (b *failStartBroker) PublishOccupancy(string, OccupancyEvent) error     { r
 func (b *failStartBroker) SetOccupancyHandler(OccupancyHandler) error        { return nil }
 func (b *failStartBroker) SetGapHandler(GapHandler)                          {}
 func (b *failStartBroker) History(string, uint64, int) (*HistoryPage, error) { return nil, nil }
+func (b *failStartBroker) HistoryLatest(string, int) (*HistoryPage, error)   { return nil, nil }
 
 func TestNode_Run_BrokerStartFailureReturnsError(t *testing.T) {
 	node := NewNode(nil)
@@ -2261,10 +2277,18 @@ func TestClient_ConnectWithUnroutableSubscription_SoftFail(t *testing.T) {
 	require.True(t, client.HasSubscription("good.ch"))
 
 	require.NoError(t, (JSONMarshaler{}).Unmarshal(msgs[2], &out))
-	presence := out.GetPresence()
+	presence := out.GetPresenceSnapshot()
 	require.NotNil(t, presence, "third envelope must be the presence snapshot for the routable channel")
 	require.Equal(t, "good.ch", presence.GetChannel())
 }
 
 // Epoch satisfies the Broker interface epoch capability (no epoch concept).
 func (b *failStartBroker) Epoch() string { return "" }
+
+func (f *fakeEpochHistoryBroker) HistorySinceTime(ch string, sinceTimeMs int64, limit int) (*HistoryPage, error) {
+	return nil, nil
+}
+
+func (b *failStartBroker) HistorySinceTime(ch string, sinceTimeMs int64, limit int) (*HistoryPage, error) {
+	return nil, nil
+}

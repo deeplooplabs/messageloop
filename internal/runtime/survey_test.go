@@ -237,12 +237,17 @@ func TestNode_Survey_Basic(t *testing.T) {
 	// Start survey in a goroutine so we can process client responses
 	surveyPayload := []byte("survey request payload")
 	var surveyResults []*SurveyResult
+	var surveyAsked int
 	var surveyErr error
 	var surveyWg sync.WaitGroup
 	surveyWg.Add(1)
 	go func() {
 		defer surveyWg.Done()
-		surveyResults, surveyErr = node.Survey(ctx, "survey-channel-basic", surveyPayload, 5*time.Second)
+		outcome, err := node.Survey(ctx, "survey-channel-basic", surveyPayload, 5*time.Second)
+		if outcome != nil {
+			surveyResults, surveyAsked = outcome.Results, outcome.Asked
+		}
+		surveyErr = err
 	}()
 
 	require.Eventually(t, func() bool {
@@ -306,6 +311,10 @@ func TestNode_Survey_Basic(t *testing.T) {
 	// Results should include all clients
 	if len(surveyResults) != numClients {
 		t.Errorf("Expected %d results, got %d", numClients, len(surveyResults))
+	}
+	// PRR-07: every subscriber whose request went out counts as asked.
+	if surveyAsked != numClients {
+		t.Errorf("Expected asked %d, got %d", numClients, surveyAsked)
 	}
 }
 
@@ -371,12 +380,17 @@ func TestNode_Survey_AllClientsRespond(t *testing.T) {
 
 	// Start survey in goroutine to allow clients to respond
 	var surveyResults []*SurveyResult
+	var surveyAsked int
 	var surveyErr error
 	var surveyWg sync.WaitGroup
 	surveyWg.Add(1)
 	go func() {
 		defer surveyWg.Done()
-		surveyResults, surveyErr = node.Survey(ctx, "survey-channel-respond", surveyPayload, 2*time.Second)
+		outcome, err := node.Survey(ctx, "survey-channel-respond", surveyPayload, 2*time.Second)
+		if outcome != nil {
+			surveyResults, surveyAsked = outcome.Results, outcome.Asked
+		}
+		surveyErr = err
 	}()
 
 	require.Eventually(t, func() bool {
@@ -438,6 +452,9 @@ func TestNode_Survey_AllClientsRespond(t *testing.T) {
 	if len(surveyResults) != numClients {
 		t.Errorf("Expected %d results, got %d", numClients, len(surveyResults))
 	}
+	if surveyAsked != numClients {
+		t.Errorf("Expected asked %d, got %d", numClients, surveyAsked)
+	}
 
 	// Verify each client session is in the results
 	sessionIDs := make(map[string]bool)
@@ -457,14 +474,18 @@ func TestNode_Survey_NoSubscribers(t *testing.T) {
 	ctx := context.Background()
 
 	// Survey on a channel with no subscribers
-	results, err := node.Survey(ctx, "empty-channel", []byte("payload"), 5*time.Second)
+	outcome, err := node.Survey(ctx, "empty-channel", []byte("payload"), 5*time.Second)
 	if err != nil {
 		t.Fatalf("Survey() error = %v", err)
 	}
 
 	// Should return empty results, not error
-	if len(results) != 0 {
-		t.Errorf("Expected 0 results for empty channel, got %d", len(results))
+	if len(outcome.Results) != 0 {
+		t.Errorf("Expected 0 results for empty channel, got %d", len(outcome.Results))
+	}
+	// PRR-07: nobody received a request, asked stays 0.
+	if outcome.Asked != 0 {
+		t.Errorf("Expected asked 0 for empty channel, got %d", outcome.Asked)
 	}
 }
 
@@ -549,7 +570,11 @@ func TestNode_Survey_ConcurrentClients(t *testing.T) {
 	surveyWg.Add(1)
 	go func() {
 		defer surveyWg.Done()
-		surveyResults, surveyErr = node.Survey(ctx, "survey-channel-concurrent", surveyPayload, 5*time.Second)
+		outcome, err := node.Survey(ctx, "survey-channel-concurrent", surveyPayload, 5*time.Second)
+		if outcome != nil {
+			surveyResults = outcome.Results
+		}
+		surveyErr = err
 	}()
 
 	require.Eventually(t, func() bool {
@@ -671,7 +696,11 @@ func TestNode_Survey_ForgedResponseFromNonSubscriberDropped(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		results, surveyErr = node.Survey(ctx, "survey-forge-channel", []byte("ping"), 800*time.Millisecond)
+		outcome, err := node.Survey(ctx, "survey-forge-channel", []byte("ping"), 800*time.Millisecond)
+		if outcome != nil {
+			results = outcome.Results
+		}
+		surveyErr = err
 	}()
 
 	time.Sleep(200 * time.Millisecond)
@@ -847,14 +876,17 @@ func TestNode_Survey_BlockedWriteTimesOutInsteadOfHanging(t *testing.T) {
 	transport.setBlock(true)
 
 	start := time.Now()
-	results, err := node.Survey(ctx, "survey-blocked.ch", []byte("ping"), time.Second)
+	outcome, err := node.Survey(ctx, "survey-blocked.ch", []byte("ping"), time.Second)
 	elapsed := time.Since(start)
 
 	require.NoError(t, err)
 	require.Less(t, elapsed, 10*time.Second, "survey must return on send timeout, not hang")
-	require.Len(t, results, 1, "the blocked subscriber must yield one (error) result")
-	assert.Equal(t, client.SessionID(), results[0].SessionID)
-	assert.Error(t, results[0].Error, "send failure must be recorded in the response")
+	require.Len(t, outcome.Results, 1, "the blocked subscriber must yield one (error) result")
+	assert.Equal(t, client.SessionID(), outcome.Results[0].SessionID)
+	assert.Error(t, outcome.Results[0].Error, "send failure must be recorded in the response")
+	// PRR-07: a timed-out send means the session never received the request,
+	// so asked stays 0 even though an error result row exists.
+	assert.Zero(t, outcome.Asked, "a failed survey_request send must not count as asked")
 
 	// Unblock writes so the abandoned send goroutine can finish.
 	transport.setBlock(false)
@@ -1369,8 +1401,9 @@ func TestClientSurvey_AnswerTooLarge(t *testing.T) {
 	require.Nil(t, bAnswer.GetPayload(), "an oversized answer must carry no payload")
 }
 
-// TestClientSurvey_EchoGone: an inbound SurveyRequest never produces a
-// SurveyReply echo anymore.
+// TestClientSurvey_EchoGone: an inbound SurveyRequest is never answered with
+// an echo frame (the outbound SurveyReply envelope no longer exists on the
+// wire) and a disabled survey produces no SurveyResult either.
 func TestClientSurvey_EchoGone(t *testing.T) {
 	node := NewNode(nil)
 	require.NoError(t, node.Run(context.Background()))
@@ -1382,8 +1415,8 @@ func TestClientSurvey_EchoGone(t *testing.T) {
 	require.NotNil(t, waitForError(t, transportA, "SURVEY_DISABLED"))
 	time.Sleep(200 * time.Millisecond)
 	require.Zero(t, countOutbound(t, transportA, func(msg *clientpb.OutboundMessage) bool {
-		return msg.GetSurveyReply() != nil
-	}), "inbound SurveyRequest must no longer echo a SurveyReply")
+		return msg.GetSurveyResult() != nil
+	}), "a survey the server cannot run must not produce a SurveyResult")
 }
 
 // TestAuthorizer_SurveyGatePinning pins the survey gates through Decide:

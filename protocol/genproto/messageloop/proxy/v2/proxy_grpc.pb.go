@@ -4,7 +4,11 @@
 // - protoc             (unknown)
 // source: messageloop/proxy/v2/proxy.proto
 
-// buf:lint:ignore PACKAGE_DIRECTORY_MATCH
+// MessageLoop auth proxy contract v2
+//
+// RPCs that a pluggable proxy backend implements for the server:
+// authentication, subscribe and publish authorization, RPC forwarding,
+// lifecycle hooks, and Server API key verification.
 
 package proxyv2pb
 
@@ -36,20 +40,20 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type ProxyServiceClient interface {
-	// RPC 调用
+	// Forward a client RPC to the proxy backend.
 	RPC(ctx context.Context, in *RPCRequest, opts ...grpc.CallOption) (*RPCResponse, error)
-	// 认证
+	// Authenticate a connecting client.
 	Authenticate(ctx context.Context, in *AuthenticateRequest, opts ...grpc.CallOption) (*AuthenticateResponse, error)
-	// 订阅权限校验
+	// Check subscribe authorization.
 	SubscribeAcl(ctx context.Context, in *SubscribeAclRequest, opts ...grpc.CallOption) (*SubscribeAclResponse, error)
-	// 发布权限校验
+	// Check publish authorization.
 	PublishAcl(ctx context.Context, in *PublishAclRequest, opts ...grpc.CallOption) (*PublishAclResponse, error)
-	// 生命周期钩子
+	// Lifecycle hooks.
 	OnConnected(ctx context.Context, in *OnConnectedRequest, opts ...grpc.CallOption) (*OnConnectedResponse, error)
 	OnSubscribed(ctx context.Context, in *OnSubscribedRequest, opts ...grpc.CallOption) (*OnSubscribedResponse, error)
 	OnUnsubscribed(ctx context.Context, in *OnUnsubscribedRequest, opts ...grpc.CallOption) (*OnUnsubscribedResponse, error)
 	OnDisconnected(ctx context.Context, in *OnDisconnectedRequest, opts ...grpc.CallOption) (*OnDisconnectedResponse, error)
-	// Server API Key 校验（api_auth 指派的 proxy 后端实现）
+	// Verify a Server API key.
 	AuthenticateAPIKey(ctx context.Context, in *AuthenticateAPIKeyRequest, opts ...grpc.CallOption) (*AuthenticateAPIKeyResponse, error)
 }
 
@@ -155,20 +159,20 @@ func (c *proxyServiceClient) AuthenticateAPIKey(ctx context.Context, in *Authent
 // All implementations must embed UnimplementedProxyServiceServer
 // for forward compatibility.
 type ProxyServiceServer interface {
-	// RPC 调用
+	// Forward a client RPC to the proxy backend.
 	RPC(context.Context, *RPCRequest) (*RPCResponse, error)
-	// 认证
+	// Authenticate a connecting client.
 	Authenticate(context.Context, *AuthenticateRequest) (*AuthenticateResponse, error)
-	// 订阅权限校验
+	// Check subscribe authorization.
 	SubscribeAcl(context.Context, *SubscribeAclRequest) (*SubscribeAclResponse, error)
-	// 发布权限校验
+	// Check publish authorization.
 	PublishAcl(context.Context, *PublishAclRequest) (*PublishAclResponse, error)
-	// 生命周期钩子
+	// Lifecycle hooks.
 	OnConnected(context.Context, *OnConnectedRequest) (*OnConnectedResponse, error)
 	OnSubscribed(context.Context, *OnSubscribedRequest) (*OnSubscribedResponse, error)
 	OnUnsubscribed(context.Context, *OnUnsubscribedRequest) (*OnUnsubscribedResponse, error)
 	OnDisconnected(context.Context, *OnDisconnectedRequest) (*OnDisconnectedResponse, error)
-	// Server API Key 校验（api_auth 指派的 proxy 后端实现）
+	// Verify a Server API key.
 	AuthenticateAPIKey(context.Context, *AuthenticateAPIKeyRequest) (*AuthenticateAPIKeyResponse, error)
 	mustEmbedUnimplementedProxyServiceServer()
 }

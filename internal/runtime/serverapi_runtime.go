@@ -31,7 +31,7 @@ type ServerAPIRuntime interface {
 	UnsubscribeSession(ctx context.Context, p Principal, sessionID, channel string) (bool, error)
 
 	// Survey, presence, channels.
-	Survey(ctx context.Context, channel string, payload []byte, timeout time.Duration) ([]*SurveyResult, error)
+	Survey(ctx context.Context, channel string, payload []byte, timeout time.Duration) (*SurveyOutcome, error)
 	Presence(ctx context.Context, ch string) (map[string]*PresenceInfo, error)
 	PresenceSnapshotLimit(ch string) int
 	Channels(ctx context.Context) ([]ChannelInfo, error)
@@ -42,8 +42,9 @@ type ServerAPIRuntime interface {
 	Broker() Broker
 	StreamEpoch() string
 
-	// Server-side publication honoring add_history.
-	PublishForAPI(ch string, pub *Publication, addHistory bool) error
+	// Server-side publication honoring add_history. The offset is the
+	// history position the publication was logged under (0 = transient).
+	PublishForAPI(ch string, pub *Publication, addHistory bool) (uint64, error)
 }
 
 // *Node is the one production adapter of the ServerAPIRuntime seam.

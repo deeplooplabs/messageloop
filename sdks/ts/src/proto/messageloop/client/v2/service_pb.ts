@@ -2,11 +2,17 @@
 // @generated from file messageloop/client/v2/service.proto (package messageloop.client.v2, syntax proto3)
 /* eslint-disable */
 
+// MessageLoop client protocol v2
+//
+// Envelopes for the bidirectional client stream: connect, subscribe,
+// publish, RPC, survey, presence, heartbeat, and connection move guidance.
+// A client session runs over the single MessageLoop streaming RPC.
+
 import type { GenEnum, GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv2";
 import { enumDesc, fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv2";
 import type { Error } from "../../shared/v2/errors_pb";
 import { file_messageloop_shared_v2_errors } from "../../shared/v2/errors_pb";
-import type { GapReason, Metadata, Payload, Position } from "../../shared/v2/types_pb";
+import type { GapReason, Metadata, Payload, Position, PresenceInfo } from "../../shared/v2/types_pb";
 import { file_messageloop_shared_v2_types } from "../../shared/v2/types_pb";
 import type { Message as Message$1 } from "@bufbuild/protobuf";
 
@@ -14,23 +20,20 @@ import type { Message as Message$1 } from "@bufbuild/protobuf";
  * Describes the file messageloop/client/v2/service.proto.
  */
 export const file_messageloop_client_v2_service: GenFile = /*@__PURE__*/
-  fileDesc("CiNtZXNzYWdlbG9vcC9jbGllbnQvdjIvc2VydmljZS5wcm90bxIVbWVzc2FnZWxvb3AuY2xpZW50LnYyIpgFCg5JbmJvdW5kTWVzc2FnZRIKCgJpZBgBIAEoCRIMCgR0aW1lGAIgASgEEjEKB2Nvbm5lY3QYAyABKAsyHi5tZXNzYWdlbG9vcC5jbGllbnQudjIuQ29ubmVjdEgAEjUKCXN1YnNjcmliZRgEIAEoCzIgLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdWJzY3JpYmVIABI5Cgt1bnN1YnNjcmliZRgFIAEoCzIiLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5VbnN1YnNjcmliZUgAEjEKB3B1Ymxpc2gYBiABKAsyHi5tZXNzYWdlbG9vcC5jbGllbnQudjIuUHVibGlzaEgAEjgKC3JwY19yZXF1ZXN0GAcgASgLMiEubWVzc2FnZWxvb3AuY2xpZW50LnYyLlJwY1JlcXVlc3RIABI4CgtzdWJfcmVmcmVzaBgIIAEoCzIhLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdWJSZWZyZXNoSAASPgoOc3VydmV5X3JlcXVlc3QYCSABKAsyJC5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3VydmV5UmVxdWVzdEgAEjoKDHN1cnZleV9yZXBseRgKIAEoCzIiLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdXJ2ZXlSZXBseUgAEisKBHBpbmcYCyABKAsyGy5tZXNzYWdlbG9vcC5jbGllbnQudjIuUGluZ0gAEisKBHBvbmcYDCABKAsyGy5tZXNzYWdlbG9vcC5jbGllbnQudjIuUG9uZ0gAEj4KDnByZXNlbmNlX3F1ZXJ5GA0gASgLMiQubWVzc2FnZWxvb3AuY2xpZW50LnYyLlByZXNlbmNlUXVlcnlIAEIKCghlbnZlbG9wZSKLCQoPT3V0Ym91bmRNZXNzYWdlEgoKAmlkGAEgASgJEgwKBHRpbWUYAiABKAQSLQoFZXJyb3IYAyABKAsyHC5tZXNzYWdlbG9vcC5zaGFyZWQudjIuRXJyb3JIABI1Cgljb25uZWN0ZWQYBCABKAsyIC5tZXNzYWdlbG9vcC5jbGllbnQudjIuQ29ubmVjdGVkSAASPAoNc3Vic2NyaWJlX2FjaxgFIAEoCzIjLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdWJzY3JpYmVBY2tIABJACg91bnN1YnNjcmliZV9hY2sYBiABKAsyJS5tZXNzYWdlbG9vcC5jbGllbnQudjIuVW5zdWJzY3JpYmVBY2tIABI4CgtwdWJsaXNoX2FjaxgHIAEoCzIhLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5QdWJsaXNoQWNrSAASOQoLcHVibGljYXRpb24YCCABKAsyIi5tZXNzYWdlbG9vcC5jbGllbnQudjIuUHVibGljYXRpb25IABJCChByZWNvdmVyX2NvbXBsZXRlGAkgASgLMiYubWVzc2FnZWxvb3AuY2xpZW50LnYyLlJlY292ZXJDb21wbGV0ZUgAEjQKCXJwY19yZXBseRgKIAEoCzIfLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5ScGNSZXBseUgAEj8KD3N1Yl9yZWZyZXNoX2FjaxgLIAEoCzIkLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdWJSZWZyZXNoQWNrSAASPgoOc3VydmV5X3JlcXVlc3QYDCABKAsyJC5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3VydmV5UmVxdWVzdEgAEjoKDHN1cnZleV9yZXBseRgNIAEoCzIiLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdXJ2ZXlSZXBseUgAEjwKDXN1cnZleV9yZXN1bHQYDiABKAsyIy5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3VydmV5UmVzdWx0SAASOwoIcHJlc2VuY2UYDyABKAsyJy5tZXNzYWdlbG9vcC5jbGllbnQudjIuUHJlc2VuY2VTbmFwc2hvdEgAEj4KDnByZXNlbmNlX2V2ZW50GBAgASgLMiQubWVzc2FnZWxvb3AuY2xpZW50LnYyLlByZXNlbmNlRXZlbnRIABIrCgRwaW5nGBEgASgLMhsubWVzc2FnZWxvb3AuY2xpZW50LnYyLlBpbmdIABIrCgRwb25nGBIgASgLMhsubWVzc2FnZWxvb3AuY2xpZW50LnYyLlBvbmdIABI2CgpnYXBfbm90aWNlGBMgASgLMiAubWVzc2FnZWxvb3AuY2xpZW50LnYyLkdhcE5vdGljZUgAEjMKCHJlZGlyZWN0GBQgASgLMh8ubWVzc2FnZWxvb3AuY2xpZW50LnYyLlJlZGlyZWN0SAASPgoOcHJlc2VuY2VfYmF0Y2gYFSABKAsyJC5tZXNzYWdlbG9vcC5jbGllbnQudjIuUHJlc2VuY2VCYXRjaEgAQgoKCGVudmVsb3BlIsABCgdDb25uZWN0EhEKCWNsaWVudF9pZBgBIAEoCRITCgtjbGllbnRfdHlwZRgCIAEoCRINCgV0b2tlbhgDIAEoCRIPCgd2ZXJzaW9uGAQgASgJEjoKDXN1YnNjcmlwdGlvbnMYBSADKAsyIy5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3Vic2NyaXB0aW9uEhIKCnNlc3Npb25faWQYBiABKAkSDAoEY2FwcxgHIAMoCRIPCgdjZWxsX2lkGAggASgJIqoBCglDb25uZWN0ZWQSEgoKc2Vzc2lvbl9pZBgBIAEoCRI6Cg1zdWJzY3JpcHRpb25zGAIgAygLMiMubWVzc2FnZWxvb3AuY2xpZW50LnYyLlN1YnNjcmlwdGlvbhIPCgdyZXN1bWVkGAMgASgIEhQKDHN0cmVhbV9lcG9jaBgEIAEoCRIVCg1hY2NlcHRlZF9jYXBzGAUgAygJEg8KB2NlbGxfaWQYBiABKAkikgEKDFN1YnNjcmlwdGlvbhIPCgdjaGFubmVsGAEgASgJEhEKCWVwaGVtZXJhbBgCIAEoCBINCgV0b2tlbhgDIAEoCRIPCgdyZWNvdmVyGAQgASgIEi8KBmN1cnNvchgFIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5Qb3NpdGlvbhINCgVmcmVzaBgGIAEoCCJHCglTdWJzY3JpYmUSOgoNc3Vic2NyaXB0aW9ucxgBIAMoCzIjLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdWJzY3JpcHRpb24i/gEKDFN1YnNjcmliZUFjaxI6Cg1zdWJzY3JpcHRpb25zGAEgAygLMiMubWVzc2FnZWxvb3AuY2xpZW50LnYyLlN1YnNjcmlwdGlvbhI0CgdyZWNvdmVyGAIgASgOMiMubWVzc2FnZWxvb3AuY2xpZW50LnYyLlJlY292ZXJTdGF0ZRIUCgxzdHJlYW1fZXBvY2gYAyABKAkSOQoIcHJlc2VuY2UYBCADKAsyJy5tZXNzYWdlbG9vcC5jbGllbnQudjIuUHJlc2VuY2VTbmFwc2hvdBIrCgVlcnJvchgFIAEoCzIcLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5FcnJvciJJCgtVbnN1YnNjcmliZRI6Cg1zdWJzY3JpcHRpb25zGAEgAygLMiMubWVzc2FnZWxvb3AuY2xpZW50LnYyLlN1YnNjcmlwdGlvbiJMCg5VbnN1YnNjcmliZUFjaxI6Cg1zdWJzY3JpcHRpb25zGAEgAygLMiMubWVzc2FnZWxvb3AuY2xpZW50LnYyLlN1YnNjcmlwdGlvbiLYAQoPUmVjb3ZlckNvbXBsZXRlEg8KB2NoYW5uZWwYASABKAkSMQoIcG9zaXRpb24YAiABKAsyHy5tZXNzYWdlbG9vcC5zaGFyZWQudjIuUG9zaXRpb24SEQoJdHJ1bmNhdGVkGAMgASgIEgsKA2dhcBgEIAEoCBI0CgpnYXBfcmVhc29uGAUgASgOMiAubWVzc2FnZWxvb3Auc2hhcmVkLnYyLkdhcFJlYXNvbhIrCgVlcnJvchgGIAEoCzIcLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5FcnJvciKFAQoJR2FwTm90aWNlEg8KB2NoYW5uZWwYASABKAkSMQoIcG9zaXRpb24YAiABKAsyHy5tZXNzYWdlbG9vcC5zaGFyZWQudjIuUG9zaXRpb24SNAoKZ2FwX3JlYXNvbhgDIAEoDjIgLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5HYXBSZWFzb24iawoIUmVkaXJlY3QSEAoIZW5kcG9pbnQYASABKAkSFgoOcmV0cnlfYWZ0ZXJfbXMYAiABKA0SNQoGcmVhc29uGAMgASgOMiUubWVzc2FnZWxvb3AuY2xpZW50LnYyLlJlZGlyZWN0UmVhc29uIrkBCgdQdWJsaXNoEg8KB2NoYW5uZWwYASABKAkSLwoHcGF5bG9hZBgCIAEoCzIeLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5QYXlsb2FkEjEKCG1ldGFkYXRhGAMgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLk1ldGFkYXRhEg0KBXRva2VuGAQgASgJEhEKCXRyYW5zaWVudBgFIAEoCBIXCg9pZGVtcG90ZW5jeV9rZXkYBiABKAkiSwoKUHVibGlzaEFjaxIKCgJpZBgBIAEoCRIxCghwb3NpdGlvbhgCIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5Qb3NpdGlvbiLNAQoHTWVzc2FnZRIKCgJpZBgBIAEoCRIPCgdjaGFubmVsGAIgASgJEjEKCHBvc2l0aW9uGAMgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBvc2l0aW9uEi8KB3BheWxvYWQYBCABKAsyHi5tZXNzYWdlbG9vcC5zaGFyZWQudjIuUGF5bG9hZBIxCghtZXRhZGF0YRgFIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5NZXRhZGF0YRIOCgZyZXBsYXkYBiABKAgiPwoLUHVibGljYXRpb24SMAoIbWVzc2FnZXMYASADKAsyHi5tZXNzYWdlbG9vcC5jbGllbnQudjIuTWVzc2FnZSKRAQoKUnBjUmVxdWVzdBIPCgdjaGFubmVsGAEgASgJEg4KBm1ldGhvZBgCIAEoCRIvCgdwYXlsb2FkGAMgASgLMh4ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBheWxvYWQSMQoIbWV0YWRhdGEYBCABKAsyHy5tZXNzYWdlbG9vcC5zaGFyZWQudjIuTWV0YWRhdGEirwEKCFJwY1JlcGx5EhIKCnJlcXVlc3RfaWQYASABKAkSLwoHcGF5bG9hZBgCIAEoCzIeLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5QYXlsb2FkEjEKCG1ldGFkYXRhGAMgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLk1ldGFkYXRhEisKBWVycm9yGAQgASgLMhwubWVzc2FnZWxvb3Auc2hhcmVkLnYyLkVycm9yIh4KClN1YlJlZnJlc2gSEAoIY2hhbm5lbHMYASADKAkiDwoNU3ViUmVmcmVzaEFjayKsAQoNU3VydmV5UmVxdWVzdBISCgpyZXF1ZXN0X2lkGAEgASgJEi8KB3BheWxvYWQYAiABKAsyHi5tZXNzYWdlbG9vcC5zaGFyZWQudjIuUGF5bG9hZBIxCghtZXRhZGF0YRgDIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5NZXRhZGF0YRIPCgdjaGFubmVsGAQgASgJEhIKCnRpbWVvdXRfbXMYBSABKAUisgEKC1N1cnZleVJlcGx5EhIKCnJlcXVlc3RfaWQYASABKAkSLwoHcGF5bG9hZBgCIAEoCzIeLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5QYXlsb2FkEjEKCG1ldGFkYXRhGAMgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLk1ldGFkYXRhEisKBWVycm9yGAQgASgLMhwubWVzc2FnZWxvb3Auc2hhcmVkLnYyLkVycm9yIpYBCgxTdXJ2ZXlSZXN1bHQSEgoKcmVxdWVzdF9pZBgBIAEoCRIPCgdjaGFubmVsGAIgASgJEjQKB2Fuc3dlcnMYAyADKAsyIy5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3VydmV5QW5zd2VyEisKBWVycm9yGAQgASgLMhwubWVzc2FnZWxvb3Auc2hhcmVkLnYyLkVycm9yIrMBCgxTdXJ2ZXlBbnN3ZXISEgoKc2Vzc2lvbl9pZBgBIAEoCRIvCgdwYXlsb2FkGAIgASgLMh4ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBheWxvYWQSMQoIbWV0YWRhdGEYAyABKAsyHy5tZXNzYWdlbG9vcC5zaGFyZWQudjIuTWV0YWRhdGESKwoFZXJyb3IYBCABKAsyHC5tZXNzYWdlbG9vcC5zaGFyZWQudjIuRXJyb3IiIAoNUHJlc2VuY2VRdWVyeRIPCgdjaGFubmVsGAEgASgJIlwKDFByZXNlbmNlSW5mbxISCgpzZXNzaW9uX2lkGAEgASgJEg8KB3VzZXJfaWQYAiABKAkSEQoJY2xpZW50X2lkGAMgASgJEhQKDGNvbm5lY3RlZF9hdBgEIAEoAyJ/ChBQcmVzZW5jZVNuYXBzaG90Eg8KB2NoYW5uZWwYASABKAkSNAoHY2xpZW50cxgCIAMoCzIjLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5QcmVzZW5jZUluZm8SEQoJdHJ1bmNhdGVkGAMgASgIEhEKCW9jY3VwYW5jeRgEIAEoBSJwCg1QcmVzZW5jZUV2ZW50Eg8KB2NoYW5uZWwYASABKAkSDgoGYWN0aW9uGAIgASgJEjEKBGluZm8YAyABKAsyIy5tZXNzYWdlbG9vcC5jbGllbnQudjIuUHJlc2VuY2VJbmZvEgsKA2dlbhgEIAEoBCJFCg1QcmVzZW5jZUJhdGNoEjQKBmV2ZW50cxgBIAMoCzIkLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5QcmVzZW5jZUV2ZW50IgYKBFBpbmciBgoEUG9uZyqVAQoMUmVjb3ZlclN0YXRlEh0KGVJFQ09WRVJfU1RBVEVfVU5TUEVDSUZJRUQQABIWChJSRUNPVkVSX1NUQVRFX05PTkUQARIZChVSRUNPVkVSX1NUQVRFX1BFTkRJTkcQAhIZChVSRUNPVkVSX1NUQVRFX1NLSVBQRUQQAxIYChRSRUNPVkVSX1NUQVRFX0ZBSUxFRBAEKo0BCg5SZWRpcmVjdFJlYXNvbhIfChtSRURJUkVDVF9SRUFTT05fVU5TUEVDSUZJRUQQABIZChVSRURJUkVDVF9SRUFTT05fRFJBSU4QARIeChpSRURJUkVDVF9SRUFTT05fV1JPTkdfQ0VMTBACEh8KG1JFRElSRUNUX1JFQVNPTl9TRVJWRVJfQlVTWRADMnYKEk1lc3NhZ2VMb29wU2VydmljZRJgCgtNZXNzYWdlTG9vcBIlLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5JbmJvdW5kTWVzc2FnZRomLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5PdXRib3VuZE1lc3NhZ2UoATABQlZaVGdpdGh1Yi5jb20vZGVlcGxvb3BsYWJzL21lc3NhZ2Vsb29wL3Byb3RvY29sL2dlbnByb3RvL21lc3NhZ2Vsb29wL2NsaWVudC92MjtjbGllbnR2MmIGcHJvdG8z", [file_messageloop_shared_v2_errors, file_messageloop_shared_v2_types]);
+  fileDesc("CiNtZXNzYWdlbG9vcC9jbGllbnQvdjIvc2VydmljZS5wcm90bxIVbWVzc2FnZWxvb3AuY2xpZW50LnYyItgFCg5JbmJvdW5kTWVzc2FnZRIKCgJpZBgBIAEoCRIxCgdjb25uZWN0GAMgASgLMh4ubWVzc2FnZWxvb3AuY2xpZW50LnYyLkNvbm5lY3RIABI1CglzdWJzY3JpYmUYBCABKAsyIC5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3Vic2NyaWJlSAASOQoLdW5zdWJzY3JpYmUYBSABKAsyIi5tZXNzYWdlbG9vcC5jbGllbnQudjIuVW5zdWJzY3JpYmVIABIxCgdwdWJsaXNoGAYgASgLMh4ubWVzc2FnZWxvb3AuY2xpZW50LnYyLlB1Ymxpc2hIABI4CgtycGNfcmVxdWVzdBgHIAEoCzIhLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5ScGNSZXF1ZXN0SAASOAoLc3ViX3JlZnJlc2gYCCABKAsyIS5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3ViUmVmcmVzaEgAEj4KDnN1cnZleV9yZXF1ZXN0GAkgASgLMiQubWVzc2FnZWxvb3AuY2xpZW50LnYyLlN1cnZleVJlcXVlc3RIABI6CgxzdXJ2ZXlfcmVwbHkYCiABKAsyIi5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3VydmV5UmVwbHlIABIrCgRwaW5nGAsgASgLMhsubWVzc2FnZWxvb3AuY2xpZW50LnYyLlBpbmdIABIrCgRwb25nGAwgASgLMhsubWVzc2FnZWxvb3AuY2xpZW50LnYyLlBvbmdIABI+Cg5wcmVzZW5jZV9xdWVyeRgNIAEoCzIkLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5QcmVzZW5jZVF1ZXJ5SAASQAoPcHJlc2VuY2VfdXBkYXRlGA4gASgLMiUubWVzc2FnZWxvb3AuY2xpZW50LnYyLlByZXNlbmNlVXBkYXRlSABCCgoIZW52ZWxvcGVKBAgCEANSBHRpbWUi7QkKD091dGJvdW5kTWVzc2FnZRIKCgJpZBgBIAEoCRIMCgR0aW1lGAIgASgEEi0KBWVycm9yGAMgASgLMhwubWVzc2FnZWxvb3Auc2hhcmVkLnYyLkVycm9ySAASNQoJY29ubmVjdGVkGAQgASgLMiAubWVzc2FnZWxvb3AuY2xpZW50LnYyLkNvbm5lY3RlZEgAEjwKDXN1YnNjcmliZV9hY2sYBSABKAsyIy5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3Vic2NyaWJlQWNrSAASQAoPdW5zdWJzY3JpYmVfYWNrGAYgASgLMiUubWVzc2FnZWxvb3AuY2xpZW50LnYyLlVuc3Vic2NyaWJlQWNrSAASOAoLcHVibGlzaF9hY2sYByABKAsyIS5tZXNzYWdlbG9vcC5jbGllbnQudjIuUHVibGlzaEFja0gAEjoKC3B1YmxpY2F0aW9uGAggASgLMiMubWVzc2FnZWxvb3AuY2xpZW50LnYyLk1lc3NhZ2VCYXRjaEgAEkIKEHJlY292ZXJfY29tcGxldGUYCSABKAsyJi5tZXNzYWdlbG9vcC5jbGllbnQudjIuUmVjb3ZlckNvbXBsZXRlSAASNAoJcnBjX3JlcGx5GAogASgLMh8ubWVzc2FnZWxvb3AuY2xpZW50LnYyLlJwY1JlcGx5SAASPwoPc3ViX3JlZnJlc2hfYWNrGAsgASgLMiQubWVzc2FnZWxvb3AuY2xpZW50LnYyLlN1YlJlZnJlc2hBY2tIABI+Cg5zdXJ2ZXlfcmVxdWVzdBgMIAEoCzIkLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdXJ2ZXlSZXF1ZXN0SAASPAoNc3VydmV5X3Jlc3VsdBgOIAEoCzIjLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdXJ2ZXlSZXN1bHRIABJEChFwcmVzZW5jZV9zbmFwc2hvdBgPIAEoCzInLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5QcmVzZW5jZVNuYXBzaG90SAASPgoOcHJlc2VuY2VfZXZlbnQYECABKAsyJC5tZXNzYWdlbG9vcC5jbGllbnQudjIuUHJlc2VuY2VFdmVudEgAEisKBHBpbmcYESABKAsyGy5tZXNzYWdlbG9vcC5jbGllbnQudjIuUGluZ0gAEisKBHBvbmcYEiABKAsyGy5tZXNzYWdlbG9vcC5jbGllbnQudjIuUG9uZ0gAEjYKCmdhcF9ub3RpY2UYEyABKAsyIC5tZXNzYWdlbG9vcC5jbGllbnQudjIuR2FwTm90aWNlSAASMwoIcmVkaXJlY3QYFCABKAsyHy5tZXNzYWdlbG9vcC5jbGllbnQudjIuUmVkaXJlY3RIABI+Cg5wcmVzZW5jZV9iYXRjaBgVIAEoCzIkLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5QcmVzZW5jZUJhdGNoSAASNwoKc3Vic2NyaWJlZBgWIAEoCzIhLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdWJzY3JpYmVkSAASOwoMdW5zdWJzY3JpYmVkGBcgASgLMiMubWVzc2FnZWxvb3AuY2xpZW50LnYyLlVuc3Vic2NyaWJlZEgAQgoKCGVudmVsb3BlSgQIDRAOUgxzdXJ2ZXlfcmVwbHlSCHByZXNlbmNlIr4BCgdDb25uZWN0EhEKCWNsaWVudF9pZBgBIAEoCRITCgtjbGllbnRfdHlwZRgCIAEoCRINCgV0b2tlbhgDIAEoCRIPCgd2ZXJzaW9uGAQgASgJEjoKDXN1YnNjcmlwdGlvbnMYBSADKAsyIy5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3Vic2NyaXB0aW9uEhIKCnNlc3Npb25faWQYBiABKAkSDwoHY2VsbF9pZBgIIAEoCUoECAcQCFIEY2FwcyKoAQoJQ29ubmVjdGVkEhIKCnNlc3Npb25faWQYASABKAkSOgoNc3Vic2NyaXB0aW9ucxgCIAMoCzIjLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdWJzY3JpcHRpb24SDwoHcmVzdW1lZBgDIAEoCBIUCgxzdHJlYW1fZXBvY2gYBCABKAkSDwoHY2VsbF9pZBgGIAEoCUoECAUQBlINYWNjZXB0ZWRfY2FwcyK2AQoMU3Vic2NyaXB0aW9uEg8KB2NoYW5uZWwYASABKAkSEQoJZXBoZW1lcmFsGAIgASgIEg0KBXRva2VuGAMgASgJEg8KB3JlY292ZXIYBCABKAgSLwoGY3Vyc29yGAUgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBvc2l0aW9uEg0KBWZyZXNoGAYgASgIEg4KBnJld2luZBgHIAEoDRISCgpzaW5jZV90aW1lGAggASgEIkcKCVN1YnNjcmliZRI6Cg1zdWJzY3JpcHRpb25zGAEgAygLMiMubWVzc2FnZWxvb3AuY2xpZW50LnYyLlN1YnNjcmlwdGlvbiLeAQoMU3Vic2NyaWJlQWNrEjoKDXN1YnNjcmlwdGlvbnMYASADKAsyIy5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3Vic2NyaXB0aW9uEjQKB3JlY292ZXIYAiABKA4yIy5tZXNzYWdlbG9vcC5jbGllbnQudjIuUmVjb3ZlclN0YXRlEhQKDHN0cmVhbV9lcG9jaBgDIAEoCRI5CghwcmVzZW5jZRgEIAMoCzInLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5QcmVzZW5jZVNuYXBzaG90SgQIBRAGUgVlcnJvciIuCgtVbnN1YnNjcmliZRIQCghjaGFubmVscxgBIAMoCVINc3Vic2NyaXB0aW9ucyIxCg5VbnN1YnNjcmliZUFjaxIQCghjaGFubmVscxgBIAMoCVINc3Vic2NyaXB0aW9ucyKDAQoKU3Vic2NyaWJlZBI6Cg1zdWJzY3JpcHRpb25zGAEgAygLMiMubWVzc2FnZWxvb3AuY2xpZW50LnYyLlN1YnNjcmlwdGlvbhI5CgZyZWFzb24YAiABKA4yKS5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3Vic2NyaXB0aW9uUmVhc29uIlsKDFVuc3Vic2NyaWJlZBIQCghjaGFubmVscxgBIAMoCRI5CgZyZWFzb24YAiABKA4yKS5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3Vic2NyaXB0aW9uUmVhc29uItgBCg9SZWNvdmVyQ29tcGxldGUSDwoHY2hhbm5lbBgBIAEoCRIxCghwb3NpdGlvbhgCIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5Qb3NpdGlvbhIRCgl0cnVuY2F0ZWQYAyABKAgSCwoDZ2FwGAQgASgIEjQKCmdhcF9yZWFzb24YBSABKA4yIC5tZXNzYWdlbG9vcC5zaGFyZWQudjIuR2FwUmVhc29uEisKBWVycm9yGAYgASgLMhwubWVzc2FnZWxvb3Auc2hhcmVkLnYyLkVycm9yIoUBCglHYXBOb3RpY2USDwoHY2hhbm5lbBgBIAEoCRIxCghwb3NpdGlvbhgCIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5Qb3NpdGlvbhI0CgpnYXBfcmVhc29uGAMgASgOMiAubWVzc2FnZWxvb3Auc2hhcmVkLnYyLkdhcFJlYXNvbiJrCghSZWRpcmVjdBIQCghlbmRwb2ludBgBIAEoCRIWCg5yZXRyeV9hZnRlcl9tcxgCIAEoDRI1CgZyZWFzb24YAyABKA4yJS5tZXNzYWdlbG9vcC5jbGllbnQudjIuUmVkaXJlY3RSZWFzb24izwEKB1B1Ymxpc2gSDwoHY2hhbm5lbBgBIAEoCRIvCgdwYXlsb2FkGAIgASgLMh4ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBheWxvYWQSMQoIbWV0YWRhdGEYAyABKAsyHy5tZXNzYWdlbG9vcC5zaGFyZWQudjIuTWV0YWRhdGESDQoFdG9rZW4YBCABKAkSEQoJdHJhbnNpZW50GAUgASgIEhcKD2lkZW1wb3RlbmN5X2tleRgGIAEoCRIUCgxleGNsdWRlX3NlbGYYByABKAgiSwoKUHVibGlzaEFjaxIKCgJpZBgBIAEoCRIxCghwb3NpdGlvbhgCIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5Qb3NpdGlvbiKbAgoHTWVzc2FnZRIKCgJpZBgBIAEoCRIPCgdjaGFubmVsGAIgASgJEjEKCHBvc2l0aW9uGAMgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBvc2l0aW9uEi8KB3BheWxvYWQYBCABKAsyHi5tZXNzYWdlbG9vcC5zaGFyZWQudjIuUGF5bG9hZBIxCghtZXRhZGF0YRgFIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5NZXRhZGF0YRIOCgZyZXBsYXkYBiABKAgSFAoMcHVibGlzaF90aW1lGAcgASgDEjYKC2NsaWVudF9pbmZvGAggASgLMiEubWVzc2FnZWxvb3AuY2xpZW50LnYyLkNsaWVudEluZm8iRAoKQ2xpZW50SW5mbxIPCgd1c2VyX2lkGAEgASgJEhEKCWNsaWVudF9pZBgCIAEoCRISCgpzZXNzaW9uX2lkGAMgASgJIkAKDE1lc3NhZ2VCYXRjaBIwCghtZXNzYWdlcxgBIAMoCzIeLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5NZXNzYWdlIpEBCgpScGNSZXF1ZXN0Eg8KB2NoYW5uZWwYASABKAkSDgoGbWV0aG9kGAIgASgJEi8KB3BheWxvYWQYAyABKAsyHi5tZXNzYWdlbG9vcC5zaGFyZWQudjIuUGF5bG9hZBIxCghtZXRhZGF0YRgEIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5NZXRhZGF0YSKtAQoIUnBjUmVwbHkSLwoHcGF5bG9hZBgCIAEoCzIeLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5QYXlsb2FkEjEKCG1ldGFkYXRhGAMgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLk1ldGFkYXRhEisKBWVycm9yGAQgASgLMhwubWVzc2FnZWxvb3Auc2hhcmVkLnYyLkVycm9ySgQIARACUgpyZXF1ZXN0X2lkIkwKClN1YlJlZnJlc2gSNAoFaXRlbXMYASADKAsyJS5tZXNzYWdlbG9vcC5jbGllbnQudjIuU3ViUmVmcmVzaEl0ZW1SCGNoYW5uZWxzIjAKDlN1YlJlZnJlc2hJdGVtEg8KB2NoYW5uZWwYASABKAkSDQoFdG9rZW4YAiABKAkiIAoNU3ViUmVmcmVzaEFjaxIPCgdyZXZva2VkGAEgAygJIqwBCg1TdXJ2ZXlSZXF1ZXN0EhIKCnJlcXVlc3RfaWQYASABKAkSLwoHcGF5bG9hZBgCIAEoCzIeLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5QYXlsb2FkEjEKCG1ldGFkYXRhGAMgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLk1ldGFkYXRhEg8KB2NoYW5uZWwYBCABKAkSEgoKdGltZW91dF9tcxgFIAEoBSKyAQoLU3VydmV5UmVwbHkSEgoKcmVxdWVzdF9pZBgBIAEoCRIvCgdwYXlsb2FkGAIgASgLMh4ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLlBheWxvYWQSMQoIbWV0YWRhdGEYAyABKAsyHy5tZXNzYWdlbG9vcC5zaGFyZWQudjIuTWV0YWRhdGESKwoFZXJyb3IYBCABKAsyHC5tZXNzYWdlbG9vcC5zaGFyZWQudjIuRXJyb3IilgEKDFN1cnZleVJlc3VsdBISCgpyZXF1ZXN0X2lkGAEgASgJEg8KB2NoYW5uZWwYAiABKAkSNAoHYW5zd2VycxgDIAMoCzIjLm1lc3NhZ2Vsb29wLmNsaWVudC52Mi5TdXJ2ZXlBbnN3ZXISKwoFZXJyb3IYBCABKAsyHC5tZXNzYWdlbG9vcC5zaGFyZWQudjIuRXJyb3IiswEKDFN1cnZleUFuc3dlchISCgpzZXNzaW9uX2lkGAEgASgJEi8KB3BheWxvYWQYAiABKAsyHi5tZXNzYWdlbG9vcC5zaGFyZWQudjIuUGF5bG9hZBIxCghtZXRhZGF0YRgDIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5NZXRhZGF0YRIrCgVlcnJvchgEIAEoCzIcLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5FcnJvciIgCg1QcmVzZW5jZVF1ZXJ5Eg8KB2NoYW5uZWwYASABKAkifwoQUHJlc2VuY2VTbmFwc2hvdBIPCgdjaGFubmVsGAEgASgJEjQKB2NsaWVudHMYAiADKAsyIy5tZXNzYWdlbG9vcC5zaGFyZWQudjIuUHJlc2VuY2VJbmZvEhEKCXRydW5jYXRlZBgDIAEoCBIRCglvY2N1cGFuY3kYBCABKAUilwEKDVByZXNlbmNlRXZlbnQSDwoHY2hhbm5lbBgBIAEoCRI1CgZhY3Rpb24YAiABKA4yJS5tZXNzYWdlbG9vcC5jbGllbnQudjIuUHJlc2VuY2VBY3Rpb24SMQoEaW5mbxgDIAEoCzIjLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5QcmVzZW5jZUluZm8SCwoDZ2VuGAQgASgEIo0BCg5QcmVzZW5jZVVwZGF0ZRIPCgdjaGFubmVsGAEgASgJEj0KBGRhdGEYAiADKAsyLy5tZXNzYWdlbG9vcC5jbGllbnQudjIuUHJlc2VuY2VVcGRhdGUuRGF0YUVudHJ5GisKCURhdGFFbnRyeRILCgNrZXkYASABKAkSDQoFdmFsdWUYAiABKAk6AjgBIkUKDVByZXNlbmNlQmF0Y2gSNAoGZXZlbnRzGAEgAygLMiQubWVzc2FnZWxvb3AuY2xpZW50LnYyLlByZXNlbmNlRXZlbnQiBgoEUGluZyIGCgRQb25nKpcBCgxSZWNvdmVyU3RhdGUSHQoZUkVDT1ZFUl9TVEFURV9VTlNQRUNJRklFRBAAEhYKElJFQ09WRVJfU1RBVEVfTk9ORRABEhkKFVJFQ09WRVJfU1RBVEVfUEVORElORxACEhkKFVJFQ09WRVJfU1RBVEVfU0tJUFBFRBADIgQIBBAEKhRSRUNPVkVSX1NUQVRFX0ZBSUxFRCqCAQoSU3Vic2NyaXB0aW9uUmVhc29uEiMKH1NVQlNDUklQVElPTl9SRUFTT05fVU5TUEVDSUZJRUQQABIiCh5TVUJTQ1JJUFRJT05fUkVBU09OX1NFUlZFUl9BUEkQARIjCh9TVUJTQ1JJUFRJT05fUkVBU09OX0FDTF9SRVZPS0VEEAIqjQEKDlJlZGlyZWN0UmVhc29uEh8KG1JFRElSRUNUX1JFQVNPTl9VTlNQRUNJRklFRBAAEhkKFVJFRElSRUNUX1JFQVNPTl9EUkFJThABEh4KGlJFRElSRUNUX1JFQVNPTl9XUk9OR19DRUxMEAISHwobUkVESVJFQ1RfUkVBU09OX1NFUlZFUl9CVVNZEAMqUgoOUHJlc2VuY2VBY3Rpb24SHwobUFJFU0VOQ0VfQUNUSU9OX1VOU1BFQ0lGSUVEEAASCAoESk9JThABEgkKBUxFQVZFEAISCgoGVVBEQVRFEAMydgoSTWVzc2FnZUxvb3BTZXJ2aWNlEmAKC01lc3NhZ2VMb29wEiUubWVzc2FnZWxvb3AuY2xpZW50LnYyLkluYm91bmRNZXNzYWdlGiYubWVzc2FnZWxvb3AuY2xpZW50LnYyLk91dGJvdW5kTWVzc2FnZSgBMAFCVlpUZ2l0aHViLmNvbS9kZWVwbG9vcGxhYnMvbWVzc2FnZWxvb3AvcHJvdG9jb2wvZ2VucHJvdG8vbWVzc2FnZWxvb3AvY2xpZW50L3YyO2NsaWVudHYyYgZwcm90bzM", [file_messageloop_shared_v2_errors, file_messageloop_shared_v2_types]);
 
 /**
- * 客户端 -> 服务端
+ * A message sent from the client to the server.
  *
  * @generated from message messageloop.client.v2.InboundMessage
  */
 export type InboundMessage = Message$1<"messageloop.client.v2.InboundMessage"> & {
   /**
+   * Client-assigned envelope ID. Reply envelopes echo it for correlation.
+   *
    * @generated from field: string id = 1;
    */
   id: string;
-
-  /**
-   * @generated from field: uint64 time = 2;
-   */
-  time: bigint;
 
   /**
    * @generated from oneof messageloop.client.v2.InboundMessage.envelope
@@ -101,6 +104,12 @@ export type InboundMessage = Message$1<"messageloop.client.v2.InboundMessage"> &
      */
     value: PresenceQuery;
     case: "presenceQuery";
+  } | {
+    /**
+     * @generated from field: messageloop.client.v2.PresenceUpdate presence_update = 14;
+     */
+    value: PresenceUpdate;
+    case: "presenceUpdate";
   } | { case: undefined; value?: undefined };
 };
 
@@ -112,17 +121,22 @@ export const InboundMessageSchema: GenMessage<InboundMessage> = /*@__PURE__*/
   messageDesc(file_messageloop_client_v2_service, 0);
 
 /**
- * 服务端 -> 客户端
+ * A message sent from the server to the client.
  *
  * @generated from message messageloop.client.v2.OutboundMessage
  */
 export type OutboundMessage = Message$1<"messageloop.client.v2.OutboundMessage"> & {
   /**
+   * Envelope ID: echoes the ID of the request it answers; server-generated
+   * otherwise.
+   *
    * @generated from field: string id = 1;
    */
   id: string;
 
   /**
+   * Server-assigned timestamp, Unix epoch milliseconds.
+   *
    * @generated from field: uint64 time = 2;
    */
   time: bigint;
@@ -162,9 +176,9 @@ export type OutboundMessage = Message$1<"messageloop.client.v2.OutboundMessage">
     case: "publishAck";
   } | {
     /**
-     * @generated from field: messageloop.client.v2.Publication publication = 8;
+     * @generated from field: messageloop.client.v2.MessageBatch publication = 8;
      */
-    value: Publication;
+    value: MessageBatch;
     case: "publication";
   } | {
     /**
@@ -192,22 +206,19 @@ export type OutboundMessage = Message$1<"messageloop.client.v2.OutboundMessage">
     case: "surveyRequest";
   } | {
     /**
-     * @generated from field: messageloop.client.v2.SurveyReply survey_reply = 13;
-     */
-    value: SurveyReply;
-    case: "surveyReply";
-  } | {
-    /**
      * @generated from field: messageloop.client.v2.SurveyResult survey_result = 14;
      */
     value: SurveyResult;
     case: "surveyResult";
   } | {
     /**
-     * @generated from field: messageloop.client.v2.PresenceSnapshot presence = 15;
+     * Presence snapshot of one channel: pushed after Connected, after
+     * SubscribeAck, and as the answer to PresenceQuery.
+     *
+     * @generated from field: messageloop.client.v2.PresenceSnapshot presence_snapshot = 15;
      */
     value: PresenceSnapshot;
-    case: "presence";
+    case: "presenceSnapshot";
   } | {
     /**
      * @generated from field: messageloop.client.v2.PresenceEvent presence_event = 16;
@@ -234,7 +245,7 @@ export type OutboundMessage = Message$1<"messageloop.client.v2.OutboundMessage">
     case: "gapNotice";
   } | {
     /**
-     * 排空 / 跨 Cell / 限流时的迁移指引，随后以 3515/3516 断连
+     * Connection move guidance on drain, cross-cell routing, or admission rejection; followed by a 3515/3516 disconnect.
      *
      * @generated from field: messageloop.client.v2.Redirect redirect = 20;
      */
@@ -242,12 +253,29 @@ export type OutboundMessage = Message$1<"messageloop.client.v2.OutboundMessage">
     case: "redirect";
   } | {
     /**
-     * presence 攒批合帧
+     * Batched presence join/leave/update events.
      *
      * @generated from field: messageloop.client.v2.PresenceBatch presence_batch = 21;
      */
     value: PresenceBatch;
     case: "presenceBatch";
+  } | {
+    /**
+     * Server-initiated subscription change notifications (PRR-11): sent when
+     * the Server API adds or removes a subscription of this session, or when
+     * a SubRefresh re-validation revokes one. Client-initiated subscribe and
+     * unsubscribe keep their own ack envelopes and never duplicate these.
+     *
+     * @generated from field: messageloop.client.v2.Subscribed subscribed = 22;
+     */
+    value: Subscribed;
+    case: "subscribed";
+  } | {
+    /**
+     * @generated from field: messageloop.client.v2.Unsubscribed unsubscribed = 23;
+     */
+    value: Unsubscribed;
+    case: "unsubscribed";
   } | { case: undefined; value?: undefined };
 };
 
@@ -288,19 +316,16 @@ export type Connect = Message$1<"messageloop.client.v2.Connect"> & {
   subscriptions: Subscription[];
 
   /**
-   * 上次会话 ID，为空表示新连接
+   * Session ID of a previous connection, to resume that session; empty for a
+   * new connection.
    *
    * @generated from field: string session_id = 6;
    */
   sessionId: string;
 
   /**
-   * @generated from field: repeated string caps = 7;
-   */
-  caps: string[];
-
-  /**
-   * resume 时回带被恢复会话的 Connected.cell_id；新连接不带（设计 §3.6 Cell）
+   * On resume, carries back the Connected.cell_id of the resumed session;
+   * absent on new connections.
    *
    * @generated from field: string cell_id = 8;
    */
@@ -324,33 +349,31 @@ export type Connected = Message$1<"messageloop.client.v2.Connected"> & {
   sessionId: string;
 
   /**
-   * 必须带回 ephemeral
+   * The session's subscriptions, with the authoritative ephemeral flag of
+   * each stored subscription.
    *
    * @generated from field: repeated messageloop.client.v2.Subscription subscriptions = 2;
    */
   subscriptions: Subscription[];
 
   /**
-   * 是否成功恢复会话
+   * True when an existing session was resumed rather than a new one created.
    *
    * @generated from field: bool resumed = 3;
    */
   resumed: boolean;
 
   /**
-   * broker 实例标识，用于防止重启后 offset 混淆
+   * Identity of the current stream epoch; lets the client avoid mixing
+   * offsets recorded before a server restart.
    *
    * @generated from field: string stream_epoch = 4;
    */
   streamEpoch: string;
 
   /**
-   * @generated from field: repeated string accepted_caps = 5;
-   */
-  acceptedCaps: string[];
-
-  /**
-   * 本会话归属 Cell 的标识，客户端 resume 时回带到 Connect.cell_id（设计 §3.6 Cell）
+   * Identifier of the cell hosting this session; the client carries it back
+   * in Connect.cell_id when resuming.
    *
    * @generated from field: string cell_id = 6;
    */
@@ -365,6 +388,8 @@ export const ConnectedSchema: GenMessage<Connected> = /*@__PURE__*/
   messageDesc(file_messageloop_client_v2_service, 3);
 
 /**
+ * One subscription entry, in a request or echoed in an ack.
+ *
  * @generated from message messageloop.client.v2.Subscription
  */
 export type Subscription = Message$1<"messageloop.client.v2.Subscription"> & {
@@ -384,25 +409,48 @@ export type Subscription = Message$1<"messageloop.client.v2.Subscription"> & {
   token: string;
 
   /**
-   * 是否需要恢复离线消息
+   * True when the client wants offline messages replayed.
    *
    * @generated from field: bool recover = 4;
    */
   recover: boolean;
 
   /**
-   * 恢复起点提示；unset 表示无提示
+   * Recovery start hint; unset means no hint.
    *
    * @generated from field: messageloop.shared.v2.Position cursor = 5;
    */
   cursor?: Position;
 
   /**
-   * 显式从头；禁止用 cursor.offset==0 表示从头
+   * Explicit request to start from the beginning of the stream; never
+   * express this as cursor.offset == 0.
    *
    * @generated from field: bool fresh = 6;
    */
   fresh: boolean;
+
+  /**
+   * Replay the newest N retained messages for a fresh subscription, then
+   * continue live. Ignored when a recovery position exists (cursor,
+   * server-recorded offset or resume snapshot) and when fresh is set (fresh
+   * is the explicit from-the-start request and wins). Mutually exclusive
+   * with since_time: setting both is a BAD_REQUEST rejection.
+   *
+   * @generated from field: uint32 rewind = 7;
+   */
+  rewind: number;
+
+  /**
+   * Replay messages published at or after this Unix epoch millisecond
+   * timestamp, then continue live. Same precedence rules as rewind: any
+   * recovery position wins and fresh wins; mutually exclusive with rewind.
+   * A start earlier than the retained head replays from the head and is
+   * reported as a head-trimmed gap.
+   *
+   * @generated from field: uint64 since_time = 8;
+   */
+  sinceTime: bigint;
 };
 
 /**
@@ -439,7 +487,8 @@ export type SubscribeAck = Message$1<"messageloop.client.v2.SubscribeAck"> & {
   subscriptions: Subscription[];
 
   /**
-   * 批量里任一频道 pending 则 PENDING
+   * Aggregate recovery outcome for the request: PENDING when any channel has
+   * recovery pending.
    *
    * @generated from field: messageloop.client.v2.RecoverState recover = 2;
    */
@@ -451,18 +500,12 @@ export type SubscribeAck = Message$1<"messageloop.client.v2.SubscribeAck"> & {
   streamEpoch: string;
 
   /**
-   * 仅精确且非 ephemeral
+   * Catch-up presence snapshots, only for exact channels that are tracked
+   * for presence (never wildcard or ephemeral).
    *
    * @generated from field: repeated messageloop.client.v2.PresenceSnapshot presence = 4;
    */
   presence: PresenceSnapshot[];
-
-  /**
-   * 仅 recover=FAILED 时
-   *
-   * @generated from field: messageloop.shared.v2.Error error = 5;
-   */
-  error?: Error;
 };
 
 /**
@@ -477,9 +520,14 @@ export const SubscribeAckSchema: GenMessage<SubscribeAck> = /*@__PURE__*/
  */
 export type Unsubscribe = Message$1<"messageloop.client.v2.Unsubscribe"> & {
   /**
-   * @generated from field: repeated messageloop.client.v2.Subscription subscriptions = 1;
+   * Channels to unsubscribe from, exactly as subscribed (a wildcard pattern
+   * names the pattern itself). A channel the session does not hold is
+   * reported as a per-channel top-level Error and never enters the
+   * UnsubscribeAck.
+   *
+   * @generated from field: repeated string channels = 1;
    */
-  subscriptions: Subscription[];
+  channels: string[];
 };
 
 /**
@@ -494,9 +542,13 @@ export const UnsubscribeSchema: GenMessage<Unsubscribe> = /*@__PURE__*/
  */
 export type UnsubscribeAck = Message$1<"messageloop.client.v2.UnsubscribeAck"> & {
   /**
-   * @generated from field: repeated messageloop.client.v2.Subscription subscriptions = 1;
+   * The channels of the request that were successfully unsubscribed. A
+   * channel that failed is reported as a top-level Error envelope with the
+   * channel in Error.metadata instead.
+   *
+   * @generated from field: repeated string channels = 1;
    */
-  subscriptions: Subscription[];
+  channels: string[];
 };
 
 /**
@@ -507,6 +559,70 @@ export const UnsubscribeAckSchema: GenMessage<UnsubscribeAck> = /*@__PURE__*/
   messageDesc(file_messageloop_client_v2_service, 8);
 
 /**
+ * Server-initiated subscription additions (PRR-11): one envelope per Server
+ * API Subscribe command, carrying the added subscriptions as the server sees
+ * them (channel plus the stored flags; request-time replay hints are not
+ * part of the stored entry).
+ *
+ * @generated from message messageloop.client.v2.Subscribed
+ */
+export type Subscribed = Message$1<"messageloop.client.v2.Subscribed"> & {
+  /**
+   * The subscriptions that were added.
+   *
+   * @generated from field: repeated messageloop.client.v2.Subscription subscriptions = 1;
+   */
+  subscriptions: Subscription[];
+
+  /**
+   * Why the server added them.
+   *
+   * @generated from field: messageloop.client.v2.SubscriptionReason reason = 2;
+   */
+  reason: SubscriptionReason;
+};
+
+/**
+ * Describes the message messageloop.client.v2.Subscribed.
+ * Use `create(SubscribedSchema)` to create a new message.
+ */
+export const SubscribedSchema: GenMessage<Subscribed> = /*@__PURE__*/
+  messageDesc(file_messageloop_client_v2_service, 9);
+
+/**
+ * Server-initiated subscription removals (PRR-11): one envelope per Server
+ * API Unsubscribe command or SubRefresh revocation, naming the channels that
+ * were removed.
+ *
+ * @generated from message messageloop.client.v2.Unsubscribed
+ */
+export type Unsubscribed = Message$1<"messageloop.client.v2.Unsubscribed"> & {
+  /**
+   * The channels that were removed.
+   *
+   * @generated from field: repeated string channels = 1;
+   */
+  channels: string[];
+
+  /**
+   * Why the server removed them.
+   *
+   * @generated from field: messageloop.client.v2.SubscriptionReason reason = 2;
+   */
+  reason: SubscriptionReason;
+};
+
+/**
+ * Describes the message messageloop.client.v2.Unsubscribed.
+ * Use `create(UnsubscribedSchema)` to create a new message.
+ */
+export const UnsubscribedSchema: GenMessage<Unsubscribed> = /*@__PURE__*/
+  messageDesc(file_messageloop_client_v2_service, 10);
+
+/**
+ * Final report for one channel's recovery; exactly one is sent per
+ * recover=true channel.
+ *
  * @generated from message messageloop.client.v2.RecoverComplete
  */
 export type RecoverComplete = Message$1<"messageloop.client.v2.RecoverComplete"> & {
@@ -516,16 +632,22 @@ export type RecoverComplete = Message$1<"messageloop.client.v2.RecoverComplete">
   channel: string;
 
   /**
+   * The recovery checkpoint the channel ended at.
+   *
    * @generated from field: messageloop.shared.v2.Position position = 2;
    */
   position?: Position;
 
   /**
+   * True when the replay was truncated by a limit.
+   *
    * @generated from field: bool truncated = 3;
    */
   truncated: boolean;
 
   /**
+   * True when the replay skipped over a gap.
+   *
    * @generated from field: bool gap = 4;
    */
   gap: boolean;
@@ -536,7 +658,7 @@ export type RecoverComplete = Message$1<"messageloop.client.v2.RecoverComplete">
   gapReason: GapReason;
 
   /**
-   * SKIPPED/FAILED 细节
+   * Failure or skip details; set when the outcome is FAILED or SKIPPED.
    *
    * @generated from field: messageloop.shared.v2.Error error = 6;
    */
@@ -548,11 +670,13 @@ export type RecoverComplete = Message$1<"messageloop.client.v2.RecoverComplete">
  * Use `create(RecoverCompleteSchema)` to create a new message.
  */
 export const RecoverCompleteSchema: GenMessage<RecoverComplete> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 9);
+  messageDesc(file_messageloop_client_v2_service, 11);
 
 /**
- * GapNotice：重连 catch-up 检出洞（C6）。position = 最后已知安全位置；
- * offset 缺省 = 未知。它是通知：不进消息流，不与回放消息排序。
+ * Sent when reconnect catch-up detected a gap in the replayed range. It is a
+ * notification only: it does not enter the message stream and is not ordered
+ * against replayed messages. position is the last known safe position; an
+ * unset position.offset means the offset is unknown.
  *
  * @generated from message messageloop.client.v2.GapNotice
  */
@@ -578,25 +702,30 @@ export type GapNotice = Message$1<"messageloop.client.v2.GapNotice"> & {
  * Use `create(GapNoticeSchema)` to create a new message.
  */
 export const GapNoticeSchema: GenMessage<GapNotice> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 10);
+  messageDesc(file_messageloop_client_v2_service, 12);
 
 /**
- * Redirect：连接迁移指引，随后以断连码 3515/3516 关闭。发送次序固定：
- * 先发本信封，再发携带断连码的 Error 信封并关闭传输；客户端可重连，
- * 且必须遵循 retry_after_ms。本 PR 不加发送点（S1M-15/19 落地）。
+ * Connection move guidance. The server always sends this envelope first and
+ * then closes the connection with the matching disconnect code (3515 or
+ * 3516). The client may reconnect and must wait retry_after_ms first. The
+ * server emits it in three cases: drain, cross-cell routing, and admission
+ * rejection.
  *
  * @generated from message messageloop.client.v2.Redirect
  */
 export type Redirect = Message$1<"messageloop.client.v2.Redirect"> & {
   /**
-   * 建议重连的传输地址
+   * Transport address to reconnect to. Empty for DRAIN and SERVER_BUSY
+   * (they steer reconnect timing, not destination); for WRONG_CELL it is
+   * the owning cell's endpoint when configured, empty when the client
+   * should retry its own entry point.
    *
    * @generated from field: string endpoint = 1;
    */
   endpoint: string;
 
   /**
-   * 重连前需等待的毫秒数
+   * Milliseconds to wait before reconnecting.
    *
    * @generated from field: uint32 retry_after_ms = 2;
    */
@@ -613,7 +742,7 @@ export type Redirect = Message$1<"messageloop.client.v2.Redirect"> & {
  * Use `create(RedirectSchema)` to create a new message.
  */
 export const RedirectSchema: GenMessage<Redirect> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 11);
+  messageDesc(file_messageloop_client_v2_service, 13);
 
 /**
  * @generated from message messageloop.client.v2.Publish
@@ -645,9 +774,28 @@ export type Publish = Message$1<"messageloop.client.v2.Publish"> & {
   transient: boolean;
 
   /**
+   * Idempotent publishing key. Publications with the same (channel,
+   * idempotency_key) pair are deduplicated within a 2-minute window: only the
+   * first publication is delivered and stored, and the duplicate publish
+   * still receives a normal PublishAck whose position carries the FIRST
+   * publication's position. An empty key never deduplicates. The key is at
+   * most 128 bytes; a longer key is rejected with BAD_REQUEST. Server API
+   * publications do not participate in the dedup.
+   *
    * @generated from field: string idempotency_key = 6;
    */
   idempotencyKey: string;
+
+  /**
+   * Skip delivering this publication back to the publishing session. The
+   * message still enters history and still reaches every other subscriber of
+   * the channel; the publishing session's delivered checkpoint advances past
+   * the excluded offset, so a resume never replays it back. Server API
+   * publications have no publishing session and never self-exclude.
+   *
+   * @generated from field: bool exclude_self = 7;
+   */
+  excludeSelf: boolean;
 };
 
 /**
@@ -655,21 +803,23 @@ export type Publish = Message$1<"messageloop.client.v2.Publish"> & {
  * Use `create(PublishSchema)` to create a new message.
  */
 export const PublishSchema: GenMessage<Publish> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 12);
+  messageDesc(file_messageloop_client_v2_service, 14);
 
 /**
  * @generated from message messageloop.client.v2.PublishAck
  */
 export type PublishAck = Message$1<"messageloop.client.v2.PublishAck"> & {
   /**
-   * 消息 ID，便于追踪
+   * Echo of the request envelope ID, for correlation. This is not the
+   * message ID; message IDs are `<channel>-<offset>` (see Message.id).
    *
    * @generated from field: string id = 1;
    */
   id: string;
 
   /**
-   * transient / 无历史 → offset 缺省
+   * Position assigned to the published message; offset is unset for
+   * transient publishes and for channels without history.
    *
    * @generated from field: messageloop.shared.v2.Position position = 2;
    */
@@ -681,13 +831,16 @@ export type PublishAck = Message$1<"messageloop.client.v2.PublishAck"> & {
  * Use `create(PublishAckSchema)` to create a new message.
  */
 export const PublishAckSchema: GenMessage<PublishAck> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 13);
+  messageDesc(file_messageloop_client_v2_service, 15);
 
 /**
  * @generated from message messageloop.client.v2.Message
  */
 export type Message = Message$1<"messageloop.client.v2.Message"> & {
   /**
+   * Message ID: `<channel>-<offset>`. Transient publications, which have no
+   * offset, carry a generated per-event ID instead.
+   *
    * @generated from field: string id = 1;
    */
   id: string;
@@ -713,11 +866,29 @@ export type Message = Message$1<"messageloop.client.v2.Message"> & {
   metadata?: Metadata;
 
   /**
-   * 恢复流回放
+   * True when the message is part of a recovery replay.
    *
    * @generated from field: bool replay = 6;
    */
   replay: boolean;
+
+  /**
+   * Original publish time, Unix epoch milliseconds, stamped by the server
+   * and persisted with history; replays carry the original time (unlike
+   * the envelope time, which is the send time).
+   *
+   * @generated from field: int64 publish_time = 7;
+   */
+  publishTime: bigint;
+
+  /**
+   * Server-stamped publisher identity. Client-published messages carry the
+   * authenticated session's identity; Server API publications leave it
+   * empty. Never client-fillable.
+   *
+   * @generated from field: messageloop.client.v2.ClientInfo client_info = 8;
+   */
+  clientInfo?: ClientInfo;
 };
 
 /**
@@ -725,12 +896,48 @@ export type Message = Message$1<"messageloop.client.v2.Message"> & {
  * Use `create(MessageSchema)` to create a new message.
  */
 export const MessageSchema: GenMessage<Message> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 14);
+  messageDesc(file_messageloop_client_v2_service, 16);
 
 /**
- * @generated from message messageloop.client.v2.Publication
+ * The publisher identity of a Message (P1-26), filled by the server on the
+ * publish path. The publishing client cannot influence any of the fields.
+ *
+ * @generated from message messageloop.client.v2.ClientInfo
  */
-export type Publication = Message$1<"messageloop.client.v2.Publication"> & {
+export type ClientInfo = Message$1<"messageloop.client.v2.ClientInfo"> & {
+  /**
+   * @generated from field: string user_id = 1;
+   */
+  userId: string;
+
+  /**
+   * Connect.client_id (device/endpoint).
+   *
+   * @generated from field: string client_id = 2;
+   */
+  clientId: string;
+
+  /**
+   * @generated from field: string session_id = 3;
+   */
+  sessionId: string;
+};
+
+/**
+ * Describes the message messageloop.client.v2.ClientInfo.
+ * Use `create(ClientInfoSchema)` to create a new message.
+ */
+export const ClientInfoSchema: GenMessage<ClientInfo> = /*@__PURE__*/
+  messageDesc(file_messageloop_client_v2_service, 17);
+
+/**
+ * A batch of messages delivered on one channel. Delivered on the
+ * `publication` envelope of OutboundMessage; the message name is distinct
+ * from server.v2.Publication, which is a publish request.
+ *
+ * @generated from message messageloop.client.v2.MessageBatch
+ */
+export type MessageBatch = Message$1<"messageloop.client.v2.MessageBatch"> & {
   /**
    * @generated from field: repeated messageloop.client.v2.Message messages = 1;
    */
@@ -738,11 +945,11 @@ export type Publication = Message$1<"messageloop.client.v2.Publication"> & {
 };
 
 /**
- * Describes the message messageloop.client.v2.Publication.
- * Use `create(PublicationSchema)` to create a new message.
+ * Describes the message messageloop.client.v2.MessageBatch.
+ * Use `create(MessageBatchSchema)` to create a new message.
  */
-export const PublicationSchema: GenMessage<Publication> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 15);
+export const MessageBatchSchema: GenMessage<MessageBatch> = /*@__PURE__*/
+  messageDesc(file_messageloop_client_v2_service, 18);
 
 /**
  * @generated from message messageloop.client.v2.RpcRequest
@@ -774,17 +981,12 @@ export type RpcRequest = Message$1<"messageloop.client.v2.RpcRequest"> & {
  * Use `create(RpcRequestSchema)` to create a new message.
  */
 export const RpcRequestSchema: GenMessage<RpcRequest> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 16);
+  messageDesc(file_messageloop_client_v2_service, 19);
 
 /**
  * @generated from message messageloop.client.v2.RpcReply
  */
 export type RpcReply = Message$1<"messageloop.client.v2.RpcReply"> & {
-  /**
-   * @generated from field: string request_id = 1;
-   */
-  requestId: string;
-
   /**
    * @generated from field: messageloop.shared.v2.Payload payload = 2;
    */
@@ -806,16 +1008,19 @@ export type RpcReply = Message$1<"messageloop.client.v2.RpcReply"> & {
  * Use `create(RpcReplySchema)` to create a new message.
  */
 export const RpcReplySchema: GenMessage<RpcReply> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 17);
+  messageDesc(file_messageloop_client_v2_service, 20);
 
 /**
  * @generated from message messageloop.client.v2.SubRefresh
  */
 export type SubRefresh = Message$1<"messageloop.client.v2.SubRefresh"> & {
   /**
-   * @generated from field: repeated string channels = 1;
+   * Per-channel refresh entries; only channels the session holds are
+   * re-checked against the proxy backend.
+   *
+   * @generated from field: repeated messageloop.client.v2.SubRefreshItem items = 1;
    */
-  channels: string[];
+  items: SubRefreshItem[];
 };
 
 /**
@@ -823,12 +1028,49 @@ export type SubRefresh = Message$1<"messageloop.client.v2.SubRefresh"> & {
  * Use `create(SubRefreshSchema)` to create a new message.
  */
 export const SubRefreshSchema: GenMessage<SubRefresh> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 18);
+  messageDesc(file_messageloop_client_v2_service, 21);
+
+/**
+ * @generated from message messageloop.client.v2.SubRefreshItem
+ */
+export type SubRefreshItem = Message$1<"messageloop.client.v2.SubRefreshItem"> & {
+  /**
+   * Exact channel name; empty and wildcard names are rejected.
+   *
+   * @generated from field: string channel = 1;
+   */
+  channel: string;
+
+  /**
+   * The channel's refreshed subscription token, re-checked by the
+   * authorization backend; empty means the client has no token to carry and
+   * the check runs without one.
+   *
+   * @generated from field: string token = 2;
+   */
+  token: string;
+};
+
+/**
+ * Describes the message messageloop.client.v2.SubRefreshItem.
+ * Use `create(SubRefreshItemSchema)` to create a new message.
+ */
+export const SubRefreshItemSchema: GenMessage<SubRefreshItem> = /*@__PURE__*/
+  messageDesc(file_messageloop_client_v2_service, 22);
 
 /**
  * @generated from message messageloop.client.v2.SubRefreshAck
  */
 export type SubRefreshAck = Message$1<"messageloop.client.v2.SubRefreshAck"> & {
+  /**
+   * The channels this refresh revoked (proxy ACL denials only). Every other
+   * channel keeps its subscription, including channels whose re-validation
+   * hit a backend failure (reported as a top-level PROXY_ERROR envelope
+   * instead).
+   *
+   * @generated from field: repeated string revoked = 1;
+   */
+  revoked: string[];
 };
 
 /**
@@ -836,9 +1078,14 @@ export type SubRefreshAck = Message$1<"messageloop.client.v2.SubRefreshAck"> & {
  * Use `create(SubRefreshAckSchema)` to create a new message.
  */
 export const SubRefreshAckSchema: GenMessage<SubRefreshAck> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 19);
+  messageDesc(file_messageloop_client_v2_service, 23);
 
 /**
+ * A survey question addressed to sessions on a channel. Each receiving
+ * session answers with a SurveyReply carrying the same request_id; the
+ * initiator collects the answers into a SurveyResult. timeout_ms bounds how
+ * long the initiator waits.
+ *
  * @generated from message messageloop.client.v2.SurveyRequest
  */
 export type SurveyRequest = Message$1<"messageloop.client.v2.SurveyRequest"> & {
@@ -873,9 +1120,12 @@ export type SurveyRequest = Message$1<"messageloop.client.v2.SurveyRequest"> & {
  * Use `create(SurveyRequestSchema)` to create a new message.
  */
 export const SurveyRequestSchema: GenMessage<SurveyRequest> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 20);
+  messageDesc(file_messageloop_client_v2_service, 24);
 
 /**
+ * A session's answer to a SurveyRequest; request_id echoes the request
+ * being answered.
+ *
  * @generated from message messageloop.client.v2.SurveyReply
  */
 export type SurveyReply = Message$1<"messageloop.client.v2.SurveyReply"> & {
@@ -905,10 +1155,11 @@ export type SurveyReply = Message$1<"messageloop.client.v2.SurveyReply"> & {
  * Use `create(SurveyReplySchema)` to create a new message.
  */
 export const SurveyReplySchema: GenMessage<SurveyReply> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 21);
+  messageDesc(file_messageloop_client_v2_service, 25);
 
 /**
- * 客户端 Survey 汇总。与 server.v2.SurveyResult 同名不同包。
+ * Aggregated answers of a client-initiated survey. Same message name as
+ * server.v2.SurveyResult, but a different package.
  *
  * @generated from message messageloop.client.v2.SurveyResult
  */
@@ -939,9 +1190,11 @@ export type SurveyResult = Message$1<"messageloop.client.v2.SurveyResult"> & {
  * Use `create(SurveyResultSchema)` to create a new message.
  */
 export const SurveyResultSchema: GenMessage<SurveyResult> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 22);
+  messageDesc(file_messageloop_client_v2_service, 26);
 
 /**
+ * One session's answer within a SurveyResult.
+ *
  * @generated from message messageloop.client.v2.SurveyAnswer
  */
 export type SurveyAnswer = Message$1<"messageloop.client.v2.SurveyAnswer"> & {
@@ -971,14 +1224,14 @@ export type SurveyAnswer = Message$1<"messageloop.client.v2.SurveyAnswer"> & {
  * Use `create(SurveyAnswerSchema)` to create a new message.
  */
 export const SurveyAnswerSchema: GenMessage<SurveyAnswer> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 23);
+  messageDesc(file_messageloop_client_v2_service, 27);
 
 /**
  * @generated from message messageloop.client.v2.PresenceQuery
  */
 export type PresenceQuery = Message$1<"messageloop.client.v2.PresenceQuery"> & {
   /**
-   * 精确频道
+   * Exact channel name; wildcards are rejected.
    *
    * @generated from field: string channel = 1;
    */
@@ -990,43 +1243,11 @@ export type PresenceQuery = Message$1<"messageloop.client.v2.PresenceQuery"> & {
  * Use `create(PresenceQuerySchema)` to create a new message.
  */
 export const PresenceQuerySchema: GenMessage<PresenceQuery> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 24);
+  messageDesc(file_messageloop_client_v2_service, 28);
 
 /**
- * @generated from message messageloop.client.v2.PresenceInfo
- */
-export type PresenceInfo = Message$1<"messageloop.client.v2.PresenceInfo"> & {
-  /**
-   * @generated from field: string session_id = 1;
-   */
-  sessionId: string;
-
-  /**
-   * @generated from field: string user_id = 2;
-   */
-  userId: string;
-
-  /**
-   * Connect.client_id（设备/端），不是 session
-   *
-   * @generated from field: string client_id = 3;
-   */
-  clientId: string;
-
-  /**
-   * @generated from field: int64 connected_at = 4;
-   */
-  connectedAt: bigint;
-};
-
-/**
- * Describes the message messageloop.client.v2.PresenceInfo.
- * Use `create(PresenceInfoSchema)` to create a new message.
- */
-export const PresenceInfoSchema: GenMessage<PresenceInfo> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 25);
-
-/**
+ * Presence snapshot of one channel.
+ *
  * @generated from message messageloop.client.v2.PresenceSnapshot
  */
 export type PresenceSnapshot = Message$1<"messageloop.client.v2.PresenceSnapshot"> & {
@@ -1036,16 +1257,22 @@ export type PresenceSnapshot = Message$1<"messageloop.client.v2.PresenceSnapshot
   channel: string;
 
   /**
-   * @generated from field: repeated messageloop.client.v2.PresenceInfo clients = 2;
+   * Member sessions, capped at the channel's snapshot limit.
+   *
+   * @generated from field: repeated messageloop.shared.v2.PresenceInfo clients = 2;
    */
   clients: PresenceInfo[];
 
   /**
+   * True when clients was capped by the limit.
+   *
    * @generated from field: bool truncated = 3;
    */
   truncated: boolean;
 
   /**
+   * Total occupancy of the channel, including members cut off by the cap.
+   *
    * @generated from field: int32 occupancy = 4;
    */
   occupancy: number;
@@ -1056,33 +1283,36 @@ export type PresenceSnapshot = Message$1<"messageloop.client.v2.PresenceSnapshot
  * Use `create(PresenceSnapshotSchema)` to create a new message.
  */
 export const PresenceSnapshotSchema: GenMessage<PresenceSnapshot> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 26);
+  messageDesc(file_messageloop_client_v2_service, 29);
 
 /**
+ * A single presence join, leave, or update event on a channel. Every member
+ * state change — join, leave, and data update — advances gen.
+ *
  * @generated from message messageloop.client.v2.PresenceEvent
  */
 export type PresenceEvent = Message$1<"messageloop.client.v2.PresenceEvent"> & {
   /**
-   * 始终是精确频道
+   * Always the exact channel.
    *
    * @generated from field: string channel = 1;
    */
   channel: string;
 
   /**
-   * "join" | "leave"
+   * JOIN, LEAVE, or UPDATE.
    *
-   * @generated from field: string action = 2;
+   * @generated from field: messageloop.client.v2.PresenceAction action = 2;
    */
-  action: string;
+  action: PresenceAction;
 
   /**
-   * @generated from field: messageloop.client.v2.PresenceInfo info = 3;
+   * @generated from field: messageloop.shared.v2.PresenceInfo info = 3;
    */
   info?: PresenceInfo;
 
   /**
-   * OccupancyGen
+   * Per-channel monotonic occupancy generation used to order events.
    *
    * @generated from field: uint64 gen = 4;
    */
@@ -1094,12 +1324,44 @@ export type PresenceEvent = Message$1<"messageloop.client.v2.PresenceEvent"> & {
  * Use `create(PresenceEventSchema)` to create a new message.
  */
 export const PresenceEventSchema: GenMessage<PresenceEvent> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 27);
+  messageDesc(file_messageloop_client_v2_service, 30);
 
 /**
- * PresenceBatch：同一频道攒批窗口内的 join/leave 合帧（设计 §3.4）。
- * 批内按事件 gen 序；事件本身仍是逐条 transient（gen、快照自愈语义不变），
- * 只是合帧。本 PR 不加发送点（S1M-22 落地）。
+ * A member data update (PRR-09): replaces the sending session's own
+ * presence data on one exact channel without leaving and rejoining. The
+ * channel must be exact, inside the session's namespace, and tracked for
+ * the session's presence (exact subscription, non-ephemeral, presence
+ * enabled); every rejection surfaces as a top-level error envelope with the
+ * channel in Error.metadata and keeps the connection up.
+ *
+ * @generated from message messageloop.client.v2.PresenceUpdate
+ */
+export type PresenceUpdate = Message$1<"messageloop.client.v2.PresenceUpdate"> & {
+  /**
+   * @generated from field: string channel = 1;
+   */
+  channel: string;
+
+  /**
+   * Replaces the session's member data wholesale; empty clears it.
+   *
+   * @generated from field: map<string, string> data = 2;
+   */
+  data: { [key: string]: string };
+};
+
+/**
+ * Describes the message messageloop.client.v2.PresenceUpdate.
+ * Use `create(PresenceUpdateSchema)` to create a new message.
+ */
+export const PresenceUpdateSchema: GenMessage<PresenceUpdate> = /*@__PURE__*/
+  messageDesc(file_messageloop_client_v2_service, 31);
+
+/**
+ * Presence join/leave/update events of one channel merged within a batching
+ * window. Events in a batch are ordered by gen; each event remains a
+ * transient publication, with the gen- and snapshot-based self-healing
+ * semantics unchanged.
  *
  * @generated from message messageloop.client.v2.PresenceBatch
  */
@@ -1115,7 +1377,7 @@ export type PresenceBatch = Message$1<"messageloop.client.v2.PresenceBatch"> & {
  * Use `create(PresenceBatchSchema)` to create a new message.
  */
 export const PresenceBatchSchema: GenMessage<PresenceBatch> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 28);
+  messageDesc(file_messageloop_client_v2_service, 32);
 
 /**
  * @generated from message messageloop.client.v2.Ping
@@ -1128,7 +1390,7 @@ export type Ping = Message$1<"messageloop.client.v2.Ping"> & {
  * Use `create(PingSchema)` to create a new message.
  */
 export const PingSchema: GenMessage<Ping> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 29);
+  messageDesc(file_messageloop_client_v2_service, 33);
 
 /**
  * @generated from message messageloop.client.v2.Pong
@@ -1141,7 +1403,7 @@ export type Pong = Message$1<"messageloop.client.v2.Pong"> & {
  * Use `create(PongSchema)` to create a new message.
  */
 export const PongSchema: GenMessage<Pong> = /*@__PURE__*/
-  messageDesc(file_messageloop_client_v2_service, 30);
+  messageDesc(file_messageloop_client_v2_service, 34);
 
 /**
  * @generated from enum messageloop.client.v2.RecoverState
@@ -1153,24 +1415,26 @@ export enum RecoverState {
   UNSPECIFIED = 0,
 
   /**
+   * No channel in the request asked for recovery.
+   *
    * @generated from enum value: RECOVER_STATE_NONE = 1;
    */
   NONE = 1,
 
   /**
+   * At least one channel is replaying history; RecoverComplete frames
+   * follow.
+   *
    * @generated from enum value: RECOVER_STATE_PENDING = 2;
    */
   PENDING = 2,
 
   /**
+   * Recovery was skipped for at least one channel.
+   *
    * @generated from enum value: RECOVER_STATE_SKIPPED = 3;
    */
   SKIPPED = 3,
-
-  /**
-   * @generated from enum value: RECOVER_STATE_FAILED = 4;
-   */
-  FAILED = 4,
 }
 
 /**
@@ -1180,7 +1444,40 @@ export const RecoverStateSchema: GenEnum<RecoverState> = /*@__PURE__*/
   enumDesc(file_messageloop_client_v2_service, 0);
 
 /**
- * RedirectReason：服务端要求客户端迁移连接的原因。
+ * Why the server changed a subscription on its own initiative (PRR-11).
+ *
+ * @generated from enum messageloop.client.v2.SubscriptionReason
+ */
+export enum SubscriptionReason {
+  /**
+   * @generated from enum value: SUBSCRIPTION_REASON_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * The Server API's Subscribe / Unsubscribe RPC changed the subscription.
+   *
+   * @generated from enum value: SUBSCRIPTION_REASON_SERVER_API = 1;
+   */
+  SERVER_API = 1,
+
+  /**
+   * A SubRefresh re-validation was rejected by the authorization backend and
+   * the subscription was revoked.
+   *
+   * @generated from enum value: SUBSCRIPTION_REASON_ACL_REVOKED = 2;
+   */
+  ACL_REVOKED = 2,
+}
+
+/**
+ * Describes the enum messageloop.client.v2.SubscriptionReason.
+ */
+export const SubscriptionReasonSchema: GenEnum<SubscriptionReason> = /*@__PURE__*/
+  enumDesc(file_messageloop_client_v2_service, 1);
+
+/**
+ * Why the server asks the client to move its connection.
  *
  * @generated from enum messageloop.client.v2.RedirectReason
  */
@@ -1191,21 +1488,21 @@ export enum RedirectReason {
   UNSPECIFIED = 0,
 
   /**
-   * 节点排空（设计 §3.3；发送点 S1M-15/19）
+   * The node is draining, e.g. for shutdown.
    *
    * @generated from enum value: REDIRECT_REASON_DRAIN = 1;
    */
   DRAIN = 1,
 
   /**
-   * 命名空间归属其他 Cell（设计 §3.6；发送点 S1M-15/19）
+   * The session's namespace belongs to another cell.
    *
    * @generated from enum value: REDIRECT_REASON_WRONG_CELL = 2;
    */
   WRONG_CELL = 2,
 
   /**
-   * 准入控制拒绝，对应断连码 3515
+   * Admission control rejected the connect; followed by a 3515 disconnect.
    *
    * @generated from enum value: REDIRECT_REASON_SERVER_BUSY = 3;
    */
@@ -1216,14 +1513,60 @@ export enum RedirectReason {
  * Describes the enum messageloop.client.v2.RedirectReason.
  */
 export const RedirectReasonSchema: GenEnum<RedirectReason> = /*@__PURE__*/
-  enumDesc(file_messageloop_client_v2_service, 1);
+  enumDesc(file_messageloop_client_v2_service, 2);
+
+/**
+ * The action of one presence event. The values are unprefixed so the JSON
+ * wire renders exactly "JOIN"/"LEAVE"/"UPDATE" (spec §2's wire contract,
+ * protojson emits the enum value name); the standard buf prefix rule is
+ * waived deliberately.
+ *
+ * @generated from enum messageloop.client.v2.PresenceAction
+ */
+export enum PresenceAction {
+  /**
+   * buf:lint:ignore ENUM_VALUE_PREFIX
+   *
+   * @generated from enum value: PRESENCE_ACTION_UNSPECIFIED = 0;
+   */
+  PRESENCE_ACTION_UNSPECIFIED = 0,
+
+  /**
+   * buf:lint:ignore ENUM_VALUE_PREFIX
+   *
+   * @generated from enum value: JOIN = 1;
+   */
+  JOIN = 1,
+
+  /**
+   * buf:lint:ignore ENUM_VALUE_PREFIX
+   *
+   * @generated from enum value: LEAVE = 2;
+   */
+  LEAVE = 2,
+
+  /**
+   * A member's data changed; the session stays present (PRR-09).
+   * buf:lint:ignore ENUM_VALUE_PREFIX
+   *
+   * @generated from enum value: UPDATE = 3;
+   */
+  UPDATE = 3,
+}
+
+/**
+ * Describes the enum messageloop.client.v2.PresenceAction.
+ */
+export const PresenceActionSchema: GenEnum<PresenceAction> = /*@__PURE__*/
+  enumDesc(file_messageloop_client_v2_service, 3);
 
 /**
  * @generated from service messageloop.client.v2.MessageLoopService
  */
 export const MessageLoopService: GenService<{
   /**
-   * 核心双向数据流
+   * The single bidirectional client stream: request envelopes in, response
+   * envelopes out.
    * buf:lint:ignore RPC_REQUEST_STANDARD_NAME
    * buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
    *

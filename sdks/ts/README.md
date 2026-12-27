@@ -7,7 +7,7 @@ A TypeScript SDK for MessageLoop, supporting Node.js and browsers over WebSocket
 - WebSocket client for Node.js and browsers
 - JSON and protobuf encoding
 - Channel pub/sub and RPC
-- Per-channel subscription tokens and streamed message recovery (`recover` + `cursor`/`fresh`)
+- Per-channel subscription tokens and streamed message recovery (`recover` + `cursor`/`fresh`, plus `rewind` / `sinceTime` start points)
 - Presence: `onPresence` events, `onPresenceSnapshot`, and `presence(channel)` queries
 - Client-initiated surveys (`survey`) and survey answering (`onSurvey` / `onSurveyRequest`)
 - Server-initiated Ping answered with a same-id Pong
@@ -40,7 +40,9 @@ const client = await MessageLoopClient.dial("ws://localhost:9080/ws", [
   setEncoding("json"),
 ]);
 
-client.onConnected((sessionId) => console.log("Connected:", sessionId));
+client.onConnected((sessionId, resumed) =>
+  console.log("Connected:", sessionId, "resumed:", resumed)
+);
 client.addMessageHandler((messages) => {
   for (const msg of messages) {
     console.log(msg.channel, msg.message.type, msg.message.data);
@@ -83,6 +85,7 @@ await client.close();
 | `setReconnectDelay(initial, max)` | `1000`, `30000` | Configure reconnect backoff window |
 | `setReconnectBackoff(initial, max, multiplier)` | `1000`, `30000`, `2` | Configure reconnect backoff window and multiplier |
 | `setReconnectMaxAttempts(number)` | `0` | Maximum reconnect attempts, `0` = unlimited |
+| `setDedupeByPosition(boolean)` | `false` | Deduplicate publications by delivery position (see "Position dedupe" below) |
 
 ## API Reference
 
@@ -99,7 +102,8 @@ await client.close();
   connection) cannot race the subscription. Bounded by `rpcTimeout`; a
   rejected subscribe (matching error envelope), disconnect, or `close()`
   rejects immediately. Each argument is a channel name or
-  `{ channel, token?, recover?, cursor?, fresh? }`. With `recover: true` the
+  `{ channel, token?, recover?, cursor?, fresh?, rewind?, sinceTime? }`. With
+  `recover: true` the
   server streams the channel history as `Publication` envelopes with
   `replay=true` (delivered via the same `onMessage` / `addMessageHandler` path
   as live messages), followed by a `recover_complete` echoing the
@@ -107,7 +111,11 @@ await client.close();
   hint; omitting it is a no-hint recover (the server resumes from its own
   record or skips). There is no "offset 0 means from the start": use
   `fresh: true` for an explicit from-the-start replay (Go SDK `WithRecover` /
-  `WithFresh` parity).
+  `WithFresh` parity). `rewind` (number) replays the newest N retained
+  messages and `sinceTime` (bigint, Unix ms) replays from a timestamp before
+  continuing live — both only apply to a subscription without a recovery
+  position and are mutually exclusive (Go SDK `WithRewind` / `WithSinceTime`
+  parity).
 - `subscribeAsync(...channels)` - Subscribe without waiting for the
   SubscribeAck (best-effort): resolves as soon as the request is written, so
   a publish issued right after may still race the registration
@@ -117,11 +125,23 @@ await client.close();
   server confirmed the removal
 - `unsubscribeAsync(...channels)` - Unsubscribe without waiting for the
   UnsubscribeAck (best-effort)
-- `publish(channel, message)` - Publish a message to a channel (fire-and-forget)
+- `publish(channel, message, transient?, options?)` - Publish a message to a
+  channel (fire-and-forget). `options.token` carries a per-publish
+  authorization token that the server forwards to the publish ACL proxy (Go
+  SDK `WithPublishToken` parity); `options.excludeSelf` and
+  `options.idempotencyKey` match `publishWithAck`.
 - `publishWithAck(channel, message, options?)` - Publish and await the server
   ack; resolves with `{ id, offset }`, rejects on timeout or disconnect
-  (`options.transient`, `options.timeout`)
-- `subRefresh(...channels)` - Ask the server to re-validate subscriptions
+  (`options.transient`, `options.timeout`, `options.excludeSelf`,
+  `options.idempotencyKey`, `options.token`)
+- `subRefresh(items)` - Ask the server to re-validate subscriptions; each
+  item is `{ channel, token }` (the refreshed token, or an empty string to
+  re-check without one) and resolves with `{ revoked: string[] }` — only
+  channels the proxy explicitly denied are revoked; a backend failure keeps
+  the subscription and surfaces as an error
+- `updatePresence(channel, data)` - Replace this client's own presence
+  member `data` on one exact tracked channel without leaving; resolves with
+  the fresh post-update presence snapshot
 - `rpc(channel, method, request, options?)` - Make an RPC call
 - `presence(channel)` - Query the presence snapshot of an exact channel;
   resolves with `{ channel, clients, truncated, occupancy }`, rejects with a
@@ -151,8 +171,16 @@ series on the same event, or handlers may both fire and duplicate delivery.
 
 - `onMessage(handler)` - Convenience alias for the single-slot message handler
 - `onError(handler)` - Set the error handler
-- `onConnected(handler)` - Set the connected handler
+- `onConnected(handler)` - Set the connected handler; the handler receives
+  `(sessionId, resumed)` where `resumed` mirrors `Connected.resumed` (true =
+  the server resumed the previous session, so subscriptions and recovery
+  state carried over; false = a fresh session was created)
 - `onClosed(handler)` - Set the closed handler
+- `onSubscribedChange(handler)` - Handle server-initiated subscription
+  changes: fires when the Server API subscribed or unsubscribed this
+  session, or a SubRefresh re-validation revoked a subscription (with the
+  change `reason`). Client-initiated subscribe/unsubscribe never produce
+  one — their own acks cover them
 - `onSurvey(handler)` - Handle survey requests from the server. The handler
   receives `(requestId, request)` and returns the reply `Message` (sync or
   async); a thrown error is sent back as an error reply. With no handler
@@ -160,9 +188,12 @@ series on the same event, or handlers may both fire and duplicate delivery.
 - `onSurveyRequest(handler)` - Handle survey requests with the request
   channel: `(requestId, channel, request)`. Takes precedence over `onSurvey`.
 - `onPresence(handler)` - Handle presence events (`{ channel, action,
-  info }`, join/leave; unknown actions still delivered)
-- `onPresenceSnapshot(handler)` - Handle presence snapshots delivered with
-  `Connected` / `SubscribeAck`, and the snapshot returned by `presence()`
+  info, gen }`; `action` is `"JOIN"`, `"LEAVE"`, or `"UPDATE"`, and
+  `info.data` carries the member's self-reported data)
+- `onPresenceSnapshot(handler)` - Handle presence snapshots: the standalone
+  envelope pushed right after `Connected`, the snapshots carried in
+  `SubscribeAck`, and the snapshots returned by `presence()` /
+  `updatePresence()`
 
 Note: do not `await rpc() / survey() / presence()` synchronously inside
 receive-loop callbacks (`onMessage`, `onPresence*`, `onSurvey*`) — those
@@ -192,6 +223,34 @@ avoid waiting on the receive loop.
 - `createMessage(type, data)`
 - `createData(contentType, value)`
 - `dataAs(message)`
+
+### Position Dedupe (optional)
+
+`setDedupeByPosition(true)` enables optional deduplication of publications by
+delivery position (PRR-14, default off). When enabled, every publication
+message that carries a position is keyed by the triple
+`(stream_epoch, channel, offset)` — the same key the server's at-least-once
+delivery uses, not `Message.id` (ids repeat after an epoch reset). Within one
+epoch, a channel offset at or below the highest offset already delivered is
+suppressed, so server re-deliveries and replays of already-seen positions are
+delivered only once, including entry-by-entry inside a batched publication
+frame. Transient messages carry no position and are never deduplicated. The
+seen set is in-process only (one high-water entry per `(epoch, channel)`),
+never persisted, and deliberately survives reconnects: a resumed session's
+replay of already-delivered offsets is deduplicated too — and so is a
+deliberate full re-recover (`fresh` / `rewind`) of a channel whose offsets
+were already seen.
+
+### Manual Reconnects and Redirect
+
+Only the SDK's **automatic** reconnection consumes a pending `Redirect`
+envelope (S1M-06): that one reconnect waits at least `retry_after_ms` and,
+when the endpoint has the same scheme as the current connection, dials the
+endpoint once (the original URL is never overwritten, so the next reconnect
+returns to it). A **manual** reconnect that the application performs itself
+(after `close()` or a connection loss) does not consume the pending
+`Redirect`: it neither waits for `retry_after` nor dials the Redirect
+endpoint — it always dials the URL you give it.
 
 ## Examples
 
@@ -224,4 +283,10 @@ npm test
   decisions, not drift): `autoReconnect` defaults to `true` here (Go: `false`),
   and `connectTimeout` defaults to `30000ms` here (Go `DialTimeout`: `10000ms`).
 - The current TypeScript SDK is WebSocket-based; it does not expose a gRPC transport.
+- Even though the WebSocket path carries disconnect codes in the close frame,
+  the dispatch face also recognizes a `DISCONNECT_ERROR` error envelope
+  (`metadata.disconnect_code`, P1-21) and surfaces it as the same
+  `DisconnectError` (numeric code + reason) the close-frame path produces —
+  a prerequisite for the future non-WebSocket transports. Other error
+  envelopes are unchanged.
 - Run `npm run build` before opening the browser example because it imports from `dist/`.

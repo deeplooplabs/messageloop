@@ -84,6 +84,15 @@ client.OnMessage(func(messages []*messageloopgo.Message) {
 - `SubscribeWith(channel, WithSubscriptionToken("..."))`：订阅时携带订阅级鉴权 token，服务端会将其传给订阅 ACL proxy。重连恢复订阅时 token 随订阅状态一并保存与恢复。
   - 命名说明：因 `WithToken` 已被客户端级连接鉴权 token（`options.go`）占用，本选项命名为 `WithSubscriptionToken`。
 - `PublishWith(channel, msg, WithPublishToken("..."))`：发布时携带发布级 token，服务端会将其传给发布 ACL proxy。`Publish` 原有签名与行为不变。
+- TS SDK 对应面：`publish(channel, msg, transient, { token: "..." })` / `publishWithAck(channel, msg, { token: "..." })`（PRR-14 补齐）。
+
+### 按位点去重（可选，PRR-14）
+
+- `WithDedupeByPosition()`：开启按投递位点的去重，默认关闭。开启后每条带位点的 `publication`（含攒批帧内逐条）按 `(stream_epoch, channel, offset)` 三元组去重——这是服务端 at-least-once 投递的位点键，不是 `Message.id`（epoch 重置后 id 会重复）。同一 epoch 内某频道 offset 不高于已投递最高水位即抑制，乱序或重投只投一次；transient 消息无位点，不去重。已见集合为进程内每 `(epoch, channel)` 一个高水位条目（有界），不跨进程持久化，也不在重连时清空——resume 后对已见 offset 的重放同样被去重；对已投递过位点的频道做显式全量重恢复（`WithFresh` / `WithRewind`）也会被抑制。
+
+### connected.resumed 透出（PRR-14）
+
+- `Connected.resumed` 原本在线格式上但 SDK 丢弃；现在通过新增的 `OnConnectedEvent(fn func(ConnectedEvent))` 透出。`ConnectedEvent{SessionID, Resumed}` 在每次 `Connected` 握手成功（新连与重连）时触发一次；`OnConnected` / `OnReconnected` 签名不变。自定义 `Client` 接口实现需要补全该方法（对自定义实现是 breaking）。
 
 ### PublishWithAck：等待发布确认
 
@@ -91,7 +100,7 @@ client.OnMessage(func(messages []*messageloopgo.Message) {
 
 ### 带数值码的 typed Disconnect
 
-- 新增 `DisconnectError{Code, Reason}`：gRPC 路径解析 `DISCONNECT_ERROR` 信封 `metadata.disconnect_code` 得到数值断连码（3500-3513），与 WebSocket close frame 路径统一为同一类型，可通过 `errors.As(err, &de)` 取出数值码。
+- 新增 `DisconnectError{Code, Reason}`：gRPC 路径解析 `DISCONNECT_ERROR` 信封 `metadata.disconnect_code` 得到数值断连码（3500-3516），与 WebSocket close frame 路径统一为同一类型，可通过 `errors.As(err, &de)` 取出数值码。
 - 行为变化：WebSocket 收到 close frame 时，`Recv` 不再返回笼统的 `"connection closed"`，而是带数值码的 `*DisconnectError`（reason 取自 close frame 文本，为空时为 `"disconnected (code: <n>)"`，不再保证包含 `connection closed` 字样）；gRPC 收到带 `disconnect_code` metadata 的错误信封时，错误处理器收到 `*DisconnectError` 而非 `"server error: ..."`。缺失/畸形 metadata 时保持原有行为。
 
 ### Client 接口新增方法（对自定义实现是 breaking）

@@ -4,6 +4,12 @@
 // 	protoc        (unknown)
 // source: messageloop/client/v2/service.proto
 
+// MessageLoop client protocol v2
+//
+// Envelopes for the bidirectional client stream: connect, subscribe,
+// publish, RPC, survey, presence, heartbeat, and connection move guidance.
+// A client session runs over the single MessageLoop streaming RPC.
+
 package clientv2
 
 import (
@@ -26,10 +32,13 @@ type RecoverState int32
 
 const (
 	RecoverState_RECOVER_STATE_UNSPECIFIED RecoverState = 0
-	RecoverState_RECOVER_STATE_NONE        RecoverState = 1
-	RecoverState_RECOVER_STATE_PENDING     RecoverState = 2
-	RecoverState_RECOVER_STATE_SKIPPED     RecoverState = 3
-	RecoverState_RECOVER_STATE_FAILED      RecoverState = 4
+	// No channel in the request asked for recovery.
+	RecoverState_RECOVER_STATE_NONE RecoverState = 1
+	// At least one channel is replaying history; RecoverComplete frames
+	// follow.
+	RecoverState_RECOVER_STATE_PENDING RecoverState = 2
+	// Recovery was skipped for at least one channel.
+	RecoverState_RECOVER_STATE_SKIPPED RecoverState = 3
 )
 
 // Enum value maps for RecoverState.
@@ -39,14 +48,12 @@ var (
 		1: "RECOVER_STATE_NONE",
 		2: "RECOVER_STATE_PENDING",
 		3: "RECOVER_STATE_SKIPPED",
-		4: "RECOVER_STATE_FAILED",
 	}
 	RecoverState_value = map[string]int32{
 		"RECOVER_STATE_UNSPECIFIED": 0,
 		"RECOVER_STATE_NONE":        1,
 		"RECOVER_STATE_PENDING":     2,
 		"RECOVER_STATE_SKIPPED":     3,
-		"RECOVER_STATE_FAILED":      4,
 	}
 )
 
@@ -77,14 +84,70 @@ func (RecoverState) EnumDescriptor() ([]byte, []int) {
 	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{0}
 }
 
-// RedirectReason：服务端要求客户端迁移连接的原因。
+// Why the server changed a subscription on its own initiative (PRR-11).
+type SubscriptionReason int32
+
+const (
+	SubscriptionReason_SUBSCRIPTION_REASON_UNSPECIFIED SubscriptionReason = 0
+	// The Server API's Subscribe / Unsubscribe RPC changed the subscription.
+	SubscriptionReason_SUBSCRIPTION_REASON_SERVER_API SubscriptionReason = 1
+	// A SubRefresh re-validation was rejected by the authorization backend and
+	// the subscription was revoked.
+	SubscriptionReason_SUBSCRIPTION_REASON_ACL_REVOKED SubscriptionReason = 2
+)
+
+// Enum value maps for SubscriptionReason.
+var (
+	SubscriptionReason_name = map[int32]string{
+		0: "SUBSCRIPTION_REASON_UNSPECIFIED",
+		1: "SUBSCRIPTION_REASON_SERVER_API",
+		2: "SUBSCRIPTION_REASON_ACL_REVOKED",
+	}
+	SubscriptionReason_value = map[string]int32{
+		"SUBSCRIPTION_REASON_UNSPECIFIED": 0,
+		"SUBSCRIPTION_REASON_SERVER_API":  1,
+		"SUBSCRIPTION_REASON_ACL_REVOKED": 2,
+	}
+)
+
+func (x SubscriptionReason) Enum() *SubscriptionReason {
+	p := new(SubscriptionReason)
+	*p = x
+	return p
+}
+
+func (x SubscriptionReason) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SubscriptionReason) Descriptor() protoreflect.EnumDescriptor {
+	return file_messageloop_client_v2_service_proto_enumTypes[1].Descriptor()
+}
+
+func (SubscriptionReason) Type() protoreflect.EnumType {
+	return &file_messageloop_client_v2_service_proto_enumTypes[1]
+}
+
+func (x SubscriptionReason) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SubscriptionReason.Descriptor instead.
+func (SubscriptionReason) EnumDescriptor() ([]byte, []int) {
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{1}
+}
+
+// Why the server asks the client to move its connection.
 type RedirectReason int32
 
 const (
 	RedirectReason_REDIRECT_REASON_UNSPECIFIED RedirectReason = 0
-	RedirectReason_REDIRECT_REASON_DRAIN       RedirectReason = 1 // 节点排空（设计 §3.3；发送点 S1M-15/19）
-	RedirectReason_REDIRECT_REASON_WRONG_CELL  RedirectReason = 2 // 命名空间归属其他 Cell（设计 §3.6；发送点 S1M-15/19）
-	RedirectReason_REDIRECT_REASON_SERVER_BUSY RedirectReason = 3 // 准入控制拒绝，对应断连码 3515
+	// The node is draining, e.g. for shutdown.
+	RedirectReason_REDIRECT_REASON_DRAIN RedirectReason = 1
+	// The session's namespace belongs to another cell.
+	RedirectReason_REDIRECT_REASON_WRONG_CELL RedirectReason = 2
+	// Admission control rejected the connect; followed by a 3515 disconnect.
+	RedirectReason_REDIRECT_REASON_SERVER_BUSY RedirectReason = 3
 )
 
 // Enum value maps for RedirectReason.
@@ -114,11 +177,11 @@ func (x RedirectReason) String() string {
 }
 
 func (RedirectReason) Descriptor() protoreflect.EnumDescriptor {
-	return file_messageloop_client_v2_service_proto_enumTypes[1].Descriptor()
+	return file_messageloop_client_v2_service_proto_enumTypes[2].Descriptor()
 }
 
 func (RedirectReason) Type() protoreflect.EnumType {
-	return &file_messageloop_client_v2_service_proto_enumTypes[1]
+	return &file_messageloop_client_v2_service_proto_enumTypes[2]
 }
 
 func (x RedirectReason) Number() protoreflect.EnumNumber {
@@ -127,14 +190,75 @@ func (x RedirectReason) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RedirectReason.Descriptor instead.
 func (RedirectReason) EnumDescriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{1}
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{2}
 }
 
-// 客户端 -> 服务端
+// The action of one presence event. The values are unprefixed so the JSON
+// wire renders exactly "JOIN"/"LEAVE"/"UPDATE" (spec §2's wire contract,
+// protojson emits the enum value name); the standard buf prefix rule is
+// waived deliberately.
+type PresenceAction int32
+
+const (
+	// buf:lint:ignore ENUM_VALUE_PREFIX
+	PresenceAction_PRESENCE_ACTION_UNSPECIFIED PresenceAction = 0
+	// buf:lint:ignore ENUM_VALUE_PREFIX
+	PresenceAction_JOIN PresenceAction = 1
+	// buf:lint:ignore ENUM_VALUE_PREFIX
+	PresenceAction_LEAVE PresenceAction = 2
+	// A member's data changed; the session stays present (PRR-09).
+	// buf:lint:ignore ENUM_VALUE_PREFIX
+	PresenceAction_UPDATE PresenceAction = 3
+)
+
+// Enum value maps for PresenceAction.
+var (
+	PresenceAction_name = map[int32]string{
+		0: "PRESENCE_ACTION_UNSPECIFIED",
+		1: "JOIN",
+		2: "LEAVE",
+		3: "UPDATE",
+	}
+	PresenceAction_value = map[string]int32{
+		"PRESENCE_ACTION_UNSPECIFIED": 0,
+		"JOIN":                        1,
+		"LEAVE":                       2,
+		"UPDATE":                      3,
+	}
+)
+
+func (x PresenceAction) Enum() *PresenceAction {
+	p := new(PresenceAction)
+	*p = x
+	return p
+}
+
+func (x PresenceAction) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (PresenceAction) Descriptor() protoreflect.EnumDescriptor {
+	return file_messageloop_client_v2_service_proto_enumTypes[3].Descriptor()
+}
+
+func (PresenceAction) Type() protoreflect.EnumType {
+	return &file_messageloop_client_v2_service_proto_enumTypes[3]
+}
+
+func (x PresenceAction) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use PresenceAction.Descriptor instead.
+func (PresenceAction) EnumDescriptor() ([]byte, []int) {
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{3}
+}
+
+// A message sent from the client to the server.
 type InboundMessage struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	Id    string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	Time  uint64                 `protobuf:"varint,2,opt,name=time,proto3" json:"time,omitempty"`
+	// Client-assigned envelope ID. Reply envelopes echo it for correlation.
+	Id string `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
 	// Types that are valid to be assigned to Envelope:
 	//
 	//	*InboundMessage_Connect
@@ -148,6 +272,7 @@ type InboundMessage struct {
 	//	*InboundMessage_Ping
 	//	*InboundMessage_Pong
 	//	*InboundMessage_PresenceQuery
+	//	*InboundMessage_PresenceUpdate
 	Envelope      isInboundMessage_Envelope `protobuf_oneof:"envelope"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -188,13 +313,6 @@ func (x *InboundMessage) GetId() string {
 		return x.Id
 	}
 	return ""
-}
-
-func (x *InboundMessage) GetTime() uint64 {
-	if x != nil {
-		return x.Time
-	}
-	return 0
 }
 
 func (x *InboundMessage) GetEnvelope() isInboundMessage_Envelope {
@@ -303,6 +421,15 @@ func (x *InboundMessage) GetPresenceQuery() *PresenceQuery {
 	return nil
 }
 
+func (x *InboundMessage) GetPresenceUpdate() *PresenceUpdate {
+	if x != nil {
+		if x, ok := x.Envelope.(*InboundMessage_PresenceUpdate); ok {
+			return x.PresenceUpdate
+		}
+	}
+	return nil
+}
+
 type isInboundMessage_Envelope interface {
 	isInboundMessage_Envelope()
 }
@@ -351,6 +478,10 @@ type InboundMessage_PresenceQuery struct {
 	PresenceQuery *PresenceQuery `protobuf:"bytes,13,opt,name=presence_query,json=presenceQuery,proto3,oneof"`
 }
 
+type InboundMessage_PresenceUpdate struct {
+	PresenceUpdate *PresenceUpdate `protobuf:"bytes,14,opt,name=presence_update,json=presenceUpdate,proto3,oneof"`
+}
+
 func (*InboundMessage_Connect) isInboundMessage_Envelope() {}
 
 func (*InboundMessage_Subscribe) isInboundMessage_Envelope() {}
@@ -373,11 +504,16 @@ func (*InboundMessage_Pong) isInboundMessage_Envelope() {}
 
 func (*InboundMessage_PresenceQuery) isInboundMessage_Envelope() {}
 
-// 服务端 -> 客户端
+func (*InboundMessage_PresenceUpdate) isInboundMessage_Envelope() {}
+
+// A message sent from the server to the client.
 type OutboundMessage struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	Id    string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	Time  uint64                 `protobuf:"varint,2,opt,name=time,proto3" json:"time,omitempty"`
+	// Envelope ID: echoes the ID of the request it answers; server-generated
+	// otherwise.
+	Id string `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	// Server-assigned timestamp, Unix epoch milliseconds.
+	Time uint64 `protobuf:"varint,2,opt,name=time,proto3" json:"time,omitempty"`
 	// Types that are valid to be assigned to Envelope:
 	//
 	//	*OutboundMessage_Error
@@ -390,15 +526,16 @@ type OutboundMessage struct {
 	//	*OutboundMessage_RpcReply
 	//	*OutboundMessage_SubRefreshAck
 	//	*OutboundMessage_SurveyRequest
-	//	*OutboundMessage_SurveyReply
 	//	*OutboundMessage_SurveyResult
-	//	*OutboundMessage_Presence
+	//	*OutboundMessage_PresenceSnapshot
 	//	*OutboundMessage_PresenceEvent
 	//	*OutboundMessage_Ping
 	//	*OutboundMessage_Pong
 	//	*OutboundMessage_GapNotice
 	//	*OutboundMessage_Redirect
 	//	*OutboundMessage_PresenceBatch
+	//	*OutboundMessage_Subscribed
+	//	*OutboundMessage_Unsubscribed
 	Envelope      isOutboundMessage_Envelope `protobuf_oneof:"envelope"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -500,7 +637,7 @@ func (x *OutboundMessage) GetPublishAck() *PublishAck {
 	return nil
 }
 
-func (x *OutboundMessage) GetPublication() *Publication {
+func (x *OutboundMessage) GetPublication() *MessageBatch {
 	if x != nil {
 		if x, ok := x.Envelope.(*OutboundMessage_Publication); ok {
 			return x.Publication
@@ -545,15 +682,6 @@ func (x *OutboundMessage) GetSurveyRequest() *SurveyRequest {
 	return nil
 }
 
-func (x *OutboundMessage) GetSurveyReply() *SurveyReply {
-	if x != nil {
-		if x, ok := x.Envelope.(*OutboundMessage_SurveyReply); ok {
-			return x.SurveyReply
-		}
-	}
-	return nil
-}
-
 func (x *OutboundMessage) GetSurveyResult() *SurveyResult {
 	if x != nil {
 		if x, ok := x.Envelope.(*OutboundMessage_SurveyResult); ok {
@@ -563,10 +691,10 @@ func (x *OutboundMessage) GetSurveyResult() *SurveyResult {
 	return nil
 }
 
-func (x *OutboundMessage) GetPresence() *PresenceSnapshot {
+func (x *OutboundMessage) GetPresenceSnapshot() *PresenceSnapshot {
 	if x != nil {
-		if x, ok := x.Envelope.(*OutboundMessage_Presence); ok {
-			return x.Presence
+		if x, ok := x.Envelope.(*OutboundMessage_PresenceSnapshot); ok {
+			return x.PresenceSnapshot
 		}
 	}
 	return nil
@@ -626,6 +754,24 @@ func (x *OutboundMessage) GetPresenceBatch() *PresenceBatch {
 	return nil
 }
 
+func (x *OutboundMessage) GetSubscribed() *Subscribed {
+	if x != nil {
+		if x, ok := x.Envelope.(*OutboundMessage_Subscribed); ok {
+			return x.Subscribed
+		}
+	}
+	return nil
+}
+
+func (x *OutboundMessage) GetUnsubscribed() *Unsubscribed {
+	if x != nil {
+		if x, ok := x.Envelope.(*OutboundMessage_Unsubscribed); ok {
+			return x.Unsubscribed
+		}
+	}
+	return nil
+}
+
 type isOutboundMessage_Envelope interface {
 	isOutboundMessage_Envelope()
 }
@@ -651,7 +797,7 @@ type OutboundMessage_PublishAck struct {
 }
 
 type OutboundMessage_Publication struct {
-	Publication *Publication `protobuf:"bytes,8,opt,name=publication,proto3,oneof"`
+	Publication *MessageBatch `protobuf:"bytes,8,opt,name=publication,proto3,oneof"`
 }
 
 type OutboundMessage_RecoverComplete struct {
@@ -670,16 +816,14 @@ type OutboundMessage_SurveyRequest struct {
 	SurveyRequest *SurveyRequest `protobuf:"bytes,12,opt,name=survey_request,json=surveyRequest,proto3,oneof"`
 }
 
-type OutboundMessage_SurveyReply struct {
-	SurveyReply *SurveyReply `protobuf:"bytes,13,opt,name=survey_reply,json=surveyReply,proto3,oneof"`
-}
-
 type OutboundMessage_SurveyResult struct {
 	SurveyResult *SurveyResult `protobuf:"bytes,14,opt,name=survey_result,json=surveyResult,proto3,oneof"`
 }
 
-type OutboundMessage_Presence struct {
-	Presence *PresenceSnapshot `protobuf:"bytes,15,opt,name=presence,proto3,oneof"`
+type OutboundMessage_PresenceSnapshot struct {
+	// Presence snapshot of one channel: pushed after Connected, after
+	// SubscribeAck, and as the answer to PresenceQuery.
+	PresenceSnapshot *PresenceSnapshot `protobuf:"bytes,15,opt,name=presence_snapshot,json=presenceSnapshot,proto3,oneof"`
 }
 
 type OutboundMessage_PresenceEvent struct {
@@ -699,11 +843,23 @@ type OutboundMessage_GapNotice struct {
 }
 
 type OutboundMessage_Redirect struct {
-	Redirect *Redirect `protobuf:"bytes,20,opt,name=redirect,proto3,oneof"` // 排空 / 跨 Cell / 限流时的迁移指引，随后以 3515/3516 断连
+	Redirect *Redirect `protobuf:"bytes,20,opt,name=redirect,proto3,oneof"` // Connection move guidance on drain, cross-cell routing, or admission rejection; followed by a 3515/3516 disconnect.
 }
 
 type OutboundMessage_PresenceBatch struct {
-	PresenceBatch *PresenceBatch `protobuf:"bytes,21,opt,name=presence_batch,json=presenceBatch,proto3,oneof"` // presence 攒批合帧
+	PresenceBatch *PresenceBatch `protobuf:"bytes,21,opt,name=presence_batch,json=presenceBatch,proto3,oneof"` // Batched presence join/leave/update events.
+}
+
+type OutboundMessage_Subscribed struct {
+	// Server-initiated subscription change notifications (PRR-11): sent when
+	// the Server API adds or removes a subscription of this session, or when
+	// a SubRefresh re-validation revokes one. Client-initiated subscribe and
+	// unsubscribe keep their own ack envelopes and never duplicate these.
+	Subscribed *Subscribed `protobuf:"bytes,22,opt,name=subscribed,proto3,oneof"`
+}
+
+type OutboundMessage_Unsubscribed struct {
+	Unsubscribed *Unsubscribed `protobuf:"bytes,23,opt,name=unsubscribed,proto3,oneof"`
 }
 
 func (*OutboundMessage_Error) isOutboundMessage_Envelope() {}
@@ -726,11 +882,9 @@ func (*OutboundMessage_SubRefreshAck) isOutboundMessage_Envelope() {}
 
 func (*OutboundMessage_SurveyRequest) isOutboundMessage_Envelope() {}
 
-func (*OutboundMessage_SurveyReply) isOutboundMessage_Envelope() {}
-
 func (*OutboundMessage_SurveyResult) isOutboundMessage_Envelope() {}
 
-func (*OutboundMessage_Presence) isOutboundMessage_Envelope() {}
+func (*OutboundMessage_PresenceSnapshot) isOutboundMessage_Envelope() {}
 
 func (*OutboundMessage_PresenceEvent) isOutboundMessage_Envelope() {}
 
@@ -744,6 +898,10 @@ func (*OutboundMessage_Redirect) isOutboundMessage_Envelope() {}
 
 func (*OutboundMessage_PresenceBatch) isOutboundMessage_Envelope() {}
 
+func (*OutboundMessage_Subscribed) isOutboundMessage_Envelope() {}
+
+func (*OutboundMessage_Unsubscribed) isOutboundMessage_Envelope() {}
+
 type Connect struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	ClientId      string                 `protobuf:"bytes,1,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
@@ -751,9 +909,12 @@ type Connect struct {
 	Token         string                 `protobuf:"bytes,3,opt,name=token,proto3" json:"token,omitempty"`
 	Version       string                 `protobuf:"bytes,4,opt,name=version,proto3" json:"version,omitempty"`
 	Subscriptions []*Subscription        `protobuf:"bytes,5,rep,name=subscriptions,proto3" json:"subscriptions,omitempty"`
-	SessionId     string                 `protobuf:"bytes,6,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"` // 上次会话 ID，为空表示新连接
-	Caps          []string               `protobuf:"bytes,7,rep,name=caps,proto3" json:"caps,omitempty"`
-	CellId        string                 `protobuf:"bytes,8,opt,name=cell_id,json=cellId,proto3" json:"cell_id,omitempty"` // resume 时回带被恢复会话的 Connected.cell_id；新连接不带（设计 §3.6 Cell）
+	// Session ID of a previous connection, to resume that session; empty for a
+	// new connection.
+	SessionId string `protobuf:"bytes,6,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// On resume, carries back the Connected.cell_id of the resumed session;
+	// absent on new connections.
+	CellId        string `protobuf:"bytes,8,opt,name=cell_id,json=cellId,proto3" json:"cell_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -830,13 +991,6 @@ func (x *Connect) GetSessionId() string {
 	return ""
 }
 
-func (x *Connect) GetCaps() []string {
-	if x != nil {
-		return x.Caps
-	}
-	return nil
-}
-
 func (x *Connect) GetCellId() string {
 	if x != nil {
 		return x.CellId
@@ -845,13 +999,19 @@ func (x *Connect) GetCellId() string {
 }
 
 type Connected struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	Subscriptions []*Subscription        `protobuf:"bytes,2,rep,name=subscriptions,proto3" json:"subscriptions,omitempty"`                // 必须带回 ephemeral
-	Resumed       bool                   `protobuf:"varint,3,opt,name=resumed,proto3" json:"resumed,omitempty"`                           // 是否成功恢复会话
-	StreamEpoch   string                 `protobuf:"bytes,4,opt,name=stream_epoch,json=streamEpoch,proto3" json:"stream_epoch,omitempty"` // broker 实例标识，用于防止重启后 offset 混淆
-	AcceptedCaps  []string               `protobuf:"bytes,5,rep,name=accepted_caps,json=acceptedCaps,proto3" json:"accepted_caps,omitempty"`
-	CellId        string                 `protobuf:"bytes,6,opt,name=cell_id,json=cellId,proto3" json:"cell_id,omitempty"` // 本会话归属 Cell 的标识，客户端 resume 时回带到 Connect.cell_id（设计 §3.6 Cell）
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	SessionId string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// The session's subscriptions, with the authoritative ephemeral flag of
+	// each stored subscription.
+	Subscriptions []*Subscription `protobuf:"bytes,2,rep,name=subscriptions,proto3" json:"subscriptions,omitempty"`
+	// True when an existing session was resumed rather than a new one created.
+	Resumed bool `protobuf:"varint,3,opt,name=resumed,proto3" json:"resumed,omitempty"`
+	// Identity of the current stream epoch; lets the client avoid mixing
+	// offsets recorded before a server restart.
+	StreamEpoch string `protobuf:"bytes,4,opt,name=stream_epoch,json=streamEpoch,proto3" json:"stream_epoch,omitempty"`
+	// Identifier of the cell hosting this session; the client carries it back
+	// in Connect.cell_id when resuming.
+	CellId        string `protobuf:"bytes,6,opt,name=cell_id,json=cellId,proto3" json:"cell_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -914,13 +1074,6 @@ func (x *Connected) GetStreamEpoch() string {
 	return ""
 }
 
-func (x *Connected) GetAcceptedCaps() []string {
-	if x != nil {
-		return x.AcceptedCaps
-	}
-	return nil
-}
-
 func (x *Connected) GetCellId() string {
 	if x != nil {
 		return x.CellId
@@ -928,14 +1081,31 @@ func (x *Connected) GetCellId() string {
 	return ""
 }
 
+// One subscription entry, in a request or echoed in an ack.
 type Subscription struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Channel       string                 `protobuf:"bytes,1,opt,name=channel,proto3" json:"channel,omitempty"`
-	Ephemeral     bool                   `protobuf:"varint,2,opt,name=ephemeral,proto3" json:"ephemeral,omitempty"`
-	Token         string                 `protobuf:"bytes,3,opt,name=token,proto3" json:"token,omitempty"`
-	Recover       bool                   `protobuf:"varint,4,opt,name=recover,proto3" json:"recover,omitempty"` // 是否需要恢复离线消息
-	Cursor        *v2.Position           `protobuf:"bytes,5,opt,name=cursor,proto3" json:"cursor,omitempty"`    // 恢复起点提示；unset 表示无提示
-	Fresh         bool                   `protobuf:"varint,6,opt,name=fresh,proto3" json:"fresh,omitempty"`     // 显式从头；禁止用 cursor.offset==0 表示从头
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Channel   string                 `protobuf:"bytes,1,opt,name=channel,proto3" json:"channel,omitempty"`
+	Ephemeral bool                   `protobuf:"varint,2,opt,name=ephemeral,proto3" json:"ephemeral,omitempty"`
+	Token     string                 `protobuf:"bytes,3,opt,name=token,proto3" json:"token,omitempty"`
+	// True when the client wants offline messages replayed.
+	Recover bool `protobuf:"varint,4,opt,name=recover,proto3" json:"recover,omitempty"`
+	// Recovery start hint; unset means no hint.
+	Cursor *v2.Position `protobuf:"bytes,5,opt,name=cursor,proto3" json:"cursor,omitempty"`
+	// Explicit request to start from the beginning of the stream; never
+	// express this as cursor.offset == 0.
+	Fresh bool `protobuf:"varint,6,opt,name=fresh,proto3" json:"fresh,omitempty"`
+	// Replay the newest N retained messages for a fresh subscription, then
+	// continue live. Ignored when a recovery position exists (cursor,
+	// server-recorded offset or resume snapshot) and when fresh is set (fresh
+	// is the explicit from-the-start request and wins). Mutually exclusive
+	// with since_time: setting both is a BAD_REQUEST rejection.
+	Rewind uint32 `protobuf:"varint,7,opt,name=rewind,proto3" json:"rewind,omitempty"`
+	// Replay messages published at or after this Unix epoch millisecond
+	// timestamp, then continue live. Same precedence rules as rewind: any
+	// recovery position wins and fresh wins; mutually exclusive with rewind.
+	// A start earlier than the retained head replays from the head and is
+	// reported as a head-trimmed gap.
+	SinceTime     uint64 `protobuf:"varint,8,opt,name=since_time,json=sinceTime,proto3" json:"since_time,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1012,6 +1182,20 @@ func (x *Subscription) GetFresh() bool {
 	return false
 }
 
+func (x *Subscription) GetRewind() uint32 {
+	if x != nil {
+		return x.Rewind
+	}
+	return 0
+}
+
+func (x *Subscription) GetSinceTime() uint64 {
+	if x != nil {
+		return x.SinceTime
+	}
+	return 0
+}
+
 type Subscribe struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Subscriptions []*Subscription        `protobuf:"bytes,1,rep,name=subscriptions,proto3" json:"subscriptions,omitempty"`
@@ -1059,10 +1243,13 @@ func (x *Subscribe) GetSubscriptions() []*Subscription {
 type SubscribeAck struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Subscriptions []*Subscription        `protobuf:"bytes,1,rep,name=subscriptions,proto3" json:"subscriptions,omitempty"`
-	Recover       RecoverState           `protobuf:"varint,2,opt,name=recover,proto3,enum=messageloop.client.v2.RecoverState" json:"recover,omitempty"` // 批量里任一频道 pending 则 PENDING
-	StreamEpoch   string                 `protobuf:"bytes,3,opt,name=stream_epoch,json=streamEpoch,proto3" json:"stream_epoch,omitempty"`
-	Presence      []*PresenceSnapshot    `protobuf:"bytes,4,rep,name=presence,proto3" json:"presence,omitempty"` // 仅精确且非 ephemeral
-	Error         *v2.Error              `protobuf:"bytes,5,opt,name=error,proto3" json:"error,omitempty"`       // 仅 recover=FAILED 时
+	// Aggregate recovery outcome for the request: PENDING when any channel has
+	// recovery pending.
+	Recover     RecoverState `protobuf:"varint,2,opt,name=recover,proto3,enum=messageloop.client.v2.RecoverState" json:"recover,omitempty"`
+	StreamEpoch string       `protobuf:"bytes,3,opt,name=stream_epoch,json=streamEpoch,proto3" json:"stream_epoch,omitempty"`
+	// Catch-up presence snapshots, only for exact channels that are tracked
+	// for presence (never wildcard or ephemeral).
+	Presence      []*PresenceSnapshot `protobuf:"bytes,4,rep,name=presence,proto3" json:"presence,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1125,16 +1312,13 @@ func (x *SubscribeAck) GetPresence() []*PresenceSnapshot {
 	return nil
 }
 
-func (x *SubscribeAck) GetError() *v2.Error {
-	if x != nil {
-		return x.Error
-	}
-	return nil
-}
-
 type Unsubscribe struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Subscriptions []*Subscription        `protobuf:"bytes,1,rep,name=subscriptions,proto3" json:"subscriptions,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Channels to unsubscribe from, exactly as subscribed (a wildcard pattern
+	// names the pattern itself). A channel the session does not hold is
+	// reported as a per-channel top-level Error and never enters the
+	// UnsubscribeAck.
+	Channels      []string `protobuf:"bytes,1,rep,name=channels,proto3" json:"channels,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1169,16 +1353,19 @@ func (*Unsubscribe) Descriptor() ([]byte, []int) {
 	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{7}
 }
 
-func (x *Unsubscribe) GetSubscriptions() []*Subscription {
+func (x *Unsubscribe) GetChannels() []string {
 	if x != nil {
-		return x.Subscriptions
+		return x.Channels
 	}
 	return nil
 }
 
 type UnsubscribeAck struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Subscriptions []*Subscription        `protobuf:"bytes,1,rep,name=subscriptions,proto3" json:"subscriptions,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The channels of the request that were successfully unsubscribed. A
+	// channel that failed is reported as a top-level Error envelope with the
+	// channel in Error.metadata instead.
+	Channels      []string `protobuf:"bytes,1,rep,name=channels,proto3" json:"channels,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1213,28 +1400,149 @@ func (*UnsubscribeAck) Descriptor() ([]byte, []int) {
 	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{8}
 }
 
-func (x *UnsubscribeAck) GetSubscriptions() []*Subscription {
+func (x *UnsubscribeAck) GetChannels() []string {
+	if x != nil {
+		return x.Channels
+	}
+	return nil
+}
+
+// Server-initiated subscription additions (PRR-11): one envelope per Server
+// API Subscribe command, carrying the added subscriptions as the server sees
+// them (channel plus the stored flags; request-time replay hints are not
+// part of the stored entry).
+type Subscribed struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The subscriptions that were added.
+	Subscriptions []*Subscription `protobuf:"bytes,1,rep,name=subscriptions,proto3" json:"subscriptions,omitempty"`
+	// Why the server added them.
+	Reason        SubscriptionReason `protobuf:"varint,2,opt,name=reason,proto3,enum=messageloop.client.v2.SubscriptionReason" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Subscribed) Reset() {
+	*x = Subscribed{}
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Subscribed) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Subscribed) ProtoMessage() {}
+
+func (x *Subscribed) ProtoReflect() protoreflect.Message {
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Subscribed.ProtoReflect.Descriptor instead.
+func (*Subscribed) Descriptor() ([]byte, []int) {
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *Subscribed) GetSubscriptions() []*Subscription {
 	if x != nil {
 		return x.Subscriptions
 	}
 	return nil
 }
 
+func (x *Subscribed) GetReason() SubscriptionReason {
+	if x != nil {
+		return x.Reason
+	}
+	return SubscriptionReason_SUBSCRIPTION_REASON_UNSPECIFIED
+}
+
+// Server-initiated subscription removals (PRR-11): one envelope per Server
+// API Unsubscribe command or SubRefresh revocation, naming the channels that
+// were removed.
+type Unsubscribed struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The channels that were removed.
+	Channels []string `protobuf:"bytes,1,rep,name=channels,proto3" json:"channels,omitempty"`
+	// Why the server removed them.
+	Reason        SubscriptionReason `protobuf:"varint,2,opt,name=reason,proto3,enum=messageloop.client.v2.SubscriptionReason" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Unsubscribed) Reset() {
+	*x = Unsubscribed{}
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Unsubscribed) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Unsubscribed) ProtoMessage() {}
+
+func (x *Unsubscribed) ProtoReflect() protoreflect.Message {
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Unsubscribed.ProtoReflect.Descriptor instead.
+func (*Unsubscribed) Descriptor() ([]byte, []int) {
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *Unsubscribed) GetChannels() []string {
+	if x != nil {
+		return x.Channels
+	}
+	return nil
+}
+
+func (x *Unsubscribed) GetReason() SubscriptionReason {
+	if x != nil {
+		return x.Reason
+	}
+	return SubscriptionReason_SUBSCRIPTION_REASON_UNSPECIFIED
+}
+
+// Final report for one channel's recovery; exactly one is sent per
+// recover=true channel.
 type RecoverComplete struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Channel       string                 `protobuf:"bytes,1,opt,name=channel,proto3" json:"channel,omitempty"`
-	Position      *v2.Position           `protobuf:"bytes,2,opt,name=position,proto3" json:"position,omitempty"`
-	Truncated     bool                   `protobuf:"varint,3,opt,name=truncated,proto3" json:"truncated,omitempty"`
-	Gap           bool                   `protobuf:"varint,4,opt,name=gap,proto3" json:"gap,omitempty"`
-	GapReason     v2.GapReason           `protobuf:"varint,5,opt,name=gap_reason,json=gapReason,proto3,enum=messageloop.shared.v2.GapReason" json:"gap_reason,omitempty"`
-	Error         *v2.Error              `protobuf:"bytes,6,opt,name=error,proto3" json:"error,omitempty"` // SKIPPED/FAILED 细节
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Channel string                 `protobuf:"bytes,1,opt,name=channel,proto3" json:"channel,omitempty"`
+	// The recovery checkpoint the channel ended at.
+	Position *v2.Position `protobuf:"bytes,2,opt,name=position,proto3" json:"position,omitempty"`
+	// True when the replay was truncated by a limit.
+	Truncated bool `protobuf:"varint,3,opt,name=truncated,proto3" json:"truncated,omitempty"`
+	// True when the replay skipped over a gap.
+	Gap       bool         `protobuf:"varint,4,opt,name=gap,proto3" json:"gap,omitempty"`
+	GapReason v2.GapReason `protobuf:"varint,5,opt,name=gap_reason,json=gapReason,proto3,enum=messageloop.shared.v2.GapReason" json:"gap_reason,omitempty"`
+	// Failure or skip details; set when the outcome is FAILED or SKIPPED.
+	Error         *v2.Error `protobuf:"bytes,6,opt,name=error,proto3" json:"error,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RecoverComplete) Reset() {
 	*x = RecoverComplete{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[9]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1246,7 +1554,7 @@ func (x *RecoverComplete) String() string {
 func (*RecoverComplete) ProtoMessage() {}
 
 func (x *RecoverComplete) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[9]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1259,7 +1567,7 @@ func (x *RecoverComplete) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecoverComplete.ProtoReflect.Descriptor instead.
 func (*RecoverComplete) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{9}
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *RecoverComplete) GetChannel() string {
@@ -1304,8 +1612,10 @@ func (x *RecoverComplete) GetError() *v2.Error {
 	return nil
 }
 
-// GapNotice：重连 catch-up 检出洞（C6）。position = 最后已知安全位置；
-// offset 缺省 = 未知。它是通知：不进消息流，不与回放消息排序。
+// Sent when reconnect catch-up detected a gap in the replayed range. It is a
+// notification only: it does not enter the message stream and is not ordered
+// against replayed messages. position is the last known safe position; an
+// unset position.offset means the offset is unknown.
 type GapNotice struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Channel       string                 `protobuf:"bytes,1,opt,name=channel,proto3" json:"channel,omitempty"`
@@ -1317,7 +1627,7 @@ type GapNotice struct {
 
 func (x *GapNotice) Reset() {
 	*x = GapNotice{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[10]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1329,7 +1639,7 @@ func (x *GapNotice) String() string {
 func (*GapNotice) ProtoMessage() {}
 
 func (x *GapNotice) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[10]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1342,7 +1652,7 @@ func (x *GapNotice) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GapNotice.ProtoReflect.Descriptor instead.
 func (*GapNotice) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{10}
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *GapNotice) GetChannel() string {
@@ -1366,21 +1676,28 @@ func (x *GapNotice) GetGapReason() v2.GapReason {
 	return v2.GapReason(0)
 }
 
-// Redirect：连接迁移指引，随后以断连码 3515/3516 关闭。发送次序固定：
-// 先发本信封，再发携带断连码的 Error 信封并关闭传输；客户端可重连，
-// 且必须遵循 retry_after_ms。本 PR 不加发送点（S1M-15/19 落地）。
+// Connection move guidance. The server always sends this envelope first and
+// then closes the connection with the matching disconnect code (3515 or
+// 3516). The client may reconnect and must wait retry_after_ms first. The
+// server emits it in three cases: drain, cross-cell routing, and admission
+// rejection.
 type Redirect struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Endpoint      string                 `protobuf:"bytes,1,opt,name=endpoint,proto3" json:"endpoint,omitempty"`                                // 建议重连的传输地址
-	RetryAfterMs  uint32                 `protobuf:"varint,2,opt,name=retry_after_ms,json=retryAfterMs,proto3" json:"retry_after_ms,omitempty"` // 重连前需等待的毫秒数
-	Reason        RedirectReason         `protobuf:"varint,3,opt,name=reason,proto3,enum=messageloop.client.v2.RedirectReason" json:"reason,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Transport address to reconnect to. Empty for DRAIN and SERVER_BUSY
+	// (they steer reconnect timing, not destination); for WRONG_CELL it is
+	// the owning cell's endpoint when configured, empty when the client
+	// should retry its own entry point.
+	Endpoint string `protobuf:"bytes,1,opt,name=endpoint,proto3" json:"endpoint,omitempty"`
+	// Milliseconds to wait before reconnecting.
+	RetryAfterMs  uint32         `protobuf:"varint,2,opt,name=retry_after_ms,json=retryAfterMs,proto3" json:"retry_after_ms,omitempty"`
+	Reason        RedirectReason `protobuf:"varint,3,opt,name=reason,proto3,enum=messageloop.client.v2.RedirectReason" json:"reason,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Redirect) Reset() {
 	*x = Redirect{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[11]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1392,7 +1709,7 @@ func (x *Redirect) String() string {
 func (*Redirect) ProtoMessage() {}
 
 func (x *Redirect) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[11]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1405,7 +1722,7 @@ func (x *Redirect) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Redirect.ProtoReflect.Descriptor instead.
 func (*Redirect) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{11}
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *Redirect) GetEndpoint() string {
@@ -1430,20 +1747,33 @@ func (x *Redirect) GetReason() RedirectReason {
 }
 
 type Publish struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	Channel        string                 `protobuf:"bytes,1,opt,name=channel,proto3" json:"channel,omitempty"`
-	Payload        *v2.Payload            `protobuf:"bytes,2,opt,name=payload,proto3" json:"payload,omitempty"`
-	Metadata       *v2.Metadata           `protobuf:"bytes,3,opt,name=metadata,proto3" json:"metadata,omitempty"`
-	Token          string                 `protobuf:"bytes,4,opt,name=token,proto3" json:"token,omitempty"`
-	Transient      bool                   `protobuf:"varint,5,opt,name=transient,proto3" json:"transient,omitempty"`
-	IdempotencyKey string                 `protobuf:"bytes,6,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Channel   string                 `protobuf:"bytes,1,opt,name=channel,proto3" json:"channel,omitempty"`
+	Payload   *v2.Payload            `protobuf:"bytes,2,opt,name=payload,proto3" json:"payload,omitempty"`
+	Metadata  *v2.Metadata           `protobuf:"bytes,3,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	Token     string                 `protobuf:"bytes,4,opt,name=token,proto3" json:"token,omitempty"`
+	Transient bool                   `protobuf:"varint,5,opt,name=transient,proto3" json:"transient,omitempty"`
+	// Idempotent publishing key. Publications with the same (channel,
+	// idempotency_key) pair are deduplicated within a 2-minute window: only the
+	// first publication is delivered and stored, and the duplicate publish
+	// still receives a normal PublishAck whose position carries the FIRST
+	// publication's position. An empty key never deduplicates. The key is at
+	// most 128 bytes; a longer key is rejected with BAD_REQUEST. Server API
+	// publications do not participate in the dedup.
+	IdempotencyKey string `protobuf:"bytes,6,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
+	// Skip delivering this publication back to the publishing session. The
+	// message still enters history and still reaches every other subscriber of
+	// the channel; the publishing session's delivered checkpoint advances past
+	// the excluded offset, so a resume never replays it back. Server API
+	// publications have no publishing session and never self-exclude.
+	ExcludeSelf   bool `protobuf:"varint,7,opt,name=exclude_self,json=excludeSelf,proto3" json:"exclude_self,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Publish) Reset() {
 	*x = Publish{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[12]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1455,7 +1785,7 @@ func (x *Publish) String() string {
 func (*Publish) ProtoMessage() {}
 
 func (x *Publish) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[12]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1468,7 +1798,7 @@ func (x *Publish) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Publish.ProtoReflect.Descriptor instead.
 func (*Publish) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{12}
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *Publish) GetChannel() string {
@@ -1513,17 +1843,28 @@ func (x *Publish) GetIdempotencyKey() string {
 	return ""
 }
 
+func (x *Publish) GetExcludeSelf() bool {
+	if x != nil {
+		return x.ExcludeSelf
+	}
+	return false
+}
+
 type PublishAck struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`             // 消息 ID，便于追踪
-	Position      *v2.Position           `protobuf:"bytes,2,opt,name=position,proto3" json:"position,omitempty"` // transient / 无历史 → offset 缺省
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Echo of the request envelope ID, for correlation. This is not the
+	// message ID; message IDs are `<channel>-<offset>` (see Message.id).
+	Id string `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	// Position assigned to the published message; offset is unset for
+	// transient publishes and for channels without history.
+	Position      *v2.Position `protobuf:"bytes,2,opt,name=position,proto3" json:"position,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PublishAck) Reset() {
 	*x = PublishAck{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[13]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1535,7 +1876,7 @@ func (x *PublishAck) String() string {
 func (*PublishAck) ProtoMessage() {}
 
 func (x *PublishAck) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[13]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1548,7 +1889,7 @@ func (x *PublishAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PublishAck.ProtoReflect.Descriptor instead.
 func (*PublishAck) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{13}
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *PublishAck) GetId() string {
@@ -1566,20 +1907,31 @@ func (x *PublishAck) GetPosition() *v2.Position {
 }
 
 type Message struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	Channel       string                 `protobuf:"bytes,2,opt,name=channel,proto3" json:"channel,omitempty"`
-	Position      *v2.Position           `protobuf:"bytes,3,opt,name=position,proto3" json:"position,omitempty"`
-	Payload       *v2.Payload            `protobuf:"bytes,4,opt,name=payload,proto3" json:"payload,omitempty"`
-	Metadata      *v2.Metadata           `protobuf:"bytes,5,opt,name=metadata,proto3" json:"metadata,omitempty"`
-	Replay        bool                   `protobuf:"varint,6,opt,name=replay,proto3" json:"replay,omitempty"` // 恢复流回放
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Message ID: `<channel>-<offset>`. Transient publications, which have no
+	// offset, carry a generated per-event ID instead.
+	Id       string       `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Channel  string       `protobuf:"bytes,2,opt,name=channel,proto3" json:"channel,omitempty"`
+	Position *v2.Position `protobuf:"bytes,3,opt,name=position,proto3" json:"position,omitempty"`
+	Payload  *v2.Payload  `protobuf:"bytes,4,opt,name=payload,proto3" json:"payload,omitempty"`
+	Metadata *v2.Metadata `protobuf:"bytes,5,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	// True when the message is part of a recovery replay.
+	Replay bool `protobuf:"varint,6,opt,name=replay,proto3" json:"replay,omitempty"`
+	// Original publish time, Unix epoch milliseconds, stamped by the server
+	// and persisted with history; replays carry the original time (unlike
+	// the envelope time, which is the send time).
+	PublishTime int64 `protobuf:"varint,7,opt,name=publish_time,json=publishTime,proto3" json:"publish_time,omitempty"`
+	// Server-stamped publisher identity. Client-published messages carry the
+	// authenticated session's identity; Server API publications leave it
+	// empty. Never client-fillable.
+	ClientInfo    *ClientInfo `protobuf:"bytes,8,opt,name=client_info,json=clientInfo,proto3" json:"client_info,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Message) Reset() {
 	*x = Message{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[14]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1591,7 +1943,7 @@ func (x *Message) String() string {
 func (*Message) ProtoMessage() {}
 
 func (x *Message) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[14]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1604,7 +1956,7 @@ func (x *Message) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Message.ProtoReflect.Descriptor instead.
 func (*Message) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{14}
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *Message) GetId() string {
@@ -1649,28 +2001,46 @@ func (x *Message) GetReplay() bool {
 	return false
 }
 
-type Publication struct {
+func (x *Message) GetPublishTime() int64 {
+	if x != nil {
+		return x.PublishTime
+	}
+	return 0
+}
+
+func (x *Message) GetClientInfo() *ClientInfo {
+	if x != nil {
+		return x.ClientInfo
+	}
+	return nil
+}
+
+// The publisher identity of a Message (P1-26), filled by the server on the
+// publish path. The publishing client cannot influence any of the fields.
+type ClientInfo struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Messages      []*Message             `protobuf:"bytes,1,rep,name=messages,proto3" json:"messages,omitempty"`
+	UserId        string                 `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	ClientId      string                 `protobuf:"bytes,2,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"` // Connect.client_id (device/endpoint).
+	SessionId     string                 `protobuf:"bytes,3,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *Publication) Reset() {
-	*x = Publication{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[15]
+func (x *ClientInfo) Reset() {
+	*x = ClientInfo{}
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *Publication) String() string {
+func (x *ClientInfo) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*Publication) ProtoMessage() {}
+func (*ClientInfo) ProtoMessage() {}
 
-func (x *Publication) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[15]
+func (x *ClientInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1681,12 +2051,73 @@ func (x *Publication) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use Publication.ProtoReflect.Descriptor instead.
-func (*Publication) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{15}
+// Deprecated: Use ClientInfo.ProtoReflect.Descriptor instead.
+func (*ClientInfo) Descriptor() ([]byte, []int) {
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{17}
 }
 
-func (x *Publication) GetMessages() []*Message {
+func (x *ClientInfo) GetUserId() string {
+	if x != nil {
+		return x.UserId
+	}
+	return ""
+}
+
+func (x *ClientInfo) GetClientId() string {
+	if x != nil {
+		return x.ClientId
+	}
+	return ""
+}
+
+func (x *ClientInfo) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+// A batch of messages delivered on one channel. Delivered on the
+// `publication` envelope of OutboundMessage; the message name is distinct
+// from server.v2.Publication, which is a publish request.
+type MessageBatch struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Messages      []*Message             `protobuf:"bytes,1,rep,name=messages,proto3" json:"messages,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MessageBatch) Reset() {
+	*x = MessageBatch{}
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MessageBatch) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MessageBatch) ProtoMessage() {}
+
+func (x *MessageBatch) ProtoReflect() protoreflect.Message {
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MessageBatch.ProtoReflect.Descriptor instead.
+func (*MessageBatch) Descriptor() ([]byte, []int) {
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *MessageBatch) GetMessages() []*Message {
 	if x != nil {
 		return x.Messages
 	}
@@ -1705,7 +2136,7 @@ type RpcRequest struct {
 
 func (x *RpcRequest) Reset() {
 	*x = RpcRequest{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[16]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1717,7 +2148,7 @@ func (x *RpcRequest) String() string {
 func (*RpcRequest) ProtoMessage() {}
 
 func (x *RpcRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[16]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1730,7 +2161,7 @@ func (x *RpcRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RpcRequest.ProtoReflect.Descriptor instead.
 func (*RpcRequest) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{16}
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *RpcRequest) GetChannel() string {
@@ -1763,7 +2194,6 @@ func (x *RpcRequest) GetMetadata() *v2.Metadata {
 
 type RpcReply struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	Payload       *v2.Payload            `protobuf:"bytes,2,opt,name=payload,proto3" json:"payload,omitempty"`
 	Metadata      *v2.Metadata           `protobuf:"bytes,3,opt,name=metadata,proto3" json:"metadata,omitempty"`
 	Error         *v2.Error              `protobuf:"bytes,4,opt,name=error,proto3" json:"error,omitempty"`
@@ -1773,7 +2203,7 @@ type RpcReply struct {
 
 func (x *RpcReply) Reset() {
 	*x = RpcReply{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[17]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1785,7 +2215,7 @@ func (x *RpcReply) String() string {
 func (*RpcReply) ProtoMessage() {}
 
 func (x *RpcReply) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[17]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1798,14 +2228,7 @@ func (x *RpcReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RpcReply.ProtoReflect.Descriptor instead.
 func (*RpcReply) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{17}
-}
-
-func (x *RpcReply) GetRequestId() string {
-	if x != nil {
-		return x.RequestId
-	}
-	return ""
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *RpcReply) GetPayload() *v2.Payload {
@@ -1830,15 +2253,17 @@ func (x *RpcReply) GetError() *v2.Error {
 }
 
 type SubRefresh struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Channels      []string               `protobuf:"bytes,1,rep,name=channels,proto3" json:"channels,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Per-channel refresh entries; only channels the session holds are
+	// re-checked against the proxy backend.
+	Items         []*SubRefreshItem `protobuf:"bytes,1,rep,name=items,proto3" json:"items,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SubRefresh) Reset() {
 	*x = SubRefresh{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[18]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1850,7 +2275,7 @@ func (x *SubRefresh) String() string {
 func (*SubRefresh) ProtoMessage() {}
 
 func (x *SubRefresh) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[18]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1863,25 +2288,86 @@ func (x *SubRefresh) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubRefresh.ProtoReflect.Descriptor instead.
 func (*SubRefresh) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{18}
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{21}
 }
 
-func (x *SubRefresh) GetChannels() []string {
+func (x *SubRefresh) GetItems() []*SubRefreshItem {
 	if x != nil {
-		return x.Channels
+		return x.Items
 	}
 	return nil
 }
 
+type SubRefreshItem struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Exact channel name; empty and wildcard names are rejected.
+	Channel string `protobuf:"bytes,1,opt,name=channel,proto3" json:"channel,omitempty"`
+	// The channel's refreshed subscription token, re-checked by the
+	// authorization backend; empty means the client has no token to carry and
+	// the check runs without one.
+	Token         string `protobuf:"bytes,2,opt,name=token,proto3" json:"token,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SubRefreshItem) Reset() {
+	*x = SubRefreshItem{}
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SubRefreshItem) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SubRefreshItem) ProtoMessage() {}
+
+func (x *SubRefreshItem) ProtoReflect() protoreflect.Message {
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SubRefreshItem.ProtoReflect.Descriptor instead.
+func (*SubRefreshItem) Descriptor() ([]byte, []int) {
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *SubRefreshItem) GetChannel() string {
+	if x != nil {
+		return x.Channel
+	}
+	return ""
+}
+
+func (x *SubRefreshItem) GetToken() string {
+	if x != nil {
+		return x.Token
+	}
+	return ""
+}
+
 type SubRefreshAck struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The channels this refresh revoked (proxy ACL denials only). Every other
+	// channel keeps its subscription, including channels whose re-validation
+	// hit a backend failure (reported as a top-level PROXY_ERROR envelope
+	// instead).
+	Revoked       []string `protobuf:"bytes,1,rep,name=revoked,proto3" json:"revoked,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SubRefreshAck) Reset() {
 	*x = SubRefreshAck{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[19]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1893,7 +2379,7 @@ func (x *SubRefreshAck) String() string {
 func (*SubRefreshAck) ProtoMessage() {}
 
 func (x *SubRefreshAck) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[19]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1906,9 +2392,20 @@ func (x *SubRefreshAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubRefreshAck.ProtoReflect.Descriptor instead.
 func (*SubRefreshAck) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{19}
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{23}
 }
 
+func (x *SubRefreshAck) GetRevoked() []string {
+	if x != nil {
+		return x.Revoked
+	}
+	return nil
+}
+
+// A survey question addressed to sessions on a channel. Each receiving
+// session answers with a SurveyReply carrying the same request_id; the
+// initiator collects the answers into a SurveyResult. timeout_ms bounds how
+// long the initiator waits.
 type SurveyRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
@@ -1922,7 +2419,7 @@ type SurveyRequest struct {
 
 func (x *SurveyRequest) Reset() {
 	*x = SurveyRequest{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[20]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1934,7 +2431,7 @@ func (x *SurveyRequest) String() string {
 func (*SurveyRequest) ProtoMessage() {}
 
 func (x *SurveyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[20]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1947,7 +2444,7 @@ func (x *SurveyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SurveyRequest.ProtoReflect.Descriptor instead.
 func (*SurveyRequest) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{20}
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *SurveyRequest) GetRequestId() string {
@@ -1985,6 +2482,8 @@ func (x *SurveyRequest) GetTimeoutMs() int32 {
 	return 0
 }
 
+// A session's answer to a SurveyRequest; request_id echoes the request
+// being answered.
 type SurveyReply struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
@@ -1997,7 +2496,7 @@ type SurveyReply struct {
 
 func (x *SurveyReply) Reset() {
 	*x = SurveyReply{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[21]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2009,7 +2508,7 @@ func (x *SurveyReply) String() string {
 func (*SurveyReply) ProtoMessage() {}
 
 func (x *SurveyReply) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[21]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2022,7 +2521,7 @@ func (x *SurveyReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SurveyReply.ProtoReflect.Descriptor instead.
 func (*SurveyReply) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{21}
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *SurveyReply) GetRequestId() string {
@@ -2053,7 +2552,8 @@ func (x *SurveyReply) GetError() *v2.Error {
 	return nil
 }
 
-// 客户端 Survey 汇总。与 server.v2.SurveyResult 同名不同包。
+// Aggregated answers of a client-initiated survey. Same message name as
+// server.v2.SurveyResult, but a different package.
 type SurveyResult struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
@@ -2066,7 +2566,7 @@ type SurveyResult struct {
 
 func (x *SurveyResult) Reset() {
 	*x = SurveyResult{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[22]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2078,7 +2578,7 @@ func (x *SurveyResult) String() string {
 func (*SurveyResult) ProtoMessage() {}
 
 func (x *SurveyResult) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[22]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2091,7 +2591,7 @@ func (x *SurveyResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SurveyResult.ProtoReflect.Descriptor instead.
 func (*SurveyResult) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{22}
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *SurveyResult) GetRequestId() string {
@@ -2122,6 +2622,7 @@ func (x *SurveyResult) GetError() *v2.Error {
 	return nil
 }
 
+// One session's answer within a SurveyResult.
 type SurveyAnswer struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
@@ -2134,7 +2635,7 @@ type SurveyAnswer struct {
 
 func (x *SurveyAnswer) Reset() {
 	*x = SurveyAnswer{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[23]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2146,7 +2647,7 @@ func (x *SurveyAnswer) String() string {
 func (*SurveyAnswer) ProtoMessage() {}
 
 func (x *SurveyAnswer) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[23]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2159,7 +2660,7 @@ func (x *SurveyAnswer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SurveyAnswer.ProtoReflect.Descriptor instead.
 func (*SurveyAnswer) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{23}
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *SurveyAnswer) GetSessionId() string {
@@ -2191,15 +2692,16 @@ func (x *SurveyAnswer) GetError() *v2.Error {
 }
 
 type PresenceQuery struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Channel       string                 `protobuf:"bytes,1,opt,name=channel,proto3" json:"channel,omitempty"` // 精确频道
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Exact channel name; wildcards are rejected.
+	Channel       string `protobuf:"bytes,1,opt,name=channel,proto3" json:"channel,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PresenceQuery) Reset() {
 	*x = PresenceQuery{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[24]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2211,7 +2713,7 @@ func (x *PresenceQuery) String() string {
 func (*PresenceQuery) ProtoMessage() {}
 
 func (x *PresenceQuery) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[24]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2224,7 +2726,7 @@ func (x *PresenceQuery) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PresenceQuery.ProtoReflect.Descriptor instead.
 func (*PresenceQuery) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{24}
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *PresenceQuery) GetChannel() string {
@@ -2234,87 +2736,23 @@ func (x *PresenceQuery) GetChannel() string {
 	return ""
 }
 
-type PresenceInfo struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	UserId        string                 `protobuf:"bytes,2,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
-	ClientId      string                 `protobuf:"bytes,3,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"` // Connect.client_id（设备/端），不是 session
-	ConnectedAt   int64                  `protobuf:"varint,4,opt,name=connected_at,json=connectedAt,proto3" json:"connected_at,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *PresenceInfo) Reset() {
-	*x = PresenceInfo{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[25]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *PresenceInfo) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*PresenceInfo) ProtoMessage() {}
-
-func (x *PresenceInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[25]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use PresenceInfo.ProtoReflect.Descriptor instead.
-func (*PresenceInfo) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{25}
-}
-
-func (x *PresenceInfo) GetSessionId() string {
-	if x != nil {
-		return x.SessionId
-	}
-	return ""
-}
-
-func (x *PresenceInfo) GetUserId() string {
-	if x != nil {
-		return x.UserId
-	}
-	return ""
-}
-
-func (x *PresenceInfo) GetClientId() string {
-	if x != nil {
-		return x.ClientId
-	}
-	return ""
-}
-
-func (x *PresenceInfo) GetConnectedAt() int64 {
-	if x != nil {
-		return x.ConnectedAt
-	}
-	return 0
-}
-
+// Presence snapshot of one channel.
 type PresenceSnapshot struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Channel       string                 `protobuf:"bytes,1,opt,name=channel,proto3" json:"channel,omitempty"`
-	Clients       []*PresenceInfo        `protobuf:"bytes,2,rep,name=clients,proto3" json:"clients,omitempty"`
-	Truncated     bool                   `protobuf:"varint,3,opt,name=truncated,proto3" json:"truncated,omitempty"`
-	Occupancy     int32                  `protobuf:"varint,4,opt,name=occupancy,proto3" json:"occupancy,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Channel string                 `protobuf:"bytes,1,opt,name=channel,proto3" json:"channel,omitempty"`
+	// Member sessions, capped at the channel's snapshot limit.
+	Clients []*v2.PresenceInfo `protobuf:"bytes,2,rep,name=clients,proto3" json:"clients,omitempty"`
+	// True when clients was capped by the limit.
+	Truncated bool `protobuf:"varint,3,opt,name=truncated,proto3" json:"truncated,omitempty"`
+	// Total occupancy of the channel, including members cut off by the cap.
+	Occupancy     int32 `protobuf:"varint,4,opt,name=occupancy,proto3" json:"occupancy,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PresenceSnapshot) Reset() {
 	*x = PresenceSnapshot{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[26]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2326,7 +2764,7 @@ func (x *PresenceSnapshot) String() string {
 func (*PresenceSnapshot) ProtoMessage() {}
 
 func (x *PresenceSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[26]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2339,7 +2777,7 @@ func (x *PresenceSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PresenceSnapshot.ProtoReflect.Descriptor instead.
 func (*PresenceSnapshot) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{26}
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *PresenceSnapshot) GetChannel() string {
@@ -2349,7 +2787,7 @@ func (x *PresenceSnapshot) GetChannel() string {
 	return ""
 }
 
-func (x *PresenceSnapshot) GetClients() []*PresenceInfo {
+func (x *PresenceSnapshot) GetClients() []*v2.PresenceInfo {
 	if x != nil {
 		return x.Clients
 	}
@@ -2370,19 +2808,21 @@ func (x *PresenceSnapshot) GetOccupancy() int32 {
 	return 0
 }
 
+// A single presence join, leave, or update event on a channel. Every member
+// state change — join, leave, and data update — advances gen.
 type PresenceEvent struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Channel       string                 `protobuf:"bytes,1,opt,name=channel,proto3" json:"channel,omitempty"` // 始终是精确频道
-	Action        string                 `protobuf:"bytes,2,opt,name=action,proto3" json:"action,omitempty"`   // "join" | "leave"
-	Info          *PresenceInfo          `protobuf:"bytes,3,opt,name=info,proto3" json:"info,omitempty"`
-	Gen           uint64                 `protobuf:"varint,4,opt,name=gen,proto3" json:"gen,omitempty"` // OccupancyGen
+	Channel       string                 `protobuf:"bytes,1,opt,name=channel,proto3" json:"channel,omitempty"`                                          // Always the exact channel.
+	Action        PresenceAction         `protobuf:"varint,2,opt,name=action,proto3,enum=messageloop.client.v2.PresenceAction" json:"action,omitempty"` // JOIN, LEAVE, or UPDATE.
+	Info          *v2.PresenceInfo       `protobuf:"bytes,3,opt,name=info,proto3" json:"info,omitempty"`
+	Gen           uint64                 `protobuf:"varint,4,opt,name=gen,proto3" json:"gen,omitempty"` // Per-channel monotonic occupancy generation used to order events.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PresenceEvent) Reset() {
 	*x = PresenceEvent{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[27]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2394,7 +2834,7 @@ func (x *PresenceEvent) String() string {
 func (*PresenceEvent) ProtoMessage() {}
 
 func (x *PresenceEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[27]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2407,7 +2847,7 @@ func (x *PresenceEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PresenceEvent.ProtoReflect.Descriptor instead.
 func (*PresenceEvent) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{27}
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *PresenceEvent) GetChannel() string {
@@ -2417,14 +2857,14 @@ func (x *PresenceEvent) GetChannel() string {
 	return ""
 }
 
-func (x *PresenceEvent) GetAction() string {
+func (x *PresenceEvent) GetAction() PresenceAction {
 	if x != nil {
 		return x.Action
 	}
-	return ""
+	return PresenceAction_PRESENCE_ACTION_UNSPECIFIED
 }
 
-func (x *PresenceEvent) GetInfo() *PresenceInfo {
+func (x *PresenceEvent) GetInfo() *v2.PresenceInfo {
 	if x != nil {
 		return x.Info
 	}
@@ -2438,9 +2878,69 @@ func (x *PresenceEvent) GetGen() uint64 {
 	return 0
 }
 
-// PresenceBatch：同一频道攒批窗口内的 join/leave 合帧（设计 §3.4）。
-// 批内按事件 gen 序；事件本身仍是逐条 transient（gen、快照自愈语义不变），
-// 只是合帧。本 PR 不加发送点（S1M-22 落地）。
+// A member data update (PRR-09): replaces the sending session's own
+// presence data on one exact channel without leaving and rejoining. The
+// channel must be exact, inside the session's namespace, and tracked for
+// the session's presence (exact subscription, non-ephemeral, presence
+// enabled); every rejection surfaces as a top-level error envelope with the
+// channel in Error.metadata and keeps the connection up.
+type PresenceUpdate struct {
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Channel string                 `protobuf:"bytes,1,opt,name=channel,proto3" json:"channel,omitempty"`
+	// Replaces the session's member data wholesale; empty clears it.
+	Data          map[string]string `protobuf:"bytes,2,rep,name=data,proto3" json:"data,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PresenceUpdate) Reset() {
+	*x = PresenceUpdate{}
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PresenceUpdate) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PresenceUpdate) ProtoMessage() {}
+
+func (x *PresenceUpdate) ProtoReflect() protoreflect.Message {
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PresenceUpdate.ProtoReflect.Descriptor instead.
+func (*PresenceUpdate) Descriptor() ([]byte, []int) {
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{31}
+}
+
+func (x *PresenceUpdate) GetChannel() string {
+	if x != nil {
+		return x.Channel
+	}
+	return ""
+}
+
+func (x *PresenceUpdate) GetData() map[string]string {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+// Presence join/leave/update events of one channel merged within a batching
+// window. Events in a batch are ordered by gen; each event remains a
+// transient publication, with the gen- and snapshot-based self-healing
+// semantics unchanged.
 type PresenceBatch struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Events        []*PresenceEvent       `protobuf:"bytes,1,rep,name=events,proto3" json:"events,omitempty"`
@@ -2450,7 +2950,7 @@ type PresenceBatch struct {
 
 func (x *PresenceBatch) Reset() {
 	*x = PresenceBatch{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[28]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2462,7 +2962,7 @@ func (x *PresenceBatch) String() string {
 func (*PresenceBatch) ProtoMessage() {}
 
 func (x *PresenceBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[28]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2475,7 +2975,7 @@ func (x *PresenceBatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PresenceBatch.ProtoReflect.Descriptor instead.
 func (*PresenceBatch) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{28}
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *PresenceBatch) GetEvents() []*PresenceEvent {
@@ -2493,7 +2993,7 @@ type Ping struct {
 
 func (x *Ping) Reset() {
 	*x = Ping{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[29]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2505,7 +3005,7 @@ func (x *Ping) String() string {
 func (*Ping) ProtoMessage() {}
 
 func (x *Ping) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[29]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2518,7 +3018,7 @@ func (x *Ping) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Ping.ProtoReflect.Descriptor instead.
 func (*Ping) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{29}
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{33}
 }
 
 type Pong struct {
@@ -2529,7 +3029,7 @@ type Pong struct {
 
 func (x *Pong) Reset() {
 	*x = Pong{}
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[30]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2541,7 +3041,7 @@ func (x *Pong) String() string {
 func (*Pong) ProtoMessage() {}
 
 func (x *Pong) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_client_v2_service_proto_msgTypes[30]
+	mi := &file_messageloop_client_v2_service_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2554,17 +3054,16 @@ func (x *Pong) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Pong.ProtoReflect.Descriptor instead.
 func (*Pong) Descriptor() ([]byte, []int) {
-	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{30}
+	return file_messageloop_client_v2_service_proto_rawDescGZIP(), []int{34}
 }
 
 var File_messageloop_client_v2_service_proto protoreflect.FileDescriptor
 
 const file_messageloop_client_v2_service_proto_rawDesc = "" +
 	"\n" +
-	"#messageloop/client/v2/service.proto\x12\x15messageloop.client.v2\x1a\"messageloop/shared/v2/errors.proto\x1a!messageloop/shared/v2/types.proto\"\x9b\x06\n" +
+	"#messageloop/client/v2/service.proto\x12\x15messageloop.client.v2\x1a\"messageloop/shared/v2/errors.proto\x1a!messageloop/shared/v2/types.proto\"\xe5\x06\n" +
 	"\x0eInboundMessage\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
-	"\x04time\x18\x02 \x01(\x04R\x04time\x12:\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12:\n" +
 	"\aconnect\x18\x03 \x01(\v2\x1e.messageloop.client.v2.ConnectH\x00R\aconnect\x12@\n" +
 	"\tsubscribe\x18\x04 \x01(\v2 .messageloop.client.v2.SubscribeH\x00R\tsubscribe\x12F\n" +
 	"\vunsubscribe\x18\x05 \x01(\v2\".messageloop.client.v2.UnsubscribeH\x00R\vunsubscribe\x12:\n" +
@@ -2578,10 +3077,10 @@ const file_messageloop_client_v2_service_proto_rawDesc = "" +
 	" \x01(\v2\".messageloop.client.v2.SurveyReplyH\x00R\vsurveyReply\x121\n" +
 	"\x04ping\x18\v \x01(\v2\x1b.messageloop.client.v2.PingH\x00R\x04ping\x121\n" +
 	"\x04pong\x18\f \x01(\v2\x1b.messageloop.client.v2.PongH\x00R\x04pong\x12M\n" +
-	"\x0epresence_query\x18\r \x01(\v2$.messageloop.client.v2.PresenceQueryH\x00R\rpresenceQueryB\n" +
+	"\x0epresence_query\x18\r \x01(\v2$.messageloop.client.v2.PresenceQueryH\x00R\rpresenceQuery\x12P\n" +
+	"\x0fpresence_update\x18\x0e \x01(\v2%.messageloop.client.v2.PresenceUpdateH\x00R\x0epresenceUpdateB\n" +
 	"\n" +
-	"\benvelope\"\xfb\n" +
-	"\n" +
+	"\benvelopeJ\x04\b\x02\x10\x03R\x04time\"\xf2\v\n" +
 	"\x0fOutboundMessage\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04time\x18\x02 \x01(\x04R\x04time\x124\n" +
@@ -2590,25 +3089,28 @@ const file_messageloop_client_v2_service_proto_rawDesc = "" +
 	"\rsubscribe_ack\x18\x05 \x01(\v2#.messageloop.client.v2.SubscribeAckH\x00R\fsubscribeAck\x12P\n" +
 	"\x0funsubscribe_ack\x18\x06 \x01(\v2%.messageloop.client.v2.UnsubscribeAckH\x00R\x0eunsubscribeAck\x12D\n" +
 	"\vpublish_ack\x18\a \x01(\v2!.messageloop.client.v2.PublishAckH\x00R\n" +
-	"publishAck\x12F\n" +
-	"\vpublication\x18\b \x01(\v2\".messageloop.client.v2.PublicationH\x00R\vpublication\x12S\n" +
+	"publishAck\x12G\n" +
+	"\vpublication\x18\b \x01(\v2#.messageloop.client.v2.MessageBatchH\x00R\vpublication\x12S\n" +
 	"\x10recover_complete\x18\t \x01(\v2&.messageloop.client.v2.RecoverCompleteH\x00R\x0frecoverComplete\x12>\n" +
 	"\trpc_reply\x18\n" +
 	" \x01(\v2\x1f.messageloop.client.v2.RpcReplyH\x00R\brpcReply\x12N\n" +
 	"\x0fsub_refresh_ack\x18\v \x01(\v2$.messageloop.client.v2.SubRefreshAckH\x00R\rsubRefreshAck\x12M\n" +
-	"\x0esurvey_request\x18\f \x01(\v2$.messageloop.client.v2.SurveyRequestH\x00R\rsurveyRequest\x12G\n" +
-	"\fsurvey_reply\x18\r \x01(\v2\".messageloop.client.v2.SurveyReplyH\x00R\vsurveyReply\x12J\n" +
-	"\rsurvey_result\x18\x0e \x01(\v2#.messageloop.client.v2.SurveyResultH\x00R\fsurveyResult\x12E\n" +
-	"\bpresence\x18\x0f \x01(\v2'.messageloop.client.v2.PresenceSnapshotH\x00R\bpresence\x12M\n" +
+	"\x0esurvey_request\x18\f \x01(\v2$.messageloop.client.v2.SurveyRequestH\x00R\rsurveyRequest\x12J\n" +
+	"\rsurvey_result\x18\x0e \x01(\v2#.messageloop.client.v2.SurveyResultH\x00R\fsurveyResult\x12V\n" +
+	"\x11presence_snapshot\x18\x0f \x01(\v2'.messageloop.client.v2.PresenceSnapshotH\x00R\x10presenceSnapshot\x12M\n" +
 	"\x0epresence_event\x18\x10 \x01(\v2$.messageloop.client.v2.PresenceEventH\x00R\rpresenceEvent\x121\n" +
 	"\x04ping\x18\x11 \x01(\v2\x1b.messageloop.client.v2.PingH\x00R\x04ping\x121\n" +
 	"\x04pong\x18\x12 \x01(\v2\x1b.messageloop.client.v2.PongH\x00R\x04pong\x12A\n" +
 	"\n" +
 	"gap_notice\x18\x13 \x01(\v2 .messageloop.client.v2.GapNoticeH\x00R\tgapNotice\x12=\n" +
 	"\bredirect\x18\x14 \x01(\v2\x1f.messageloop.client.v2.RedirectH\x00R\bredirect\x12M\n" +
-	"\x0epresence_batch\x18\x15 \x01(\v2$.messageloop.client.v2.PresenceBatchH\x00R\rpresenceBatchB\n" +
+	"\x0epresence_batch\x18\x15 \x01(\v2$.messageloop.client.v2.PresenceBatchH\x00R\rpresenceBatch\x12C\n" +
 	"\n" +
-	"\benvelope\"\x8e\x02\n" +
+	"subscribed\x18\x16 \x01(\v2!.messageloop.client.v2.SubscribedH\x00R\n" +
+	"subscribed\x12I\n" +
+	"\funsubscribed\x18\x17 \x01(\v2#.messageloop.client.v2.UnsubscribedH\x00R\funsubscribedB\n" +
+	"\n" +
+	"\benvelopeJ\x04\b\r\x10\x0eR\fsurvey_replyR\bpresence\"\x86\x02\n" +
 	"\aConnect\x12\x1b\n" +
 	"\tclient_id\x18\x01 \x01(\tR\bclientId\x12\x1f\n" +
 	"\vclient_type\x18\x02 \x01(\tR\n" +
@@ -2617,36 +3119,43 @@ const file_messageloop_client_v2_service_proto_rawDesc = "" +
 	"\aversion\x18\x04 \x01(\tR\aversion\x12I\n" +
 	"\rsubscriptions\x18\x05 \x03(\v2#.messageloop.client.v2.SubscriptionR\rsubscriptions\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x06 \x01(\tR\tsessionId\x12\x12\n" +
-	"\x04caps\x18\a \x03(\tR\x04caps\x12\x17\n" +
-	"\acell_id\x18\b \x01(\tR\x06cellId\"\xf0\x01\n" +
+	"session_id\x18\x06 \x01(\tR\tsessionId\x12\x17\n" +
+	"\acell_id\x18\b \x01(\tR\x06cellIdJ\x04\b\a\x10\bR\x04caps\"\xe0\x01\n" +
 	"\tConnected\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12I\n" +
 	"\rsubscriptions\x18\x02 \x03(\v2#.messageloop.client.v2.SubscriptionR\rsubscriptions\x12\x18\n" +
 	"\aresumed\x18\x03 \x01(\bR\aresumed\x12!\n" +
-	"\fstream_epoch\x18\x04 \x01(\tR\vstreamEpoch\x12#\n" +
-	"\raccepted_caps\x18\x05 \x03(\tR\facceptedCaps\x12\x17\n" +
-	"\acell_id\x18\x06 \x01(\tR\x06cellId\"\xc5\x01\n" +
+	"\fstream_epoch\x18\x04 \x01(\tR\vstreamEpoch\x12\x17\n" +
+	"\acell_id\x18\x06 \x01(\tR\x06cellIdJ\x04\b\x05\x10\x06R\raccepted_caps\"\xfc\x01\n" +
 	"\fSubscription\x12\x18\n" +
 	"\achannel\x18\x01 \x01(\tR\achannel\x12\x1c\n" +
 	"\tephemeral\x18\x02 \x01(\bR\tephemeral\x12\x14\n" +
 	"\x05token\x18\x03 \x01(\tR\x05token\x12\x18\n" +
 	"\arecover\x18\x04 \x01(\bR\arecover\x127\n" +
 	"\x06cursor\x18\x05 \x01(\v2\x1f.messageloop.shared.v2.PositionR\x06cursor\x12\x14\n" +
-	"\x05fresh\x18\x06 \x01(\bR\x05fresh\"V\n" +
+	"\x05fresh\x18\x06 \x01(\bR\x05fresh\x12\x16\n" +
+	"\x06rewind\x18\a \x01(\rR\x06rewind\x12\x1d\n" +
+	"\n" +
+	"since_time\x18\b \x01(\x04R\tsinceTime\"V\n" +
 	"\tSubscribe\x12I\n" +
-	"\rsubscriptions\x18\x01 \x03(\v2#.messageloop.client.v2.SubscriptionR\rsubscriptions\"\xb4\x02\n" +
+	"\rsubscriptions\x18\x01 \x03(\v2#.messageloop.client.v2.SubscriptionR\rsubscriptions\"\x8d\x02\n" +
 	"\fSubscribeAck\x12I\n" +
 	"\rsubscriptions\x18\x01 \x03(\v2#.messageloop.client.v2.SubscriptionR\rsubscriptions\x12=\n" +
 	"\arecover\x18\x02 \x01(\x0e2#.messageloop.client.v2.RecoverStateR\arecover\x12!\n" +
 	"\fstream_epoch\x18\x03 \x01(\tR\vstreamEpoch\x12C\n" +
-	"\bpresence\x18\x04 \x03(\v2'.messageloop.client.v2.PresenceSnapshotR\bpresence\x122\n" +
-	"\x05error\x18\x05 \x01(\v2\x1c.messageloop.shared.v2.ErrorR\x05error\"X\n" +
-	"\vUnsubscribe\x12I\n" +
-	"\rsubscriptions\x18\x01 \x03(\v2#.messageloop.client.v2.SubscriptionR\rsubscriptions\"[\n" +
-	"\x0eUnsubscribeAck\x12I\n" +
-	"\rsubscriptions\x18\x01 \x03(\v2#.messageloop.client.v2.SubscriptionR\rsubscriptions\"\x8d\x02\n" +
+	"\bpresence\x18\x04 \x03(\v2'.messageloop.client.v2.PresenceSnapshotR\bpresenceJ\x04\b\x05\x10\x06R\x05error\"8\n" +
+	"\vUnsubscribe\x12\x1a\n" +
+	"\bchannels\x18\x01 \x03(\tR\bchannelsR\rsubscriptions\";\n" +
+	"\x0eUnsubscribeAck\x12\x1a\n" +
+	"\bchannels\x18\x01 \x03(\tR\bchannelsR\rsubscriptions\"\x9a\x01\n" +
+	"\n" +
+	"Subscribed\x12I\n" +
+	"\rsubscriptions\x18\x01 \x03(\v2#.messageloop.client.v2.SubscriptionR\rsubscriptions\x12A\n" +
+	"\x06reason\x18\x02 \x01(\x0e2).messageloop.client.v2.SubscriptionReasonR\x06reason\"m\n" +
+	"\fUnsubscribed\x12\x1a\n" +
+	"\bchannels\x18\x01 \x03(\tR\bchannels\x12A\n" +
+	"\x06reason\x18\x02 \x01(\x0e2).messageloop.client.v2.SubscriptionReasonR\x06reason\"\x8d\x02\n" +
 	"\x0fRecoverComplete\x12\x18\n" +
 	"\achannel\x18\x01 \x01(\tR\achannel\x12;\n" +
 	"\bposition\x18\x02 \x01(\v2\x1f.messageloop.shared.v2.PositionR\bposition\x12\x1c\n" +
@@ -2663,43 +3172,56 @@ const file_messageloop_client_v2_service_proto_rawDesc = "" +
 	"\bRedirect\x12\x1a\n" +
 	"\bendpoint\x18\x01 \x01(\tR\bendpoint\x12$\n" +
 	"\x0eretry_after_ms\x18\x02 \x01(\rR\fretryAfterMs\x12=\n" +
-	"\x06reason\x18\x03 \x01(\x0e2%.messageloop.client.v2.RedirectReasonR\x06reason\"\xf7\x01\n" +
+	"\x06reason\x18\x03 \x01(\x0e2%.messageloop.client.v2.RedirectReasonR\x06reason\"\x9a\x02\n" +
 	"\aPublish\x12\x18\n" +
 	"\achannel\x18\x01 \x01(\tR\achannel\x128\n" +
 	"\apayload\x18\x02 \x01(\v2\x1e.messageloop.shared.v2.PayloadR\apayload\x12;\n" +
 	"\bmetadata\x18\x03 \x01(\v2\x1f.messageloop.shared.v2.MetadataR\bmetadata\x12\x14\n" +
 	"\x05token\x18\x04 \x01(\tR\x05token\x12\x1c\n" +
 	"\ttransient\x18\x05 \x01(\bR\ttransient\x12'\n" +
-	"\x0fidempotency_key\x18\x06 \x01(\tR\x0eidempotencyKey\"Y\n" +
+	"\x0fidempotency_key\x18\x06 \x01(\tR\x0eidempotencyKey\x12!\n" +
+	"\fexclude_self\x18\a \x01(\bR\vexcludeSelf\"Y\n" +
 	"\n" +
 	"PublishAck\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12;\n" +
-	"\bposition\x18\x02 \x01(\v2\x1f.messageloop.shared.v2.PositionR\bposition\"\xff\x01\n" +
+	"\bposition\x18\x02 \x01(\v2\x1f.messageloop.shared.v2.PositionR\bposition\"\xe6\x02\n" +
 	"\aMessage\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +
 	"\achannel\x18\x02 \x01(\tR\achannel\x12;\n" +
 	"\bposition\x18\x03 \x01(\v2\x1f.messageloop.shared.v2.PositionR\bposition\x128\n" +
 	"\apayload\x18\x04 \x01(\v2\x1e.messageloop.shared.v2.PayloadR\apayload\x12;\n" +
 	"\bmetadata\x18\x05 \x01(\v2\x1f.messageloop.shared.v2.MetadataR\bmetadata\x12\x16\n" +
-	"\x06replay\x18\x06 \x01(\bR\x06replay\"I\n" +
-	"\vPublication\x12:\n" +
+	"\x06replay\x18\x06 \x01(\bR\x06replay\x12!\n" +
+	"\fpublish_time\x18\a \x01(\x03R\vpublishTime\x12B\n" +
+	"\vclient_info\x18\b \x01(\v2!.messageloop.client.v2.ClientInfoR\n" +
+	"clientInfo\"a\n" +
+	"\n" +
+	"ClientInfo\x12\x17\n" +
+	"\auser_id\x18\x01 \x01(\tR\x06userId\x12\x1b\n" +
+	"\tclient_id\x18\x02 \x01(\tR\bclientId\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x03 \x01(\tR\tsessionId\"J\n" +
+	"\fMessageBatch\x12:\n" +
 	"\bmessages\x18\x01 \x03(\v2\x1e.messageloop.client.v2.MessageR\bmessages\"\xb5\x01\n" +
 	"\n" +
 	"RpcRequest\x12\x18\n" +
 	"\achannel\x18\x01 \x01(\tR\achannel\x12\x16\n" +
 	"\x06method\x18\x02 \x01(\tR\x06method\x128\n" +
 	"\apayload\x18\x03 \x01(\v2\x1e.messageloop.shared.v2.PayloadR\apayload\x12;\n" +
-	"\bmetadata\x18\x04 \x01(\v2\x1f.messageloop.shared.v2.MetadataR\bmetadata\"\xd4\x01\n" +
-	"\bRpcReply\x12\x1d\n" +
-	"\n" +
-	"request_id\x18\x01 \x01(\tR\trequestId\x128\n" +
+	"\bmetadata\x18\x04 \x01(\v2\x1f.messageloop.shared.v2.MetadataR\bmetadata\"\xc7\x01\n" +
+	"\bRpcReply\x128\n" +
 	"\apayload\x18\x02 \x01(\v2\x1e.messageloop.shared.v2.PayloadR\apayload\x12;\n" +
 	"\bmetadata\x18\x03 \x01(\v2\x1f.messageloop.shared.v2.MetadataR\bmetadata\x122\n" +
-	"\x05error\x18\x04 \x01(\v2\x1c.messageloop.shared.v2.ErrorR\x05error\"(\n" +
+	"\x05error\x18\x04 \x01(\v2\x1c.messageloop.shared.v2.ErrorR\x05errorJ\x04\b\x01\x10\x02R\n" +
+	"request_id\"S\n" +
 	"\n" +
-	"SubRefresh\x12\x1a\n" +
-	"\bchannels\x18\x01 \x03(\tR\bchannels\"\x0f\n" +
-	"\rSubRefreshAck\"\xde\x01\n" +
+	"SubRefresh\x12;\n" +
+	"\x05items\x18\x01 \x03(\v2%.messageloop.client.v2.SubRefreshItemR\x05itemsR\bchannels\"@\n" +
+	"\x0eSubRefreshItem\x12\x18\n" +
+	"\achannel\x18\x01 \x01(\tR\achannel\x12\x14\n" +
+	"\x05token\x18\x02 \x01(\tR\x05token\")\n" +
+	"\rSubRefreshAck\x12\x18\n" +
+	"\arevoked\x18\x01 \x03(\tR\arevoked\"\xde\x01\n" +
 	"\rSurveyRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x128\n" +
@@ -2727,38 +3249,47 @@ const file_messageloop_client_v2_service_proto_rawDesc = "" +
 	"\bmetadata\x18\x03 \x01(\v2\x1f.messageloop.shared.v2.MetadataR\bmetadata\x122\n" +
 	"\x05error\x18\x04 \x01(\v2\x1c.messageloop.shared.v2.ErrorR\x05error\")\n" +
 	"\rPresenceQuery\x12\x18\n" +
-	"\achannel\x18\x01 \x01(\tR\achannel\"\x86\x01\n" +
-	"\fPresenceInfo\x12\x1d\n" +
-	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x17\n" +
-	"\auser_id\x18\x02 \x01(\tR\x06userId\x12\x1b\n" +
-	"\tclient_id\x18\x03 \x01(\tR\bclientId\x12!\n" +
-	"\fconnected_at\x18\x04 \x01(\x03R\vconnectedAt\"\xa7\x01\n" +
+	"\achannel\x18\x01 \x01(\tR\achannel\"\xa7\x01\n" +
 	"\x10PresenceSnapshot\x12\x18\n" +
 	"\achannel\x18\x01 \x01(\tR\achannel\x12=\n" +
-	"\aclients\x18\x02 \x03(\v2#.messageloop.client.v2.PresenceInfoR\aclients\x12\x1c\n" +
+	"\aclients\x18\x02 \x03(\v2#.messageloop.shared.v2.PresenceInfoR\aclients\x12\x1c\n" +
 	"\ttruncated\x18\x03 \x01(\bR\ttruncated\x12\x1c\n" +
-	"\toccupancy\x18\x04 \x01(\x05R\toccupancy\"\x8c\x01\n" +
+	"\toccupancy\x18\x04 \x01(\x05R\toccupancy\"\xb3\x01\n" +
 	"\rPresenceEvent\x12\x18\n" +
-	"\achannel\x18\x01 \x01(\tR\achannel\x12\x16\n" +
-	"\x06action\x18\x02 \x01(\tR\x06action\x127\n" +
-	"\x04info\x18\x03 \x01(\v2#.messageloop.client.v2.PresenceInfoR\x04info\x12\x10\n" +
-	"\x03gen\x18\x04 \x01(\x04R\x03gen\"M\n" +
+	"\achannel\x18\x01 \x01(\tR\achannel\x12=\n" +
+	"\x06action\x18\x02 \x01(\x0e2%.messageloop.client.v2.PresenceActionR\x06action\x127\n" +
+	"\x04info\x18\x03 \x01(\v2#.messageloop.shared.v2.PresenceInfoR\x04info\x12\x10\n" +
+	"\x03gen\x18\x04 \x01(\x04R\x03gen\"\xa8\x01\n" +
+	"\x0ePresenceUpdate\x12\x18\n" +
+	"\achannel\x18\x01 \x01(\tR\achannel\x12C\n" +
+	"\x04data\x18\x02 \x03(\v2/.messageloop.client.v2.PresenceUpdate.DataEntryR\x04data\x1a7\n" +
+	"\tDataEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"M\n" +
 	"\rPresenceBatch\x12<\n" +
 	"\x06events\x18\x01 \x03(\v2$.messageloop.client.v2.PresenceEventR\x06events\"\x06\n" +
 	"\x04Ping\"\x06\n" +
-	"\x04Pong*\x95\x01\n" +
+	"\x04Pong*\x97\x01\n" +
 	"\fRecoverState\x12\x1d\n" +
 	"\x19RECOVER_STATE_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12RECOVER_STATE_NONE\x10\x01\x12\x19\n" +
 	"\x15RECOVER_STATE_PENDING\x10\x02\x12\x19\n" +
-	"\x15RECOVER_STATE_SKIPPED\x10\x03\x12\x18\n" +
-	"\x14RECOVER_STATE_FAILED\x10\x04*\x8d\x01\n" +
+	"\x15RECOVER_STATE_SKIPPED\x10\x03\"\x04\b\x04\x10\x04*\x14RECOVER_STATE_FAILED*\x82\x01\n" +
+	"\x12SubscriptionReason\x12#\n" +
+	"\x1fSUBSCRIPTION_REASON_UNSPECIFIED\x10\x00\x12\"\n" +
+	"\x1eSUBSCRIPTION_REASON_SERVER_API\x10\x01\x12#\n" +
+	"\x1fSUBSCRIPTION_REASON_ACL_REVOKED\x10\x02*\x8d\x01\n" +
 	"\x0eRedirectReason\x12\x1f\n" +
 	"\x1bREDIRECT_REASON_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15REDIRECT_REASON_DRAIN\x10\x01\x12\x1e\n" +
 	"\x1aREDIRECT_REASON_WRONG_CELL\x10\x02\x12\x1f\n" +
-	"\x1bREDIRECT_REASON_SERVER_BUSY\x10\x032v\n" +
+	"\x1bREDIRECT_REASON_SERVER_BUSY\x10\x03*R\n" +
+	"\x0ePresenceAction\x12\x1f\n" +
+	"\x1bPRESENCE_ACTION_UNSPECIFIED\x10\x00\x12\b\n" +
+	"\x04JOIN\x10\x01\x12\t\n" +
+	"\x05LEAVE\x10\x02\x12\n" +
+	"\n" +
+	"\x06UPDATE\x10\x032v\n" +
 	"\x12MessageLoopService\x12`\n" +
 	"\vMessageLoop\x12%.messageloop.client.v2.InboundMessage\x1a&.messageloop.client.v2.OutboundMessage(\x010\x01BVZTgithub.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2;clientv2b\x06proto3"
 
@@ -2774,127 +3305,141 @@ func file_messageloop_client_v2_service_proto_rawDescGZIP() []byte {
 	return file_messageloop_client_v2_service_proto_rawDescData
 }
 
-var file_messageloop_client_v2_service_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_messageloop_client_v2_service_proto_msgTypes = make([]protoimpl.MessageInfo, 31)
+var file_messageloop_client_v2_service_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
+var file_messageloop_client_v2_service_proto_msgTypes = make([]protoimpl.MessageInfo, 36)
 var file_messageloop_client_v2_service_proto_goTypes = []any{
 	(RecoverState)(0),        // 0: messageloop.client.v2.RecoverState
-	(RedirectReason)(0),      // 1: messageloop.client.v2.RedirectReason
-	(*InboundMessage)(nil),   // 2: messageloop.client.v2.InboundMessage
-	(*OutboundMessage)(nil),  // 3: messageloop.client.v2.OutboundMessage
-	(*Connect)(nil),          // 4: messageloop.client.v2.Connect
-	(*Connected)(nil),        // 5: messageloop.client.v2.Connected
-	(*Subscription)(nil),     // 6: messageloop.client.v2.Subscription
-	(*Subscribe)(nil),        // 7: messageloop.client.v2.Subscribe
-	(*SubscribeAck)(nil),     // 8: messageloop.client.v2.SubscribeAck
-	(*Unsubscribe)(nil),      // 9: messageloop.client.v2.Unsubscribe
-	(*UnsubscribeAck)(nil),   // 10: messageloop.client.v2.UnsubscribeAck
-	(*RecoverComplete)(nil),  // 11: messageloop.client.v2.RecoverComplete
-	(*GapNotice)(nil),        // 12: messageloop.client.v2.GapNotice
-	(*Redirect)(nil),         // 13: messageloop.client.v2.Redirect
-	(*Publish)(nil),          // 14: messageloop.client.v2.Publish
-	(*PublishAck)(nil),       // 15: messageloop.client.v2.PublishAck
-	(*Message)(nil),          // 16: messageloop.client.v2.Message
-	(*Publication)(nil),      // 17: messageloop.client.v2.Publication
-	(*RpcRequest)(nil),       // 18: messageloop.client.v2.RpcRequest
-	(*RpcReply)(nil),         // 19: messageloop.client.v2.RpcReply
-	(*SubRefresh)(nil),       // 20: messageloop.client.v2.SubRefresh
-	(*SubRefreshAck)(nil),    // 21: messageloop.client.v2.SubRefreshAck
-	(*SurveyRequest)(nil),    // 22: messageloop.client.v2.SurveyRequest
-	(*SurveyReply)(nil),      // 23: messageloop.client.v2.SurveyReply
-	(*SurveyResult)(nil),     // 24: messageloop.client.v2.SurveyResult
-	(*SurveyAnswer)(nil),     // 25: messageloop.client.v2.SurveyAnswer
-	(*PresenceQuery)(nil),    // 26: messageloop.client.v2.PresenceQuery
-	(*PresenceInfo)(nil),     // 27: messageloop.client.v2.PresenceInfo
-	(*PresenceSnapshot)(nil), // 28: messageloop.client.v2.PresenceSnapshot
-	(*PresenceEvent)(nil),    // 29: messageloop.client.v2.PresenceEvent
-	(*PresenceBatch)(nil),    // 30: messageloop.client.v2.PresenceBatch
-	(*Ping)(nil),             // 31: messageloop.client.v2.Ping
-	(*Pong)(nil),             // 32: messageloop.client.v2.Pong
-	(*v2.Error)(nil),         // 33: messageloop.shared.v2.Error
-	(*v2.Position)(nil),      // 34: messageloop.shared.v2.Position
-	(v2.GapReason)(0),        // 35: messageloop.shared.v2.GapReason
-	(*v2.Payload)(nil),       // 36: messageloop.shared.v2.Payload
-	(*v2.Metadata)(nil),      // 37: messageloop.shared.v2.Metadata
+	(SubscriptionReason)(0),  // 1: messageloop.client.v2.SubscriptionReason
+	(RedirectReason)(0),      // 2: messageloop.client.v2.RedirectReason
+	(PresenceAction)(0),      // 3: messageloop.client.v2.PresenceAction
+	(*InboundMessage)(nil),   // 4: messageloop.client.v2.InboundMessage
+	(*OutboundMessage)(nil),  // 5: messageloop.client.v2.OutboundMessage
+	(*Connect)(nil),          // 6: messageloop.client.v2.Connect
+	(*Connected)(nil),        // 7: messageloop.client.v2.Connected
+	(*Subscription)(nil),     // 8: messageloop.client.v2.Subscription
+	(*Subscribe)(nil),        // 9: messageloop.client.v2.Subscribe
+	(*SubscribeAck)(nil),     // 10: messageloop.client.v2.SubscribeAck
+	(*Unsubscribe)(nil),      // 11: messageloop.client.v2.Unsubscribe
+	(*UnsubscribeAck)(nil),   // 12: messageloop.client.v2.UnsubscribeAck
+	(*Subscribed)(nil),       // 13: messageloop.client.v2.Subscribed
+	(*Unsubscribed)(nil),     // 14: messageloop.client.v2.Unsubscribed
+	(*RecoverComplete)(nil),  // 15: messageloop.client.v2.RecoverComplete
+	(*GapNotice)(nil),        // 16: messageloop.client.v2.GapNotice
+	(*Redirect)(nil),         // 17: messageloop.client.v2.Redirect
+	(*Publish)(nil),          // 18: messageloop.client.v2.Publish
+	(*PublishAck)(nil),       // 19: messageloop.client.v2.PublishAck
+	(*Message)(nil),          // 20: messageloop.client.v2.Message
+	(*ClientInfo)(nil),       // 21: messageloop.client.v2.ClientInfo
+	(*MessageBatch)(nil),     // 22: messageloop.client.v2.MessageBatch
+	(*RpcRequest)(nil),       // 23: messageloop.client.v2.RpcRequest
+	(*RpcReply)(nil),         // 24: messageloop.client.v2.RpcReply
+	(*SubRefresh)(nil),       // 25: messageloop.client.v2.SubRefresh
+	(*SubRefreshItem)(nil),   // 26: messageloop.client.v2.SubRefreshItem
+	(*SubRefreshAck)(nil),    // 27: messageloop.client.v2.SubRefreshAck
+	(*SurveyRequest)(nil),    // 28: messageloop.client.v2.SurveyRequest
+	(*SurveyReply)(nil),      // 29: messageloop.client.v2.SurveyReply
+	(*SurveyResult)(nil),     // 30: messageloop.client.v2.SurveyResult
+	(*SurveyAnswer)(nil),     // 31: messageloop.client.v2.SurveyAnswer
+	(*PresenceQuery)(nil),    // 32: messageloop.client.v2.PresenceQuery
+	(*PresenceSnapshot)(nil), // 33: messageloop.client.v2.PresenceSnapshot
+	(*PresenceEvent)(nil),    // 34: messageloop.client.v2.PresenceEvent
+	(*PresenceUpdate)(nil),   // 35: messageloop.client.v2.PresenceUpdate
+	(*PresenceBatch)(nil),    // 36: messageloop.client.v2.PresenceBatch
+	(*Ping)(nil),             // 37: messageloop.client.v2.Ping
+	(*Pong)(nil),             // 38: messageloop.client.v2.Pong
+	nil,                      // 39: messageloop.client.v2.PresenceUpdate.DataEntry
+	(*v2.Error)(nil),         // 40: messageloop.shared.v2.Error
+	(*v2.Position)(nil),      // 41: messageloop.shared.v2.Position
+	(v2.GapReason)(0),        // 42: messageloop.shared.v2.GapReason
+	(*v2.Payload)(nil),       // 43: messageloop.shared.v2.Payload
+	(*v2.Metadata)(nil),      // 44: messageloop.shared.v2.Metadata
+	(*v2.PresenceInfo)(nil),  // 45: messageloop.shared.v2.PresenceInfo
 }
 var file_messageloop_client_v2_service_proto_depIdxs = []int32{
-	4,  // 0: messageloop.client.v2.InboundMessage.connect:type_name -> messageloop.client.v2.Connect
-	7,  // 1: messageloop.client.v2.InboundMessage.subscribe:type_name -> messageloop.client.v2.Subscribe
-	9,  // 2: messageloop.client.v2.InboundMessage.unsubscribe:type_name -> messageloop.client.v2.Unsubscribe
-	14, // 3: messageloop.client.v2.InboundMessage.publish:type_name -> messageloop.client.v2.Publish
-	18, // 4: messageloop.client.v2.InboundMessage.rpc_request:type_name -> messageloop.client.v2.RpcRequest
-	20, // 5: messageloop.client.v2.InboundMessage.sub_refresh:type_name -> messageloop.client.v2.SubRefresh
-	22, // 6: messageloop.client.v2.InboundMessage.survey_request:type_name -> messageloop.client.v2.SurveyRequest
-	23, // 7: messageloop.client.v2.InboundMessage.survey_reply:type_name -> messageloop.client.v2.SurveyReply
-	31, // 8: messageloop.client.v2.InboundMessage.ping:type_name -> messageloop.client.v2.Ping
-	32, // 9: messageloop.client.v2.InboundMessage.pong:type_name -> messageloop.client.v2.Pong
-	26, // 10: messageloop.client.v2.InboundMessage.presence_query:type_name -> messageloop.client.v2.PresenceQuery
-	33, // 11: messageloop.client.v2.OutboundMessage.error:type_name -> messageloop.shared.v2.Error
-	5,  // 12: messageloop.client.v2.OutboundMessage.connected:type_name -> messageloop.client.v2.Connected
-	8,  // 13: messageloop.client.v2.OutboundMessage.subscribe_ack:type_name -> messageloop.client.v2.SubscribeAck
-	10, // 14: messageloop.client.v2.OutboundMessage.unsubscribe_ack:type_name -> messageloop.client.v2.UnsubscribeAck
-	15, // 15: messageloop.client.v2.OutboundMessage.publish_ack:type_name -> messageloop.client.v2.PublishAck
-	17, // 16: messageloop.client.v2.OutboundMessage.publication:type_name -> messageloop.client.v2.Publication
-	11, // 17: messageloop.client.v2.OutboundMessage.recover_complete:type_name -> messageloop.client.v2.RecoverComplete
-	19, // 18: messageloop.client.v2.OutboundMessage.rpc_reply:type_name -> messageloop.client.v2.RpcReply
-	21, // 19: messageloop.client.v2.OutboundMessage.sub_refresh_ack:type_name -> messageloop.client.v2.SubRefreshAck
-	22, // 20: messageloop.client.v2.OutboundMessage.survey_request:type_name -> messageloop.client.v2.SurveyRequest
-	23, // 21: messageloop.client.v2.OutboundMessage.survey_reply:type_name -> messageloop.client.v2.SurveyReply
-	24, // 22: messageloop.client.v2.OutboundMessage.survey_result:type_name -> messageloop.client.v2.SurveyResult
-	28, // 23: messageloop.client.v2.OutboundMessage.presence:type_name -> messageloop.client.v2.PresenceSnapshot
-	29, // 24: messageloop.client.v2.OutboundMessage.presence_event:type_name -> messageloop.client.v2.PresenceEvent
-	31, // 25: messageloop.client.v2.OutboundMessage.ping:type_name -> messageloop.client.v2.Ping
-	32, // 26: messageloop.client.v2.OutboundMessage.pong:type_name -> messageloop.client.v2.Pong
-	12, // 27: messageloop.client.v2.OutboundMessage.gap_notice:type_name -> messageloop.client.v2.GapNotice
-	13, // 28: messageloop.client.v2.OutboundMessage.redirect:type_name -> messageloop.client.v2.Redirect
-	30, // 29: messageloop.client.v2.OutboundMessage.presence_batch:type_name -> messageloop.client.v2.PresenceBatch
-	6,  // 30: messageloop.client.v2.Connect.subscriptions:type_name -> messageloop.client.v2.Subscription
-	6,  // 31: messageloop.client.v2.Connected.subscriptions:type_name -> messageloop.client.v2.Subscription
-	34, // 32: messageloop.client.v2.Subscription.cursor:type_name -> messageloop.shared.v2.Position
-	6,  // 33: messageloop.client.v2.Subscribe.subscriptions:type_name -> messageloop.client.v2.Subscription
-	6,  // 34: messageloop.client.v2.SubscribeAck.subscriptions:type_name -> messageloop.client.v2.Subscription
-	0,  // 35: messageloop.client.v2.SubscribeAck.recover:type_name -> messageloop.client.v2.RecoverState
-	28, // 36: messageloop.client.v2.SubscribeAck.presence:type_name -> messageloop.client.v2.PresenceSnapshot
-	33, // 37: messageloop.client.v2.SubscribeAck.error:type_name -> messageloop.shared.v2.Error
-	6,  // 38: messageloop.client.v2.Unsubscribe.subscriptions:type_name -> messageloop.client.v2.Subscription
-	6,  // 39: messageloop.client.v2.UnsubscribeAck.subscriptions:type_name -> messageloop.client.v2.Subscription
-	34, // 40: messageloop.client.v2.RecoverComplete.position:type_name -> messageloop.shared.v2.Position
-	35, // 41: messageloop.client.v2.RecoverComplete.gap_reason:type_name -> messageloop.shared.v2.GapReason
-	33, // 42: messageloop.client.v2.RecoverComplete.error:type_name -> messageloop.shared.v2.Error
-	34, // 43: messageloop.client.v2.GapNotice.position:type_name -> messageloop.shared.v2.Position
-	35, // 44: messageloop.client.v2.GapNotice.gap_reason:type_name -> messageloop.shared.v2.GapReason
-	1,  // 45: messageloop.client.v2.Redirect.reason:type_name -> messageloop.client.v2.RedirectReason
-	36, // 46: messageloop.client.v2.Publish.payload:type_name -> messageloop.shared.v2.Payload
-	37, // 47: messageloop.client.v2.Publish.metadata:type_name -> messageloop.shared.v2.Metadata
-	34, // 48: messageloop.client.v2.PublishAck.position:type_name -> messageloop.shared.v2.Position
-	34, // 49: messageloop.client.v2.Message.position:type_name -> messageloop.shared.v2.Position
-	36, // 50: messageloop.client.v2.Message.payload:type_name -> messageloop.shared.v2.Payload
-	37, // 51: messageloop.client.v2.Message.metadata:type_name -> messageloop.shared.v2.Metadata
-	16, // 52: messageloop.client.v2.Publication.messages:type_name -> messageloop.client.v2.Message
-	36, // 53: messageloop.client.v2.RpcRequest.payload:type_name -> messageloop.shared.v2.Payload
-	37, // 54: messageloop.client.v2.RpcRequest.metadata:type_name -> messageloop.shared.v2.Metadata
-	36, // 55: messageloop.client.v2.RpcReply.payload:type_name -> messageloop.shared.v2.Payload
-	37, // 56: messageloop.client.v2.RpcReply.metadata:type_name -> messageloop.shared.v2.Metadata
-	33, // 57: messageloop.client.v2.RpcReply.error:type_name -> messageloop.shared.v2.Error
-	36, // 58: messageloop.client.v2.SurveyRequest.payload:type_name -> messageloop.shared.v2.Payload
-	37, // 59: messageloop.client.v2.SurveyRequest.metadata:type_name -> messageloop.shared.v2.Metadata
-	36, // 60: messageloop.client.v2.SurveyReply.payload:type_name -> messageloop.shared.v2.Payload
-	37, // 61: messageloop.client.v2.SurveyReply.metadata:type_name -> messageloop.shared.v2.Metadata
-	33, // 62: messageloop.client.v2.SurveyReply.error:type_name -> messageloop.shared.v2.Error
-	25, // 63: messageloop.client.v2.SurveyResult.answers:type_name -> messageloop.client.v2.SurveyAnswer
-	33, // 64: messageloop.client.v2.SurveyResult.error:type_name -> messageloop.shared.v2.Error
-	36, // 65: messageloop.client.v2.SurveyAnswer.payload:type_name -> messageloop.shared.v2.Payload
-	37, // 66: messageloop.client.v2.SurveyAnswer.metadata:type_name -> messageloop.shared.v2.Metadata
-	33, // 67: messageloop.client.v2.SurveyAnswer.error:type_name -> messageloop.shared.v2.Error
-	27, // 68: messageloop.client.v2.PresenceSnapshot.clients:type_name -> messageloop.client.v2.PresenceInfo
-	27, // 69: messageloop.client.v2.PresenceEvent.info:type_name -> messageloop.client.v2.PresenceInfo
-	29, // 70: messageloop.client.v2.PresenceBatch.events:type_name -> messageloop.client.v2.PresenceEvent
-	2,  // 71: messageloop.client.v2.MessageLoopService.MessageLoop:input_type -> messageloop.client.v2.InboundMessage
-	3,  // 72: messageloop.client.v2.MessageLoopService.MessageLoop:output_type -> messageloop.client.v2.OutboundMessage
-	72, // [72:73] is the sub-list for method output_type
-	71, // [71:72] is the sub-list for method input_type
-	71, // [71:71] is the sub-list for extension type_name
-	71, // [71:71] is the sub-list for extension extendee
-	0,  // [0:71] is the sub-list for field type_name
+	6,  // 0: messageloop.client.v2.InboundMessage.connect:type_name -> messageloop.client.v2.Connect
+	9,  // 1: messageloop.client.v2.InboundMessage.subscribe:type_name -> messageloop.client.v2.Subscribe
+	11, // 2: messageloop.client.v2.InboundMessage.unsubscribe:type_name -> messageloop.client.v2.Unsubscribe
+	18, // 3: messageloop.client.v2.InboundMessage.publish:type_name -> messageloop.client.v2.Publish
+	23, // 4: messageloop.client.v2.InboundMessage.rpc_request:type_name -> messageloop.client.v2.RpcRequest
+	25, // 5: messageloop.client.v2.InboundMessage.sub_refresh:type_name -> messageloop.client.v2.SubRefresh
+	28, // 6: messageloop.client.v2.InboundMessage.survey_request:type_name -> messageloop.client.v2.SurveyRequest
+	29, // 7: messageloop.client.v2.InboundMessage.survey_reply:type_name -> messageloop.client.v2.SurveyReply
+	37, // 8: messageloop.client.v2.InboundMessage.ping:type_name -> messageloop.client.v2.Ping
+	38, // 9: messageloop.client.v2.InboundMessage.pong:type_name -> messageloop.client.v2.Pong
+	32, // 10: messageloop.client.v2.InboundMessage.presence_query:type_name -> messageloop.client.v2.PresenceQuery
+	35, // 11: messageloop.client.v2.InboundMessage.presence_update:type_name -> messageloop.client.v2.PresenceUpdate
+	40, // 12: messageloop.client.v2.OutboundMessage.error:type_name -> messageloop.shared.v2.Error
+	7,  // 13: messageloop.client.v2.OutboundMessage.connected:type_name -> messageloop.client.v2.Connected
+	10, // 14: messageloop.client.v2.OutboundMessage.subscribe_ack:type_name -> messageloop.client.v2.SubscribeAck
+	12, // 15: messageloop.client.v2.OutboundMessage.unsubscribe_ack:type_name -> messageloop.client.v2.UnsubscribeAck
+	19, // 16: messageloop.client.v2.OutboundMessage.publish_ack:type_name -> messageloop.client.v2.PublishAck
+	22, // 17: messageloop.client.v2.OutboundMessage.publication:type_name -> messageloop.client.v2.MessageBatch
+	15, // 18: messageloop.client.v2.OutboundMessage.recover_complete:type_name -> messageloop.client.v2.RecoverComplete
+	24, // 19: messageloop.client.v2.OutboundMessage.rpc_reply:type_name -> messageloop.client.v2.RpcReply
+	27, // 20: messageloop.client.v2.OutboundMessage.sub_refresh_ack:type_name -> messageloop.client.v2.SubRefreshAck
+	28, // 21: messageloop.client.v2.OutboundMessage.survey_request:type_name -> messageloop.client.v2.SurveyRequest
+	30, // 22: messageloop.client.v2.OutboundMessage.survey_result:type_name -> messageloop.client.v2.SurveyResult
+	33, // 23: messageloop.client.v2.OutboundMessage.presence_snapshot:type_name -> messageloop.client.v2.PresenceSnapshot
+	34, // 24: messageloop.client.v2.OutboundMessage.presence_event:type_name -> messageloop.client.v2.PresenceEvent
+	37, // 25: messageloop.client.v2.OutboundMessage.ping:type_name -> messageloop.client.v2.Ping
+	38, // 26: messageloop.client.v2.OutboundMessage.pong:type_name -> messageloop.client.v2.Pong
+	16, // 27: messageloop.client.v2.OutboundMessage.gap_notice:type_name -> messageloop.client.v2.GapNotice
+	17, // 28: messageloop.client.v2.OutboundMessage.redirect:type_name -> messageloop.client.v2.Redirect
+	36, // 29: messageloop.client.v2.OutboundMessage.presence_batch:type_name -> messageloop.client.v2.PresenceBatch
+	13, // 30: messageloop.client.v2.OutboundMessage.subscribed:type_name -> messageloop.client.v2.Subscribed
+	14, // 31: messageloop.client.v2.OutboundMessage.unsubscribed:type_name -> messageloop.client.v2.Unsubscribed
+	8,  // 32: messageloop.client.v2.Connect.subscriptions:type_name -> messageloop.client.v2.Subscription
+	8,  // 33: messageloop.client.v2.Connected.subscriptions:type_name -> messageloop.client.v2.Subscription
+	41, // 34: messageloop.client.v2.Subscription.cursor:type_name -> messageloop.shared.v2.Position
+	8,  // 35: messageloop.client.v2.Subscribe.subscriptions:type_name -> messageloop.client.v2.Subscription
+	8,  // 36: messageloop.client.v2.SubscribeAck.subscriptions:type_name -> messageloop.client.v2.Subscription
+	0,  // 37: messageloop.client.v2.SubscribeAck.recover:type_name -> messageloop.client.v2.RecoverState
+	33, // 38: messageloop.client.v2.SubscribeAck.presence:type_name -> messageloop.client.v2.PresenceSnapshot
+	8,  // 39: messageloop.client.v2.Subscribed.subscriptions:type_name -> messageloop.client.v2.Subscription
+	1,  // 40: messageloop.client.v2.Subscribed.reason:type_name -> messageloop.client.v2.SubscriptionReason
+	1,  // 41: messageloop.client.v2.Unsubscribed.reason:type_name -> messageloop.client.v2.SubscriptionReason
+	41, // 42: messageloop.client.v2.RecoverComplete.position:type_name -> messageloop.shared.v2.Position
+	42, // 43: messageloop.client.v2.RecoverComplete.gap_reason:type_name -> messageloop.shared.v2.GapReason
+	40, // 44: messageloop.client.v2.RecoverComplete.error:type_name -> messageloop.shared.v2.Error
+	41, // 45: messageloop.client.v2.GapNotice.position:type_name -> messageloop.shared.v2.Position
+	42, // 46: messageloop.client.v2.GapNotice.gap_reason:type_name -> messageloop.shared.v2.GapReason
+	2,  // 47: messageloop.client.v2.Redirect.reason:type_name -> messageloop.client.v2.RedirectReason
+	43, // 48: messageloop.client.v2.Publish.payload:type_name -> messageloop.shared.v2.Payload
+	44, // 49: messageloop.client.v2.Publish.metadata:type_name -> messageloop.shared.v2.Metadata
+	41, // 50: messageloop.client.v2.PublishAck.position:type_name -> messageloop.shared.v2.Position
+	41, // 51: messageloop.client.v2.Message.position:type_name -> messageloop.shared.v2.Position
+	43, // 52: messageloop.client.v2.Message.payload:type_name -> messageloop.shared.v2.Payload
+	44, // 53: messageloop.client.v2.Message.metadata:type_name -> messageloop.shared.v2.Metadata
+	21, // 54: messageloop.client.v2.Message.client_info:type_name -> messageloop.client.v2.ClientInfo
+	20, // 55: messageloop.client.v2.MessageBatch.messages:type_name -> messageloop.client.v2.Message
+	43, // 56: messageloop.client.v2.RpcRequest.payload:type_name -> messageloop.shared.v2.Payload
+	44, // 57: messageloop.client.v2.RpcRequest.metadata:type_name -> messageloop.shared.v2.Metadata
+	43, // 58: messageloop.client.v2.RpcReply.payload:type_name -> messageloop.shared.v2.Payload
+	44, // 59: messageloop.client.v2.RpcReply.metadata:type_name -> messageloop.shared.v2.Metadata
+	40, // 60: messageloop.client.v2.RpcReply.error:type_name -> messageloop.shared.v2.Error
+	26, // 61: messageloop.client.v2.SubRefresh.items:type_name -> messageloop.client.v2.SubRefreshItem
+	43, // 62: messageloop.client.v2.SurveyRequest.payload:type_name -> messageloop.shared.v2.Payload
+	44, // 63: messageloop.client.v2.SurveyRequest.metadata:type_name -> messageloop.shared.v2.Metadata
+	43, // 64: messageloop.client.v2.SurveyReply.payload:type_name -> messageloop.shared.v2.Payload
+	44, // 65: messageloop.client.v2.SurveyReply.metadata:type_name -> messageloop.shared.v2.Metadata
+	40, // 66: messageloop.client.v2.SurveyReply.error:type_name -> messageloop.shared.v2.Error
+	31, // 67: messageloop.client.v2.SurveyResult.answers:type_name -> messageloop.client.v2.SurveyAnswer
+	40, // 68: messageloop.client.v2.SurveyResult.error:type_name -> messageloop.shared.v2.Error
+	43, // 69: messageloop.client.v2.SurveyAnswer.payload:type_name -> messageloop.shared.v2.Payload
+	44, // 70: messageloop.client.v2.SurveyAnswer.metadata:type_name -> messageloop.shared.v2.Metadata
+	40, // 71: messageloop.client.v2.SurveyAnswer.error:type_name -> messageloop.shared.v2.Error
+	45, // 72: messageloop.client.v2.PresenceSnapshot.clients:type_name -> messageloop.shared.v2.PresenceInfo
+	3,  // 73: messageloop.client.v2.PresenceEvent.action:type_name -> messageloop.client.v2.PresenceAction
+	45, // 74: messageloop.client.v2.PresenceEvent.info:type_name -> messageloop.shared.v2.PresenceInfo
+	39, // 75: messageloop.client.v2.PresenceUpdate.data:type_name -> messageloop.client.v2.PresenceUpdate.DataEntry
+	34, // 76: messageloop.client.v2.PresenceBatch.events:type_name -> messageloop.client.v2.PresenceEvent
+	4,  // 77: messageloop.client.v2.MessageLoopService.MessageLoop:input_type -> messageloop.client.v2.InboundMessage
+	5,  // 78: messageloop.client.v2.MessageLoopService.MessageLoop:output_type -> messageloop.client.v2.OutboundMessage
+	78, // [78:79] is the sub-list for method output_type
+	77, // [77:78] is the sub-list for method input_type
+	77, // [77:77] is the sub-list for extension type_name
+	77, // [77:77] is the sub-list for extension extendee
+	0,  // [0:77] is the sub-list for field type_name
 }
 
 func init() { file_messageloop_client_v2_service_proto_init() }
@@ -2914,6 +3459,7 @@ func file_messageloop_client_v2_service_proto_init() {
 		(*InboundMessage_Ping)(nil),
 		(*InboundMessage_Pong)(nil),
 		(*InboundMessage_PresenceQuery)(nil),
+		(*InboundMessage_PresenceUpdate)(nil),
 	}
 	file_messageloop_client_v2_service_proto_msgTypes[1].OneofWrappers = []any{
 		(*OutboundMessage_Error)(nil),
@@ -2926,23 +3472,24 @@ func file_messageloop_client_v2_service_proto_init() {
 		(*OutboundMessage_RpcReply)(nil),
 		(*OutboundMessage_SubRefreshAck)(nil),
 		(*OutboundMessage_SurveyRequest)(nil),
-		(*OutboundMessage_SurveyReply)(nil),
 		(*OutboundMessage_SurveyResult)(nil),
-		(*OutboundMessage_Presence)(nil),
+		(*OutboundMessage_PresenceSnapshot)(nil),
 		(*OutboundMessage_PresenceEvent)(nil),
 		(*OutboundMessage_Ping)(nil),
 		(*OutboundMessage_Pong)(nil),
 		(*OutboundMessage_GapNotice)(nil),
 		(*OutboundMessage_Redirect)(nil),
 		(*OutboundMessage_PresenceBatch)(nil),
+		(*OutboundMessage_Subscribed)(nil),
+		(*OutboundMessage_Unsubscribed)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_messageloop_client_v2_service_proto_rawDesc), len(file_messageloop_client_v2_service_proto_rawDesc)),
-			NumEnums:      2,
-			NumMessages:   31,
+			NumEnums:      4,
+			NumMessages:   36,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

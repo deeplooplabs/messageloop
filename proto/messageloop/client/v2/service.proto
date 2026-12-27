@@ -1,5 +1,10 @@
 syntax = "proto3";
 
+// MessageLoop client protocol v2
+//
+// Envelopes for the bidirectional client stream: connect, subscribe,
+// publish, RPC, survey, presence, heartbeat, and connection move guidance.
+// A client session runs over the single MessageLoop streaming RPC.
 package messageloop.client.v2;
 
 import "messageloop/shared/v2/errors.proto";
@@ -8,16 +13,20 @@ import "messageloop/shared/v2/types.proto";
 option go_package = "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2;clientv2";
 
 service MessageLoopService {
-  // 核心双向数据流
+  // The single bidirectional client stream: request envelopes in, response
+  // envelopes out.
   // buf:lint:ignore RPC_REQUEST_STANDARD_NAME
   // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
   rpc MessageLoop(stream InboundMessage) returns (stream OutboundMessage);
 }
 
-// 客户端 -> 服务端
+// A message sent from the client to the server.
 message InboundMessage {
+  // Client-assigned envelope ID. Reply envelopes echo it for correlation.
   string id = 1;
-  uint64 time = 2;
+  // 2 was the sender-assigned timestamp; the server never read it.
+  reserved 2;
+  reserved "time";
   oneof envelope {
     Connect connect = 3;
     Subscribe subscribe = 4;
@@ -30,37 +39,52 @@ message InboundMessage {
     Ping ping = 11;
     Pong pong = 12;
     PresenceQuery presence_query = 13;
+    PresenceUpdate presence_update = 14;
   }
 }
 
-// 服务端 -> 客户端
+// A message sent from the server to the client.
 message OutboundMessage {
+  // Envelope ID: echoes the ID of the request it answers; server-generated
+  // otherwise.
   string id = 1;
+  // Server-assigned timestamp, Unix epoch milliseconds.
   uint64 time = 2;
+  // 13 was the outbound SurveyReply echo; the server never sent one.
+  reserved 13;
+  reserved "survey_reply";
+  reserved "presence";
   oneof envelope {
     messageloop.shared.v2.Error error = 3;
     Connected connected = 4;
     SubscribeAck subscribe_ack = 5;
     UnsubscribeAck unsubscribe_ack = 6;
     PublishAck publish_ack = 7;
-    Publication publication = 8;
+    MessageBatch publication = 8;
     RecoverComplete recover_complete = 9;
     RpcReply rpc_reply = 10;
     SubRefreshAck sub_refresh_ack = 11;
     SurveyRequest survey_request = 12;
-    SurveyReply survey_reply = 13;
     SurveyResult survey_result = 14;
-    PresenceSnapshot presence = 15;
+    // Presence snapshot of one channel: pushed after Connected, after
+    // SubscribeAck, and as the answer to PresenceQuery.
+    PresenceSnapshot presence_snapshot = 15;
     PresenceEvent presence_event = 16;
     Ping ping = 17;
     Pong pong = 18;
     GapNotice gap_notice = 19;
-    Redirect redirect = 20;          // 排空 / 跨 Cell / 限流时的迁移指引，随后以 3515/3516 断连
-    PresenceBatch presence_batch = 21; // presence 攒批合帧
+    Redirect redirect = 20;            // Connection move guidance on drain, cross-cell routing, or admission rejection; followed by a 3515/3516 disconnect.
+    PresenceBatch presence_batch = 21; // Batched presence join/leave/update events.
+    // Server-initiated subscription change notifications (PRR-11): sent when
+    // the Server API adds or removes a subscription of this session, or when
+    // a SubRefresh re-validation revokes one. Client-initiated subscribe and
+    // unsubscribe keep their own ack envelopes and never duplicate these.
+    Subscribed subscribed = 22;
+    Unsubscribed unsubscribed = 23;
   }
 }
 
-// --- 消息类型定义 ---
+// --- Message types ---
 
 message Connect {
   string client_id = 1;
@@ -68,37 +92,74 @@ message Connect {
   string token = 3;
   string version = 4;
   repeated Subscription subscriptions = 5;
-  string session_id = 6; // 上次会话 ID，为空表示新连接
-  repeated string caps = 7;
-  string cell_id = 8; // resume 时回带被恢复会话的 Connected.cell_id；新连接不带（设计 §3.6 Cell）
+  // Session ID of a previous connection, to resume that session; empty for a
+  // new connection.
+  string session_id = 6;
+  // 7 was the caps capability list; there is no capability negotiation.
+  reserved 7;
+  reserved "caps";
+  // On resume, carries back the Connected.cell_id of the resumed session;
+  // absent on new connections.
+  string cell_id = 8;
 }
 
 message Connected {
   string session_id = 1;
-  repeated Subscription subscriptions = 2; // 必须带回 ephemeral
-  bool resumed = 3; // 是否成功恢复会话
-  string stream_epoch = 4; // broker 实例标识，用于防止重启后 offset 混淆
-  repeated string accepted_caps = 5;
-  string cell_id = 6; // 本会话归属 Cell 的标识，客户端 resume 时回带到 Connect.cell_id（设计 §3.6 Cell）
+  // The session's subscriptions, with the authoritative ephemeral flag of
+  // each stored subscription.
+  repeated Subscription subscriptions = 2;
+  // True when an existing session was resumed rather than a new one created.
+  bool resumed = 3;
+  // Identity of the current stream epoch; lets the client avoid mixing
+  // offsets recorded before a server restart.
+  string stream_epoch = 4;
+  // 5 was accepted_caps; there is no capability negotiation.
+  reserved 5;
+  reserved "accepted_caps";
+  // Identifier of the cell hosting this session; the client carries it back
+  // in Connect.cell_id when resuming.
+  string cell_id = 6;
 }
 
-// --- 恢复相关 ---
+// --- Recovery ---
 
+// One subscription entry, in a request or echoed in an ack.
 message Subscription {
   string channel = 1;
   bool ephemeral = 2;
   string token = 3;
-  bool recover = 4; // 是否需要恢复离线消息
-  messageloop.shared.v2.Position cursor = 5; // 恢复起点提示；unset 表示无提示
-  bool fresh = 6; // 显式从头；禁止用 cursor.offset==0 表示从头
+  // True when the client wants offline messages replayed.
+  bool recover = 4;
+  // Recovery start hint; unset means no hint.
+  messageloop.shared.v2.Position cursor = 5;
+  // Explicit request to start from the beginning of the stream; never
+  // express this as cursor.offset == 0.
+  bool fresh = 6;
+  // Replay the newest N retained messages for a fresh subscription, then
+  // continue live. Ignored when a recovery position exists (cursor,
+  // server-recorded offset or resume snapshot) and when fresh is set (fresh
+  // is the explicit from-the-start request and wins). Mutually exclusive
+  // with since_time: setting both is a BAD_REQUEST rejection.
+  uint32 rewind = 7;
+  // Replay messages published at or after this Unix epoch millisecond
+  // timestamp, then continue live. Same precedence rules as rewind: any
+  // recovery position wins and fresh wins; mutually exclusive with rewind.
+  // A start earlier than the retained head replays from the head and is
+  // reported as a head-trimmed gap.
+  uint64 since_time = 8;
 }
 
 enum RecoverState {
   RECOVER_STATE_UNSPECIFIED = 0;
+  // No channel in the request asked for recovery.
   RECOVER_STATE_NONE = 1;
+  // At least one channel is replaying history; RecoverComplete frames
+  // follow.
   RECOVER_STATE_PENDING = 2;
+  // Recovery was skipped for at least one channel.
   RECOVER_STATE_SKIPPED = 3;
-  RECOVER_STATE_FAILED = 4;
+  reserved 4;
+  reserved "RECOVER_STATE_FAILED";
 }
 
 message Subscribe {
@@ -107,57 +168,122 @@ message Subscribe {
 
 message SubscribeAck {
   repeated Subscription subscriptions = 1;
-  RecoverState recover = 2; // 批量里任一频道 pending 则 PENDING
+  // Aggregate recovery outcome for the request: PENDING when any channel has
+  // recovery pending.
+  RecoverState recover = 2;
   string stream_epoch = 3;
-  repeated PresenceSnapshot presence = 4; // 仅精确且非 ephemeral
-  messageloop.shared.v2.Error error = 5; // 仅 recover=FAILED 时
+  // Catch-up presence snapshots, only for exact channels that are tracked
+  // for presence (never wildcard or ephemeral).
+  repeated PresenceSnapshot presence = 4;
+  // 5 was the per-request failure detail; per-channel failures are reported
+  // as top-level Error envelopes instead.
+  reserved 5;
+  reserved "error";
 }
 
 message Unsubscribe {
-  repeated Subscription subscriptions = 1;
+  // Channels to unsubscribe from, exactly as subscribed (a wildcard pattern
+  // names the pattern itself). A channel the session does not hold is
+  // reported as a per-channel top-level Error and never enters the
+  // UnsubscribeAck.
+  repeated string channels = 1;
+  reserved "subscriptions";
 }
 
 message UnsubscribeAck {
-  repeated Subscription subscriptions = 1;
+  // The channels of the request that were successfully unsubscribed. A
+  // channel that failed is reported as a top-level Error envelope with the
+  // channel in Error.metadata instead.
+  repeated string channels = 1;
+  reserved "subscriptions";
 }
 
+// Why the server changed a subscription on its own initiative (PRR-11).
+enum SubscriptionReason {
+  SUBSCRIPTION_REASON_UNSPECIFIED = 0;
+  // The Server API's Subscribe / Unsubscribe RPC changed the subscription.
+  SUBSCRIPTION_REASON_SERVER_API = 1;
+  // A SubRefresh re-validation was rejected by the authorization backend and
+  // the subscription was revoked.
+  SUBSCRIPTION_REASON_ACL_REVOKED = 2;
+}
+
+// Server-initiated subscription additions (PRR-11): one envelope per Server
+// API Subscribe command, carrying the added subscriptions as the server sees
+// them (channel plus the stored flags; request-time replay hints are not
+// part of the stored entry).
+message Subscribed {
+  // The subscriptions that were added.
+  repeated Subscription subscriptions = 1;
+  // Why the server added them.
+  SubscriptionReason reason = 2;
+}
+
+// Server-initiated subscription removals (PRR-11): one envelope per Server
+// API Unsubscribe command or SubRefresh revocation, naming the channels that
+// were removed.
+message Unsubscribed {
+  // The channels that were removed.
+  repeated string channels = 1;
+  // Why the server removed them.
+  SubscriptionReason reason = 2;
+}
+
+// Final report for one channel's recovery; exactly one is sent per
+// recover=true channel.
 message RecoverComplete {
   string channel = 1;
+  // The recovery checkpoint the channel ended at.
   messageloop.shared.v2.Position position = 2;
+  // True when the replay was truncated by a limit.
   bool truncated = 3;
+  // True when the replay skipped over a gap.
   bool gap = 4;
   messageloop.shared.v2.GapReason gap_reason = 5;
-  messageloop.shared.v2.Error error = 6; // SKIPPED/FAILED 细节
+  // Failure or skip details; set when the outcome is FAILED or SKIPPED.
+  messageloop.shared.v2.Error error = 6;
 }
 
-// GapNotice：重连 catch-up 检出洞（C6）。position = 最后已知安全位置；
-// offset 缺省 = 未知。它是通知：不进消息流，不与回放消息排序。
+// Sent when reconnect catch-up detected a gap in the replayed range. It is a
+// notification only: it does not enter the message stream and is not ordered
+// against replayed messages. position is the last known safe position; an
+// unset position.offset means the offset is unknown.
 message GapNotice {
   string channel = 1;
   messageloop.shared.v2.Position position = 2;
   messageloop.shared.v2.GapReason gap_reason = 3;
 }
 
-// --- 重定向相关 ---
+// --- Redirect ---
 
-// RedirectReason：服务端要求客户端迁移连接的原因。
+// Why the server asks the client to move its connection.
 enum RedirectReason {
   REDIRECT_REASON_UNSPECIFIED = 0;
-  REDIRECT_REASON_DRAIN = 1; // 节点排空（设计 §3.3；发送点 S1M-15/19）
-  REDIRECT_REASON_WRONG_CELL = 2; // 命名空间归属其他 Cell（设计 §3.6；发送点 S1M-15/19）
-  REDIRECT_REASON_SERVER_BUSY = 3; // 准入控制拒绝，对应断连码 3515
+  // The node is draining, e.g. for shutdown.
+  REDIRECT_REASON_DRAIN = 1;
+  // The session's namespace belongs to another cell.
+  REDIRECT_REASON_WRONG_CELL = 2;
+  // Admission control rejected the connect; followed by a 3515 disconnect.
+  REDIRECT_REASON_SERVER_BUSY = 3;
 }
 
-// Redirect：连接迁移指引，随后以断连码 3515/3516 关闭。发送次序固定：
-// 先发本信封，再发携带断连码的 Error 信封并关闭传输；客户端可重连，
-// 且必须遵循 retry_after_ms。本 PR 不加发送点（S1M-15/19 落地）。
+// Connection move guidance. The server always sends this envelope first and
+// then closes the connection with the matching disconnect code (3515 or
+// 3516). The client may reconnect and must wait retry_after_ms first. The
+// server emits it in three cases: drain, cross-cell routing, and admission
+// rejection.
 message Redirect {
-  string endpoint = 1; // 建议重连的传输地址
-  uint32 retry_after_ms = 2; // 重连前需等待的毫秒数
+  // Transport address to reconnect to. Empty for DRAIN and SERVER_BUSY
+  // (they steer reconnect timing, not destination); for WRONG_CELL it is
+  // the owning cell's endpoint when configured, empty when the client
+  // should retry its own entry point.
+  string endpoint = 1;
+  // Milliseconds to wait before reconnecting.
+  uint32 retry_after_ms = 2;
   RedirectReason reason = 3;
 }
 
-// --- 发布相关 ---
+// --- Publish ---
 
 message Publish {
   string channel = 1;
@@ -165,28 +291,67 @@ message Publish {
   messageloop.shared.v2.Metadata metadata = 3;
   string token = 4;
   bool transient = 5;
+  // Idempotent publishing key. Publications with the same (channel,
+  // idempotency_key) pair are deduplicated within a 2-minute window: only the
+  // first publication is delivered and stored, and the duplicate publish
+  // still receives a normal PublishAck whose position carries the FIRST
+  // publication's position. An empty key never deduplicates. The key is at
+  // most 128 bytes; a longer key is rejected with BAD_REQUEST. Server API
+  // publications do not participate in the dedup.
   string idempotency_key = 6;
+  // Skip delivering this publication back to the publishing session. The
+  // message still enters history and still reaches every other subscriber of
+  // the channel; the publishing session's delivered checkpoint advances past
+  // the excluded offset, so a resume never replays it back. Server API
+  // publications have no publishing session and never self-exclude.
+  bool exclude_self = 7;
 }
 
 message PublishAck {
-  string id = 1; // 消息 ID，便于追踪
-  messageloop.shared.v2.Position position = 2; // transient / 无历史 → offset 缺省
+  // Echo of the request envelope ID, for correlation. This is not the
+  // message ID; message IDs are `<channel>-<offset>` (see Message.id).
+  string id = 1;
+  // Position assigned to the published message; offset is unset for
+  // transient publishes and for channels without history.
+  messageloop.shared.v2.Position position = 2;
 }
 
 message Message {
+  // Message ID: `<channel>-<offset>`. Transient publications, which have no
+  // offset, carry a generated per-event ID instead.
   string id = 1;
   string channel = 2;
   messageloop.shared.v2.Position position = 3;
   messageloop.shared.v2.Payload payload = 4;
   messageloop.shared.v2.Metadata metadata = 5;
-  bool replay = 6; // 恢复流回放
+  // True when the message is part of a recovery replay.
+  bool replay = 6;
+  // Original publish time, Unix epoch milliseconds, stamped by the server
+  // and persisted with history; replays carry the original time (unlike
+  // the envelope time, which is the send time).
+  int64 publish_time = 7;
+  // Server-stamped publisher identity. Client-published messages carry the
+  // authenticated session's identity; Server API publications leave it
+  // empty. Never client-fillable.
+  ClientInfo client_info = 8;
 }
 
-message Publication {
+// The publisher identity of a Message (P1-26), filled by the server on the
+// publish path. The publishing client cannot influence any of the fields.
+message ClientInfo {
+  string user_id = 1;
+  string client_id = 2; // Connect.client_id (device/endpoint).
+  string session_id = 3;
+}
+
+// A batch of messages delivered on one channel. Delivered on the
+// `publication` envelope of OutboundMessage; the message name is distinct
+// from server.v2.Publication, which is a publish request.
+message MessageBatch {
   repeated Message messages = 1;
 }
 
-// --- RPC 相关 ---
+// --- RPC ---
 
 message RpcRequest {
   string channel = 1;
@@ -196,20 +361,45 @@ message RpcRequest {
 }
 
 message RpcReply {
-  string request_id = 1;
+  // 1 was the echo of the RpcRequest envelope ID; replies are correlated by
+  // the envelope ID of the frame carrying them.
+  reserved 1;
+  reserved "request_id";
   messageloop.shared.v2.Payload payload = 2;
   messageloop.shared.v2.Metadata metadata = 3;
   messageloop.shared.v2.Error error = 4;
 }
 
-// --- Survey 相关 ---
+// --- Survey ---
 
 message SubRefresh {
-  repeated string channels = 1;
+  // Per-channel refresh entries; only channels the session holds are
+  // re-checked against the proxy backend.
+  repeated SubRefreshItem items = 1;
+  reserved "channels";
 }
 
-message SubRefreshAck {}
+message SubRefreshItem {
+  // Exact channel name; empty and wildcard names are rejected.
+  string channel = 1;
+  // The channel's refreshed subscription token, re-checked by the
+  // authorization backend; empty means the client has no token to carry and
+  // the check runs without one.
+  string token = 2;
+}
 
+message SubRefreshAck {
+  // The channels this refresh revoked (proxy ACL denials only). Every other
+  // channel keeps its subscription, including channels whose re-validation
+  // hit a backend failure (reported as a top-level PROXY_ERROR envelope
+  // instead).
+  repeated string revoked = 1;
+}
+
+// A survey question addressed to sessions on a channel. Each receiving
+// session answers with a SurveyReply carrying the same request_id; the
+// initiator collects the answers into a SurveyResult. timeout_ms bounds how
+// long the initiator waits.
 message SurveyRequest {
   string request_id = 1;
   messageloop.shared.v2.Payload payload = 2;
@@ -218,6 +408,8 @@ message SurveyRequest {
   int32 timeout_ms = 5;
 }
 
+// A session's answer to a SurveyRequest; request_id echoes the request
+// being answered.
 message SurveyReply {
   string request_id = 1;
   messageloop.shared.v2.Payload payload = 2;
@@ -225,7 +417,8 @@ message SurveyReply {
   messageloop.shared.v2.Error error = 4;
 }
 
-// 客户端 Survey 汇总。与 server.v2.SurveyResult 同名不同包。
+// Aggregated answers of a client-initiated survey. Same message name as
+// server.v2.SurveyResult, but a different package.
 message SurveyResult {
   string request_id = 1;
   string channel = 2;
@@ -233,6 +426,7 @@ message SurveyResult {
   messageloop.shared.v2.Error error = 4;
 }
 
+// One session's answer within a SurveyResult.
 message SurveyAnswer {
   string session_id = 1;
   messageloop.shared.v2.Payload payload = 2;
@@ -240,41 +434,70 @@ message SurveyAnswer {
   messageloop.shared.v2.Error error = 4;
 }
 
-// --- Presence 相关 ---
+// --- Presence ---
 
 message PresenceQuery {
-  string channel = 1; // 精确频道
+  // Exact channel name; wildcards are rejected.
+  string channel = 1;
 }
 
-message PresenceInfo {
-  string session_id = 1;
-  string user_id = 2;
-  string client_id = 3; // Connect.client_id（设备/端），不是 session
-  int64 connected_at = 4;
+// The action of one presence event. The values are unprefixed so the JSON
+// wire renders exactly "JOIN"/"LEAVE"/"UPDATE" (spec §2's wire contract,
+// protojson emits the enum value name); the standard buf prefix rule is
+// waived deliberately.
+enum PresenceAction {
+  // buf:lint:ignore ENUM_VALUE_PREFIX
+  PRESENCE_ACTION_UNSPECIFIED = 0;
+  // buf:lint:ignore ENUM_VALUE_PREFIX
+  JOIN = 1;
+  // buf:lint:ignore ENUM_VALUE_PREFIX
+  LEAVE = 2;
+  // A member's data changed; the session stays present (PRR-09).
+  // buf:lint:ignore ENUM_VALUE_PREFIX
+  UPDATE = 3;
 }
 
+// Presence snapshot of one channel.
 message PresenceSnapshot {
   string channel = 1;
-  repeated PresenceInfo clients = 2;
+  // Member sessions, capped at the channel's snapshot limit.
+  repeated messageloop.shared.v2.PresenceInfo clients = 2;
+  // True when clients was capped by the limit.
   bool truncated = 3;
+  // Total occupancy of the channel, including members cut off by the cap.
   int32 occupancy = 4;
 }
 
+// A single presence join, leave, or update event on a channel. Every member
+// state change — join, leave, and data update — advances gen.
 message PresenceEvent {
-  string channel = 1;     // 始终是精确频道
-  string action = 2;      // "join" | "leave"
-  PresenceInfo info = 3;
-  uint64 gen = 4;         // OccupancyGen
+  string channel = 1;        // Always the exact channel.
+  PresenceAction action = 2; // JOIN, LEAVE, or UPDATE.
+  messageloop.shared.v2.PresenceInfo info = 3;
+  uint64 gen = 4; // Per-channel monotonic occupancy generation used to order events.
 }
 
-// PresenceBatch：同一频道攒批窗口内的 join/leave 合帧（设计 §3.4）。
-// 批内按事件 gen 序；事件本身仍是逐条 transient（gen、快照自愈语义不变），
-// 只是合帧。本 PR 不加发送点（S1M-22 落地）。
+// A member data update (PRR-09): replaces the sending session's own
+// presence data on one exact channel without leaving and rejoining. The
+// channel must be exact, inside the session's namespace, and tracked for
+// the session's presence (exact subscription, non-ephemeral, presence
+// enabled); every rejection surfaces as a top-level error envelope with the
+// channel in Error.metadata and keeps the connection up.
+message PresenceUpdate {
+  string channel = 1;
+  // Replaces the session's member data wholesale; empty clears it.
+  map<string, string> data = 2;
+}
+
+// Presence join/leave/update events of one channel merged within a batching
+// window. Events in a batch are ordered by gen; each event remains a
+// transient publication, with the gen- and snapshot-based self-healing
+// semantics unchanged.
 message PresenceBatch {
   repeated PresenceEvent events = 1;
 }
 
-// --- 心跳 ---
+// --- Heartbeat ---
 
 message Ping {}
 

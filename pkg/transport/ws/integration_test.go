@@ -1,18 +1,23 @@
 package ws_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/deeplooplabs/messageloop/internal/config"
+	"github.com/deeplooplabs/messageloop/internal/proxy"
 	"github.com/deeplooplabs/messageloop/internal/runtime"
+	"github.com/deeplooplabs/messageloop/internal/session"
 	ws "github.com/deeplooplabs/messageloop/pkg/transport/ws"
 	"github.com/deeplooplabs/messageloop/protocol"
 	clientpb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2"
@@ -225,4 +230,79 @@ func protoRoundTrip(t *testing.T, conn *websocket.Conn) {
 	var out clientpb.OutboundMessage
 	require.NoError(t, protoMarshaler.Unmarshal(payload, &out))
 	require.NotNil(t, out.GetConnected(), "expected protobuf Connected response, got: %v", &out)
+}
+
+// recordingAuthProxy is the minimal proxy.Proxy stand-in for the handshake
+// metadata test: it records the Authenticate request and answers with a fixed
+// user. Everything else inherits the nil-backed embedded interface (only the
+// methods a WS session drives are ever called).
+type recordingAuthProxy struct {
+	proxy.Proxy
+	mu   sync.Mutex
+	auth []*proxy.AuthenticateProxyRequest
+}
+
+func (p *recordingAuthProxy) Authenticate(_ context.Context, req *proxy.AuthenticateProxyRequest) (*proxy.AuthenticateProxyResponse, error) {
+	p.mu.Lock()
+	p.auth = append(p.auth, req)
+	p.mu.Unlock()
+	return &proxy.AuthenticateProxyResponse{UserInfo: &proxy.UserInfo{ID: "user-ws"}}, nil
+}
+
+// Name and Close implement the remaining interface members the router
+// touches at registration/cleanup time (the embedded nil interface would
+// panic on them); OnConnected fires on the auth proxy after a successful
+// connect and succeeds as a no-op here.
+func (p *recordingAuthProxy) Name() string { return "ws-test-auth" }
+func (p *recordingAuthProxy) Close() error { return nil }
+
+func (p *recordingAuthProxy) OnConnected(context.Context, *proxy.OnConnectedProxyRequest) (*proxy.OnConnectedProxyResponse, error) {
+	return &proxy.OnConnectedProxyResponse{}, nil
+}
+
+func (p *recordingAuthProxy) calls() []*proxy.AuthenticateProxyRequest {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]*proxy.AuthenticateProxyRequest(nil), p.auth...)
+}
+
+// TestWebSocket_HandshakeMetadataReachesAuthenticate pins the PRR-06 wiring
+// end to end: the HTTP upgrade's headers and raw query string captured by the
+// WS handler land in the AuthenticateProxyRequest the session sends to the
+// auth proxy — header keys in canonical form and a repeated header collapsed
+// to its first value.
+func TestWebSocket_HandshakeMetadataReachesAuthenticate(t *testing.T) {
+	ctx := t.Context()
+	node := runtime.NewNode(&config.Server{RequireAuth: true, Namespace: "ws-ns"})
+	require.NoError(t, node.Run(ctx))
+	auth := &recordingAuthProxy{}
+	require.NoError(t, node.AddProxy(auth, "", session.SystemMethodAuthenticate))
+
+	server := startTestWSServer(t, node)
+
+	url := "ws" + strings.TrimPrefix(server.URL, "http") + "/ws?a=1&b=two"
+	dialer := websocket.Dialer{Subprotocols: []string{"messageloop+json"}}
+	headers := http.Header{}
+	// Repeated header: the server side must keep only the first value.
+	headers["X-Ml-Test"] = []string{"first", "second"}
+	headers.Set("Cookie", "session=abc")
+	conn, _, err := dialer.Dial(url, headers)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	sendJSON(t, conn, map[string]any{
+		"id":      "1",
+		"connect": map[string]any{"client_id": "meta-client", "version": "2.0.0", "token": "tok-1"},
+	})
+	resp := readJSON(t, conn, 2*time.Second)
+	require.NotNil(t, resp["connected"], "connect must succeed through the auth proxy")
+
+	calls := auth.calls()
+	require.Len(t, calls, 1, "exactly one Authenticate call")
+	req := calls[0]
+	assert.Equal(t, "tok-1", req.Token)
+	assert.Equal(t, "first", req.Headers["X-Ml-Test"],
+		"a repeated handshake header must collapse to its first value")
+	assert.Equal(t, "session=abc", req.Headers["Cookie"])
+	assert.Equal(t, "a=1&b=two", req.Query, "the raw query string (no '?') must reach the auth request")
 }

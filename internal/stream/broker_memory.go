@@ -112,6 +112,24 @@ type memoryBroker struct {
 	done      chan struct{} // closed when Start's context is cancelled
 	ready     chan struct{}
 	once      sync.Once
+
+	// idempotencyTable is the in-process dedup store behind
+	// PublishIdempotent/PublishTransientIdempotent (PRR-13 §3.2): (kind,
+	// channel, key) -> entry with the first publication's epoch/offset and
+	// its insertion time. Single-node memory semantics: it dies with the
+	// process, and the entry epoch check (b.epoch is a per-instance UUID)
+	// makes a restarted broker never reuse a pre-restart key.
+	idemMu        sync.Mutex
+	idem          map[string]memoryIdempotencyEntry
+	idemLastSweep time.Time
+}
+
+// memoryIdempotencyEntry is one windowed idempotency record of the memory
+// broker. Offset is 0 for transient entries (they have no offset).
+type memoryIdempotencyEntry struct {
+	epoch  string
+	offset uint64
+	at     time.Time
 }
 
 // Start stores the handler, runs the delivery workers, and blocks until ctx
@@ -461,12 +479,119 @@ func (b *memoryBroker) PublishTransientFenced(_ context.Context, ch string, pub 
 	return ErrFencedPublishUnsupported
 }
 
+// idempotencyWindow is the dedup window of the memory broker (PRR-13 §3.2).
+// A var so in-package tests can shorten it; production always sees the
+// IdempotentPublishWindow constant it is seeded from.
+var idempotencyWindow = IdempotentPublishWindow
+
+// idempotentEntryKey namespaces the dedup table by publication kind so a key
+// reused across a transient and a persistent publish inside one window can
+// never suppress the other kind's publication (or alias its offset).
+func idempotentEntryKey(transient bool, ch, key string) string {
+	if transient {
+		return "t\x00" + ch + "\x00" + key
+	}
+	return "p\x00" + ch + "\x00" + key
+}
+
+// claimIdempotencyLocked is the memory broker's dedup check. It sweeps the
+// expired tail lazily (time-gated to one sweep per window, so a stream of
+// unique keys costs O(1) amortized), then either reports the windowed hit
+// (same instance epoch — a restarted broker never reuses a pre-restart key)
+// or drops a stale/expired entry and claims the slot for the caller. The
+// caller publishes and then records the entry via storeIdempotencyEntry.
+func (b *memoryBroker) claimIdempotency(entryKey string) (dup bool, firstOffset uint64) {
+	now := time.Now()
+	b.idemMu.Lock()
+	defer b.idemMu.Unlock()
+	if b.idem == nil {
+		b.idem = make(map[string]memoryIdempotencyEntry)
+	}
+	if now.Sub(b.idemLastSweep) >= idempotencyWindow {
+		for k, e := range b.idem {
+			if now.Sub(e.at) >= idempotencyWindow {
+				delete(b.idem, k)
+			}
+		}
+		b.idemLastSweep = now
+	}
+	if e, ok := b.idem[entryKey]; ok {
+		if now.Sub(e.at) < idempotencyWindow && e.epoch == b.epoch {
+			return true, e.offset
+		}
+		// Expired or left over from a previous broker epoch: not reusable.
+		delete(b.idem, entryKey)
+	}
+	b.idem[entryKey] = memoryIdempotencyEntry{epoch: b.epoch, at: now}
+	return false, 0
+}
+
+// storeIdempotencyEntry backfills the first publication's offset after a
+// fresh persistent publish claimed the slot. The transient path leaves the
+// claim's zero offset in place (transients have none).
+func (b *memoryBroker) storeIdempotencyEntry(entryKey string, offset uint64) {
+	b.idemMu.Lock()
+	if e, ok := b.idem[entryKey]; ok {
+		e.offset = offset
+		b.idem[entryKey] = e
+	}
+	b.idemMu.Unlock()
+}
+
+// PublishIdempotent implements stream.IdempotentBroker with the in-process
+// dedup table (PRR-13 §3.2): single-node memory semantics, restart-empty —
+// the per-instance epoch check plus the volatile table make a restarted
+// broker treat every key as fresh. A fenced variant still fails closed like
+// PublishFenced: the memory broker has no authoritative ownership store.
+func (b *memoryBroker) PublishIdempotent(ctx context.Context, ch string, pub *Publication, key string, fence *PublishFence) (uint64, bool, error) {
+	if fence != nil {
+		return 0, false, ErrFencedPublishUnsupported
+	}
+	// Validate before claiming so a rejected publish does not consume the
+	// key's window slot (the Redis script claims only after its commit).
+	if err := topics.ValidateTopic(ch); err != nil {
+		return 0, false, err
+	}
+	entryKey := idempotentEntryKey(false, ch, key)
+	if dup, first := b.claimIdempotency(entryKey); dup {
+		return first, true, nil
+	}
+	offset, err := b.Publish(ch, pub)
+	if err != nil {
+		return 0, false, err
+	}
+	b.storeIdempotencyEntry(entryKey, offset)
+	return offset, false, nil
+}
+
+// PublishTransientIdempotent implements stream.IdempotentBroker for the
+// transient path with the same in-process table, namespaced by kind so a
+// persistent publication with the same key keeps its own window.
+func (b *memoryBroker) PublishTransientIdempotent(ctx context.Context, ch string, pub *Publication, key string, fence *PublishFence) (bool, error) {
+	if fence != nil {
+		return false, ErrFencedPublishUnsupported
+	}
+	if err := topics.ValidateTopic(ch); err != nil {
+		return false, err
+	}
+	entryKey := idempotentEntryKey(true, ch, key)
+	if dup, _ := b.claimIdempotency(entryKey); dup {
+		return true, nil
+	}
+	if err := b.PublishTransient(ch, pub); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
 // History returns a page of publications stored for ch with offset >=
 // sinceOffset, plus gap metadata (§5 of the A2 spec): sinceOffset 0 reads
 // from the head (no gap); a positive sinceOffset with no retained entries is
 // HistoryGapEmptyExpired; retained entries starting after sinceOffset are
 // HistoryGapHeadTrimmed. FirstRetained is the oldest retained offset, or 0
-// when nothing is retained.
+// when nothing is retained. NextSince/HasMore follow PRR-07 §2.2: the scan
+// collects one entry past the page so HasMore is exact, and NextSince is the
+// last returned offset + 1 (the requested offset for an empty page).
 func (b *memoryBroker) History(ch string, sinceOffset uint64, limit int) (*HistoryPage, error) {
 	b.mu.RLock()
 	h, ok := b.history[ch]
@@ -481,6 +606,7 @@ func (b *memoryBroker) History(ch string, sinceOffset uint64, limit int) (*Histo
 			page.Gap = true
 			page.GapReason = HistoryGapEmptyExpired
 		}
+		page.NextSince = sinceOffset
 		return page, nil
 	}
 
@@ -496,6 +622,7 @@ func (b *memoryBroker) History(ch string, sinceOffset uint64, limit int) (*Histo
 			page.Gap = true
 			page.GapReason = HistoryGapEmptyExpired
 		}
+		page.NextSince = sinceOffset
 		return page, nil
 	}
 
@@ -513,12 +640,156 @@ func (b *memoryBroker) History(ch string, sinceOffset uint64, limit int) (*Histo
 			continue
 		}
 		result = append(result, pub)
-		if len(result) >= limit {
+		if len(result) > limit {
 			break
 		}
 	}
+	page.HasMore = len(result) > limit
+	if page.HasMore {
+		result = result[:limit]
+	}
 	page.Publications = result
 	page.Truncated = limit > 0 && len(result) == limit
+	if len(result) > 0 {
+		page.NextSince = result[len(result)-1].Offset + 1
+	} else {
+		page.NextSince = sinceOffset
+	}
+	return page, nil
+}
+
+// HistoryLatest returns the newest limit retained publications for ch in
+// ascending offset order, read directly off the ring's tail window
+// (PRR-07 §3.1). HasMore is derived from head/count without a second pass:
+// the ring still holds older entries exactly when count exceeds the window.
+// FirstRetained is always known (the ring head); NextSince stays 0 per the
+// latest-mode contract, and gaps cannot occur (memory offsets are dense by
+// construction, so only a reclaimed/evicted ring makes coverage unprovable —
+// and then the channel reads as never published).
+func (b *memoryBroker) HistoryLatest(ch string, limit int) (*HistoryPage, error) {
+	b.mu.RLock()
+	h, ok := b.history[ch]
+	b.mu.RUnlock()
+
+	page := &HistoryPage{}
+	if !ok {
+		return page, nil
+	}
+
+	if limit <= 0 {
+		limit = DefaultHistoryLimit
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.count == 0 {
+		return page, nil
+	}
+
+	start := h.count - limit
+	page.HasMore = start > 0
+	if start < 0 {
+		start = 0
+	}
+	result := make([]*Publication, 0, h.count-start)
+	for i := start; i < h.count; i++ {
+		pub := h.entries[(h.head+i)%h.size]
+		if pub == nil {
+			continue
+		}
+		result = append(result, pub)
+	}
+	page.Publications = result
+	page.FirstRetained = h.entries[h.head].Offset
+	page.Truncated = limit > 0 && len(result) == limit
+	return page, nil
+}
+
+// HistorySinceTime returns the retained publications for ch whose publish
+// time is at or after sinceTimeMs, in ascending offset order (PRR-11
+// since_time start point). The ring holds the newest entries per channel, so
+// the verdicts are exact where the memory broker can prove them:
+//
+//   - a missing or empty ring cannot prove that nothing was ever published
+//     at or after sinceTimeMs (rings are LRU-evicted for unsubscribed
+//     channels), so it mirrors History's empty-ring verdict: EmptyExpired
+//     for a positive start, a clean empty page for 0;
+//   - a result the ring can prove was never published (nothing retained at
+//     or after the start — eviction only ever drops the oldest entries) is a
+//     clean empty page, not a gap;
+//   - a full ring whose head predates the start MAY have evicted entries the
+//     requested range names, so a non-empty result reports
+//     HistoryGapHeadTrimmed (conservative false positives are allowed, never
+//     false negatives). A ring below capacity never evicted, so the same
+//     condition there is a clean read from the true head.
+//
+// NextSince/HasMore follow the History contract (one entry past the page).
+func (b *memoryBroker) HistorySinceTime(ch string, sinceTimeMs int64, limit int) (*HistoryPage, error) {
+	b.mu.RLock()
+	h, ok := b.history[ch]
+	b.mu.RUnlock()
+
+	page := &HistoryPage{}
+	if !ok {
+		if sinceTimeMs > 0 {
+			page.Gap = true
+			page.GapReason = HistoryGapEmptyExpired
+		}
+		return page, nil
+	}
+
+	if limit <= 0 {
+		limit = DefaultHistoryLimit
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.count == 0 {
+		if sinceTimeMs > 0 {
+			page.Gap = true
+			page.GapReason = HistoryGapEmptyExpired
+		}
+		return page, nil
+	}
+
+	var result []*Publication
+	for i := 0; i < h.count; i++ {
+		pub := h.entries[(h.head+i)%h.size]
+		if pub == nil || pub.Time < sinceTimeMs {
+			continue
+		}
+		result = append(result, pub)
+		if len(result) > limit {
+			break
+		}
+	}
+	page.HasMore = len(result) > limit
+	if page.HasMore {
+		result = result[:limit]
+	}
+	page.Publications = result
+	page.FirstRetained = h.entries[h.head].Offset
+	page.Truncated = limit > 0 && len(result) == limit
+	if len(result) > 0 {
+		page.NextSince = result[len(result)-1].Offset + 1
+		// A full ring is the only state that may have evicted requested
+		// entries (below capacity nothing was ever dropped). Evicted entries
+		// carry times at or below the retained head, so a head time at or
+		// after the start means entries the requested region names may have
+		// been evicted, and that cannot be proven empty — the spec's
+		// "since_time earlier than the retained head replays from the head
+		// with a head-trimmed gap" case (same-millisecond evictions make the
+		// equality a real possibility, hence >=). A start strictly after the
+		// head time sits inside the retained (dense) range, and an empty
+		// result is provably complete: eviction only drops the oldest
+		// entries, so anything at/after the start would still be retained.
+		if h.count == h.size && h.entries[h.head].Time >= sinceTimeMs {
+			page.Gap = true
+			page.GapReason = HistoryGapHeadTrimmed
+		}
+	}
 	return page, nil
 }
 

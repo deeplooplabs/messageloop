@@ -1,7 +1,8 @@
 {
   "swagger": "2.0",
   "info": {
-    "title": "buf:lint:ignore PACKAGE_DIRECTORY_MATCH",
+    "title": "MessageLoop auth proxy contract v2",
+    "description": "RPCs that a pluggable proxy backend implements for the server:\nauthentication, subscribe and publish authorization, RPC forwarding,\nlifecycle hooks, and Server API key verification.",
     "version": "version not set"
   },
   "tags": [
@@ -76,7 +77,7 @@
           "format": "int64"
         }
       },
-      "title": "APIKeyInfo 是 proxy 后端裁定的 Server API 调用方身份。key_id 必须是后端 Key 的\n唯一 ID（非显示名：调用方 allow 列表按 \"key:\u003cid\u003e\" 匹配 principal，显示名\n不唯一会串权限——设计 D26）。namespaces 空列表 = 拒绝一切（fail-closed）；\ncapabilities 是能力位名称闭集，空 = 零能力；max_age_seconds 是相对时长\n（本验证结果至多再用多久，规避两系统时钟偏斜——D14/G8），0 = 用调用方配置 TTL。"
+      "description": "APIKeyInfo is the caller identity that a proxy backend decides for a\nServer API key. key_id must be the backend's unique ID for the key, not a\ndisplay name: the caller allow list matches principals as \"key:\u003cid\u003e\" and\ndisplay names are not unique. An empty namespaces list grants access to\nno namespace (fail-closed). capabilities is a closed set of capability\nnames; empty means no capabilities. max_age_seconds is a relative bound\non how long the verification result may be reused, which avoids depending\non clock synchronization between the two systems; 0 means the caller's\nconfigured TTL."
     },
     "v2AuthenticateAPIKeyResponse": {
       "type": "object",
@@ -105,7 +106,7 @@
       "properties": {
         "code": {
           "type": "string",
-          "description": "authentication/version:\n    AUTH_REQUIRED (auth_error), AUTH_ERROR (auth_error),\n    VERSION_UNSUPPORTED (version_error)\n  request/permission:\n    BAD_REQUEST (client_error for undecodable frames, request_error for\n    invalid requests), PERMISSION_DENIED (acl_error),\n    POLICY_DENIED (policy_error), PATTERN_NOT_ROUTABLE (request_error),\n    RATE_LIMITED (rate_limit)\n  proxy/RPC:\n    NO_PROXY (request_error), PROXY_ERROR (proxy_error),\n    RPC_TIMEOUT (timeout)\n  recovery:\n    RECOVER_FAILED (recover_error), RECOVER_SKIPPED (recover_error)\n  survey top-level:\n    SURVEY_DISABLED (policy_error),\n    SURVEY_TOO_MANY_SUBSCRIBERS (survey_error)\n  survey per-answer:\n    SURVEY_FAILED (survey_error),\n    SURVEY_ANSWER_TOO_LARGE (survey_error)\n  server/transport:\n    INTERNAL_ERROR (server_error), DISCONNECT_ERROR (transport_error)",
+          "description": "authentication/version:\n    AUTH_REQUIRED (auth_error), AUTH_ERROR (auth_error),\n    NAMESPACE_REQUIRED (auth_error: no namespace resolved at connect),\n    VERSION_UNSUPPORTED (version_error)\n  request/permission:\n    BAD_REQUEST (client_error for undecodable frames, request_error for\n    invalid requests), PERMISSION_DENIED (acl_error),\n    NAMESPACE_MISMATCH (acl_error: channel outside the session\n    namespace), POLICY_DENIED (policy_error: emitted only when a\n    presence query is denied by channel policy),\n    PATTERN_NOT_ROUTABLE (request_error),\n    RATE_LIMITED (rate_limit: publish rate exceeded, a survey already\n    in flight for the session, or survey rate exceeded)\n  proxy/RPC:\n    NO_PROXY (request_error), PROXY_ERROR (proxy_error),\n    RPC_TIMEOUT (timeout)\n  recovery:\n    RECOVER_FAILED (recover_error), RECOVER_SKIPPED (recover_error)\n  survey top-level:\n    SURVEY_DISABLED (policy_error),\n    SURVEY_TOO_MANY_SUBSCRIBERS (survey_error)\n  survey per-answer:\n    SURVEY_FAILED (survey_error),\n    SURVEY_ANSWER_TOO_LARGE (survey_error)\n  server/transport:\n    INTERNAL_ERROR (server_error), DISCONNECT_ERROR (transport_error)",
           "title": "Well-known string codes (not an enum). This is the single code table;\nthe Error Codes section of docs/protocol.md mirrors it and must stay in\nsync. Grouped:"
         },
         "type": {
@@ -129,7 +130,7 @@
           }
         }
       },
-      "title": "统一的元数据类型"
+      "description": "String-to-string metadata attached to messages."
     },
     "v2OnConnectedResponse": {
       "type": "object"
@@ -148,23 +149,23 @@
       "properties": {
         "contentType": {
           "type": "string",
-          "title": "数据内容类型 (e.g., \"application/json\", \"text/plain\", \"application/octet-stream\")"
+          "description": "Content type of the data, e.g. \"application/json\", \"text/plain\", \"application/octet-stream\"."
         },
         "json": {
           "type": "object",
-          "title": "JSON 对象，编码时可读"
+          "description": "Structured object data; readable in encoded form."
         },
         "binary": {
           "type": "string",
           "format": "byte",
-          "title": "二进制数据"
+          "description": "Binary data."
         },
         "text": {
           "type": "string",
-          "title": "文本数据"
+          "description": "Text data."
         }
       },
-      "title": "统一的数据载荷类型"
+      "description": "The data payload carried by messages."
     },
     "v2PublishAclResponse": {
       "type": "object",
@@ -191,6 +192,30 @@
         }
       }
     },
+    "v2SessionIdentity": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "userId": {
+          "type": "string"
+        },
+        "clientId": {
+          "type": "string",
+          "description": "client_id is Connect.client_id (the device/end identifier)."
+        },
+        "clientType": {
+          "type": "string",
+          "description": "client_type is Connect.client_type."
+        },
+        "namespace": {
+          "type": "string",
+          "description": "namespace is the session's bound multi-tenant namespace."
+        }
+      },
+      "description": "SessionIdentity is the explicit identity of the session a lifecycle hook\nrefers to. user_id carries only the authenticated user ID; user_id and\nclient_id are empty on a hook for a connection that never completed\nauthentication (only OnDisconnected can be emitted for those)."
+    },
     "v2SubscribeAclResponse": {
       "type": "object",
       "properties": {
@@ -203,18 +228,6 @@
       "type": "object",
       "properties": {
         "id": {
-          "type": "string"
-        },
-        "username": {
-          "type": "string"
-        },
-        "token": {
-          "type": "string"
-        },
-        "clientType": {
-          "type": "string"
-        },
-        "clientId": {
           "type": "string"
         },
         "namespace": {

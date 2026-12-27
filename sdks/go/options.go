@@ -80,6 +80,9 @@ type Options struct {
 	// returning to the original address. When false the retry_after delay is
 	// still honored but the endpoint is ignored.
 	AllowRedirect bool
+	// DedupeByPosition suppresses duplicate publications by delivery position
+	// (PRR-14, default false — see WithDedupeByPosition for the semantics).
+	DedupeByPosition bool
 
 	// TLSConfig is the TLS configuration used by DialQUIC, DialKCP and
 	// DialGRPC. QUIC requires TLS 1.3; leave nil to use a default config
@@ -118,6 +121,7 @@ func defaultOptions() *Options {
 		ReconnectBackoffFactor: 2.0,
 		ReconnectMaxAttempts:   0,
 		AllowRedirect:          true,
+		DedupeByPosition:       false,
 	}
 }
 
@@ -221,6 +225,29 @@ func WithReconnectMaxAttempts(max int) Option {
 func WithAllowRedirect(enabled bool) Option {
 	return func(o *Options) {
 		o.AllowRedirect = enabled
+	}
+}
+
+// WithDedupeByPosition enables optional deduplication of publications by
+// delivery position (PRR-14). The default is off.
+//
+// When enabled, every publication message that carries a position is keyed by
+// the triple (stream_epoch, channel, offset) — the same key the server's
+// at-least-once delivery uses, not Message.id (the id is "<channel>-<offset>"
+// and repeats after an epoch reset, and transient messages have no position).
+// Within one epoch, a channel offset at or below the highest offset already
+// delivered is suppressed, so server re-deliveries and replays of
+// already-seen positions are delivered to OnMessage only once. Transient
+// messages carry no position and are never deduplicated. The seen set lives
+// in process memory for the client's lifetime (one high-water entry per
+// (epoch, channel) — bounded, never persisted across restarts) and is
+// deliberately not reset on reconnect: a resumed session's replay of
+// already-delivered offsets is deduplicated too. The flip side: a deliberate
+// full re-recover (WithFresh / WithRewind) of a channel whose offsets were
+// already seen is suppressed as well.
+func WithDedupeByPosition() Option {
+	return func(o *Options) {
+		o.DedupeByPosition = true
 	}
 }
 

@@ -22,6 +22,7 @@ import (
 	"github.com/deeplooplabs/messageloop/internal/stream"
 	"github.com/deeplooplabs/messageloop/pkg/topics"
 	clientpb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2"
+	sharedv2 "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/shared/v2"
 )
 
 // newTestRedisBroker builds a redisBroker without any Redis connection; only
@@ -693,12 +694,12 @@ func TestRedisBroker_LiveSubscription_OccupancyFollowsInterest(t *testing.T) {
 	// A live occupancy event reaches only the occupancy handler, gen intact.
 	require.NoError(t, brokerB.PublishOccupancy("im.room.1", occupancy.OccupancyEvent{
 		Gen:   7,
-		Event: &clientpb.PresenceEvent{Action: "join", Info: &clientpb.PresenceInfo{SessionId: "sess-x"}},
+		Event: &clientpb.PresenceEvent{Action: clientpb.PresenceAction_JOIN, Info: &sharedv2.PresenceInfo{SessionId: "sess-x"}},
 	}))
 	select {
 	case evt := <-occA:
 		require.Equal(t, uint64(7), evt.Gen, "the gen must survive the live bus untouched")
-		require.Equal(t, "join", evt.Event.GetAction())
+		require.Equal(t, clientpb.PresenceAction_JOIN, evt.Event.GetAction())
 	case <-time.After(5 * time.Second):
 		t.Fatal("the interested node's occupancy handler did not receive im.room.1 join")
 	}
@@ -745,7 +746,7 @@ func TestRedisBroker_LiveSubscription_OccupancyNotInterested(t *testing.T) {
 
 	require.NoError(t, brokerB.PublishOccupancy("d6noi.im.room.1", occupancy.OccupancyEvent{
 		Gen:   3,
-		Event: &clientpb.PresenceEvent{Action: "join", Info: &clientpb.PresenceInfo{SessionId: "sess-y"}},
+		Event: &clientpb.PresenceEvent{Action: clientpb.PresenceAction_JOIN, Info: &sharedv2.PresenceInfo{SessionId: "sess-y"}},
 	}))
 	select {
 	case evt := <-occA:

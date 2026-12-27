@@ -2,7 +2,11 @@
 // @generated from file messageloop/proxy/v2/proxy.proto (package messageloop.proxy.v2, syntax proto3)
 /* eslint-disable */
 
-// buf:lint:ignore PACKAGE_DIRECTORY_MATCH
+// MessageLoop auth proxy contract v2
+//
+// RPCs that a pluggable proxy backend implements for the server:
+// authentication, subscribe and publish authorization, RPC forwarding,
+// lifecycle hooks, and Server API key verification.
 
 import type { GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv2";
 import { fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv2";
@@ -16,7 +20,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file messageloop/proxy/v2/proxy.proto.
  */
 export const file_messageloop_proxy_v2_proxy: GenFile = /*@__PURE__*/
-  fileDesc("CiBtZXNzYWdlbG9vcC9wcm94eS92Mi9wcm94eS5wcm90bxIUbWVzc2FnZWxvb3AucHJveHkudjIi1QEKClJQQ1JlcXVlc3QSCgoCaWQYASABKAkSDwoHY2hhbm5lbBgCIAEoCRIOCgZtZXRob2QYAyABKAkSLwoHcGF5bG9hZBgEIAEoCzIeLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5QYXlsb2FkEjEKCG1ldGFkYXRhGAUgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLk1ldGFkYXRhEg8KB3VzZXJfaWQYBiABKAkSEgoKc2Vzc2lvbl9pZBgHIAEoCRIRCgljbGllbnRfaWQYCCABKAkiqgEKC1JQQ1Jlc3BvbnNlEgoKAmlkGAEgASgJEi8KB3BheWxvYWQYAiABKAsyHi5tZXNzYWdlbG9vcC5zaGFyZWQudjIuUGF5bG9hZBIxCghtZXRhZGF0YRgDIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5NZXRhZGF0YRIrCgVlcnJvchgEIAEoCzIcLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5FcnJvciJ1ChNBdXRoZW50aWNhdGVSZXF1ZXN0EhEKCWNsaWVudF9pZBgBIAEoCRINCgV0b2tlbhgCIAEoCRITCgtjbGllbnRfdHlwZRgDIAEoCRISCgpzZXNzaW9uX2lkGAQgASgJEhMKC3JlbW90ZV9hZGRyGAUgASgJInYKFEF1dGhlbnRpY2F0ZVJlc3BvbnNlEisKBWVycm9yGAEgASgLMhwubWVzc2FnZWxvb3Auc2hhcmVkLnYyLkVycm9yEjEKCXVzZXJfaW5mbxgCIAEoCzIeLm1lc3NhZ2Vsb29wLnByb3h5LnYyLlVzZXJJbmZvInIKCFVzZXJJbmZvEgoKAmlkGAEgASgJEhAKCHVzZXJuYW1lGAIgASgJEg0KBXRva2VuGAMgASgJEhMKC2NsaWVudF90eXBlGAQgASgJEhEKCWNsaWVudF9pZBgFIAEoCRIRCgluYW1lc3BhY2UYBiABKAkiWgoTU3Vic2NyaWJlQWNsUmVxdWVzdBIPCgdjaGFubmVsGAEgASgJEg0KBXRva2VuGAIgASgJEg8KB3VzZXJfaWQYAyABKAkSEgoKc2Vzc2lvbl9pZBgEIAEoCSJDChRTdWJzY3JpYmVBY2xSZXNwb25zZRIrCgVlcnJvchgBIAEoCzIcLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5FcnJvciJYChFQdWJsaXNoQWNsUmVxdWVzdBIPCgdjaGFubmVsGAEgASgJEg0KBXRva2VuGAIgASgJEg8KB3VzZXJfaWQYAyABKAkSEgoKc2Vzc2lvbl9pZBgEIAEoCSJBChJQdWJsaXNoQWNsUmVzcG9uc2USKwoFZXJyb3IYASABKAsyHC5tZXNzYWdlbG9vcC5zaGFyZWQudjIuRXJyb3IiOgoST25Db25uZWN0ZWRSZXF1ZXN0EhIKCnNlc3Npb25faWQYASABKAkSEAoIdXNlcm5hbWUYAiABKAkiFQoTT25Db25uZWN0ZWRSZXNwb25zZSJMChNPblN1YnNjcmliZWRSZXF1ZXN0EhIKCnNlc3Npb25faWQYASABKAkSDwoHY2hhbm5lbBgCIAEoCRIQCgh1c2VybmFtZRgDIAEoCSIWChRPblN1YnNjcmliZWRSZXNwb25zZSJOChVPblVuc3Vic2NyaWJlZFJlcXVlc3QSEgoKc2Vzc2lvbl9pZBgBIAEoCRIPCgdjaGFubmVsGAIgASgJEhAKCHVzZXJuYW1lGAMgASgJIhgKFk9uVW5zdWJzY3JpYmVkUmVzcG9uc2UiPQoVT25EaXNjb25uZWN0ZWRSZXF1ZXN0EhIKCnNlc3Npb25faWQYASABKAkSEAoIdXNlcm5hbWUYAiABKAkiGAoWT25EaXNjb25uZWN0ZWRSZXNwb25zZSJBChlBdXRoZW50aWNhdGVBUElLZXlSZXF1ZXN0Eg8KB2FwaV9rZXkYASABKAkSEwoLcmVtb3RlX2FkZHIYAiABKAkiXwoKQVBJS2V5SW5mbxIOCgZrZXlfaWQYASABKAkSEgoKbmFtZXNwYWNlcxgCIAMoCRIUCgxjYXBhYmlsaXRpZXMYAyADKAkSFwoPbWF4X2FnZV9zZWNvbmRzGAQgASgDIn0KGkF1dGhlbnRpY2F0ZUFQSUtleVJlc3BvbnNlEisKBWVycm9yGAEgASgLMhwubWVzc2FnZWxvb3Auc2hhcmVkLnYyLkVycm9yEjIKCGlkZW50aXR5GAIgASgLMiAubWVzc2FnZWxvb3AucHJveHkudjIuQVBJS2V5SW5mbzKnBwoMUHJveHlTZXJ2aWNlEkoKA1JQQxIgLm1lc3NhZ2Vsb29wLnByb3h5LnYyLlJQQ1JlcXVlc3QaIS5tZXNzYWdlbG9vcC5wcm94eS52Mi5SUENSZXNwb25zZRJlCgxBdXRoZW50aWNhdGUSKS5tZXNzYWdlbG9vcC5wcm94eS52Mi5BdXRoZW50aWNhdGVSZXF1ZXN0GioubWVzc2FnZWxvb3AucHJveHkudjIuQXV0aGVudGljYXRlUmVzcG9uc2USZQoMU3Vic2NyaWJlQWNsEikubWVzc2FnZWxvb3AucHJveHkudjIuU3Vic2NyaWJlQWNsUmVxdWVzdBoqLm1lc3NhZ2Vsb29wLnByb3h5LnYyLlN1YnNjcmliZUFjbFJlc3BvbnNlEl8KClB1Ymxpc2hBY2wSJy5tZXNzYWdlbG9vcC5wcm94eS52Mi5QdWJsaXNoQWNsUmVxdWVzdBooLm1lc3NhZ2Vsb29wLnByb3h5LnYyLlB1Ymxpc2hBY2xSZXNwb25zZRJiCgtPbkNvbm5lY3RlZBIoLm1lc3NhZ2Vsb29wLnByb3h5LnYyLk9uQ29ubmVjdGVkUmVxdWVzdBopLm1lc3NhZ2Vsb29wLnByb3h5LnYyLk9uQ29ubmVjdGVkUmVzcG9uc2USZQoMT25TdWJzY3JpYmVkEikubWVzc2FnZWxvb3AucHJveHkudjIuT25TdWJzY3JpYmVkUmVxdWVzdBoqLm1lc3NhZ2Vsb29wLnByb3h5LnYyLk9uU3Vic2NyaWJlZFJlc3BvbnNlEmsKDk9uVW5zdWJzY3JpYmVkEisubWVzc2FnZWxvb3AucHJveHkudjIuT25VbnN1YnNjcmliZWRSZXF1ZXN0GiwubWVzc2FnZWxvb3AucHJveHkudjIuT25VbnN1YnNjcmliZWRSZXNwb25zZRJrCg5PbkRpc2Nvbm5lY3RlZBIrLm1lc3NhZ2Vsb29wLnByb3h5LnYyLk9uRGlzY29ubmVjdGVkUmVxdWVzdBosLm1lc3NhZ2Vsb29wLnByb3h5LnYyLk9uRGlzY29ubmVjdGVkUmVzcG9uc2USdwoSQXV0aGVudGljYXRlQVBJS2V5Ei8ubWVzc2FnZWxvb3AucHJveHkudjIuQXV0aGVudGljYXRlQVBJS2V5UmVxdWVzdBowLm1lc3NhZ2Vsb29wLnByb3h5LnYyLkF1dGhlbnRpY2F0ZUFQSUtleVJlc3BvbnNlQlZaVGdpdGh1Yi5jb20vZGVlcGxvb3BsYWJzL21lc3NhZ2Vsb29wL3Byb3RvY29sL2dlbnByb3RvL21lc3NhZ2Vsb29wL3Byb3h5L3YyO3Byb3h5djJwYmIGcHJvdG8z", [file_messageloop_shared_v2_errors, file_messageloop_shared_v2_types]);
+  fileDesc("CiBtZXNzYWdlbG9vcC9wcm94eS92Mi9wcm94eS5wcm90bxIUbWVzc2FnZWxvb3AucHJveHkudjIi1QEKClJQQ1JlcXVlc3QSCgoCaWQYASABKAkSDwoHY2hhbm5lbBgCIAEoCRIOCgZtZXRob2QYAyABKAkSLwoHcGF5bG9hZBgEIAEoCzIeLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5QYXlsb2FkEjEKCG1ldGFkYXRhGAUgASgLMh8ubWVzc2FnZWxvb3Auc2hhcmVkLnYyLk1ldGFkYXRhEg8KB3VzZXJfaWQYBiABKAkSEgoKc2Vzc2lvbl9pZBgHIAEoCRIRCgljbGllbnRfaWQYCCABKAkiqgEKC1JQQ1Jlc3BvbnNlEgoKAmlkGAEgASgJEi8KB3BheWxvYWQYAiABKAsyHi5tZXNzYWdlbG9vcC5zaGFyZWQudjIuUGF5bG9hZBIxCghtZXRhZGF0YRgDIAEoCzIfLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5NZXRhZGF0YRIrCgVlcnJvchgEIAEoCzIcLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5FcnJvciL9AQoTQXV0aGVudGljYXRlUmVxdWVzdBIRCgljbGllbnRfaWQYASABKAkSDQoFdG9rZW4YAiABKAkSEwoLY2xpZW50X3R5cGUYAyABKAkSEgoKc2Vzc2lvbl9pZBgEIAEoCRITCgtyZW1vdGVfYWRkchgFIAEoCRJHCgdoZWFkZXJzGAYgAygLMjYubWVzc2FnZWxvb3AucHJveHkudjIuQXV0aGVudGljYXRlUmVxdWVzdC5IZWFkZXJzRW50cnkSDQoFcXVlcnkYByABKAkaLgoMSGVhZGVyc0VudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCToCOAEidgoUQXV0aGVudGljYXRlUmVzcG9uc2USKwoFZXJyb3IYASABKAsyHC5tZXNzYWdlbG9vcC5zaGFyZWQudjIuRXJyb3ISMQoJdXNlcl9pbmZvGAIgASgLMh4ubWVzc2FnZWxvb3AucHJveHkudjIuVXNlckluZm8iagoIVXNlckluZm8SCgoCaWQYASABKAkSEQoJbmFtZXNwYWNlGAYgASgJSgQIAhADSgQIAxAESgQIBBAFSgQIBRAGUgh1c2VybmFtZVIFdG9rZW5SC2NsaWVudF90eXBlUgljbGllbnRfaWQiWgoTU3Vic2NyaWJlQWNsUmVxdWVzdBIPCgdjaGFubmVsGAEgASgJEg0KBXRva2VuGAIgASgJEg8KB3VzZXJfaWQYAyABKAkSEgoKc2Vzc2lvbl9pZBgEIAEoCSJDChRTdWJzY3JpYmVBY2xSZXNwb25zZRIrCgVlcnJvchgBIAEoCzIcLm1lc3NhZ2Vsb29wLnNoYXJlZC52Mi5FcnJvciJYChFQdWJsaXNoQWNsUmVxdWVzdBIPCgdjaGFubmVsGAEgASgJEg0KBXRva2VuGAIgASgJEg8KB3VzZXJfaWQYAyABKAkSEgoKc2Vzc2lvbl9pZBgEIAEoCSJBChJQdWJsaXNoQWNsUmVzcG9uc2USKwoFZXJyb3IYASABKAsyHC5tZXNzYWdlbG9vcC5zaGFyZWQudjIuRXJyb3IicQoPU2Vzc2lvbklkZW50aXR5EhIKCnNlc3Npb25faWQYASABKAkSDwoHdXNlcl9pZBgCIAEoCRIRCgljbGllbnRfaWQYAyABKAkSEwoLY2xpZW50X3R5cGUYBCABKAkSEQoJbmFtZXNwYWNlGAUgASgJIk0KEk9uQ29ubmVjdGVkUmVxdWVzdBI3CghpZGVudGl0eRgBIAEoCzIlLm1lc3NhZ2Vsb29wLnByb3h5LnYyLlNlc3Npb25JZGVudGl0eSIVChNPbkNvbm5lY3RlZFJlc3BvbnNlIl8KE09uU3Vic2NyaWJlZFJlcXVlc3QSNwoIaWRlbnRpdHkYASABKAsyJS5tZXNzYWdlbG9vcC5wcm94eS52Mi5TZXNzaW9uSWRlbnRpdHkSDwoHY2hhbm5lbBgCIAEoCSIWChRPblN1YnNjcmliZWRSZXNwb25zZSJhChVPblVuc3Vic2NyaWJlZFJlcXVlc3QSNwoIaWRlbnRpdHkYASABKAsyJS5tZXNzYWdlbG9vcC5wcm94eS52Mi5TZXNzaW9uSWRlbnRpdHkSDwoHY2hhbm5lbBgCIAEoCSIYChZPblVuc3Vic2NyaWJlZFJlc3BvbnNlIm4KFU9uRGlzY29ubmVjdGVkUmVxdWVzdBI3CghpZGVudGl0eRgBIAEoCzIlLm1lc3NhZ2Vsb29wLnByb3h5LnYyLlNlc3Npb25JZGVudGl0eRIMCgRjb2RlGAIgASgNEg4KBnJlYXNvbhgDIAEoCSIYChZPbkRpc2Nvbm5lY3RlZFJlc3BvbnNlIkEKGUF1dGhlbnRpY2F0ZUFQSUtleVJlcXVlc3QSDwoHYXBpX2tleRgBIAEoCRITCgtyZW1vdGVfYWRkchgCIAEoCSJfCgpBUElLZXlJbmZvEg4KBmtleV9pZBgBIAEoCRISCgpuYW1lc3BhY2VzGAIgAygJEhQKDGNhcGFiaWxpdGllcxgDIAMoCRIXCg9tYXhfYWdlX3NlY29uZHMYBCABKAMifQoaQXV0aGVudGljYXRlQVBJS2V5UmVzcG9uc2USKwoFZXJyb3IYASABKAsyHC5tZXNzYWdlbG9vcC5zaGFyZWQudjIuRXJyb3ISMgoIaWRlbnRpdHkYAiABKAsyIC5tZXNzYWdlbG9vcC5wcm94eS52Mi5BUElLZXlJbmZvMqcHCgxQcm94eVNlcnZpY2USSgoDUlBDEiAubWVzc2FnZWxvb3AucHJveHkudjIuUlBDUmVxdWVzdBohLm1lc3NhZ2Vsb29wLnByb3h5LnYyLlJQQ1Jlc3BvbnNlEmUKDEF1dGhlbnRpY2F0ZRIpLm1lc3NhZ2Vsb29wLnByb3h5LnYyLkF1dGhlbnRpY2F0ZVJlcXVlc3QaKi5tZXNzYWdlbG9vcC5wcm94eS52Mi5BdXRoZW50aWNhdGVSZXNwb25zZRJlCgxTdWJzY3JpYmVBY2wSKS5tZXNzYWdlbG9vcC5wcm94eS52Mi5TdWJzY3JpYmVBY2xSZXF1ZXN0GioubWVzc2FnZWxvb3AucHJveHkudjIuU3Vic2NyaWJlQWNsUmVzcG9uc2USXwoKUHVibGlzaEFjbBInLm1lc3NhZ2Vsb29wLnByb3h5LnYyLlB1Ymxpc2hBY2xSZXF1ZXN0GigubWVzc2FnZWxvb3AucHJveHkudjIuUHVibGlzaEFjbFJlc3BvbnNlEmIKC09uQ29ubmVjdGVkEigubWVzc2FnZWxvb3AucHJveHkudjIuT25Db25uZWN0ZWRSZXF1ZXN0GikubWVzc2FnZWxvb3AucHJveHkudjIuT25Db25uZWN0ZWRSZXNwb25zZRJlCgxPblN1YnNjcmliZWQSKS5tZXNzYWdlbG9vcC5wcm94eS52Mi5PblN1YnNjcmliZWRSZXF1ZXN0GioubWVzc2FnZWxvb3AucHJveHkudjIuT25TdWJzY3JpYmVkUmVzcG9uc2USawoOT25VbnN1YnNjcmliZWQSKy5tZXNzYWdlbG9vcC5wcm94eS52Mi5PblVuc3Vic2NyaWJlZFJlcXVlc3QaLC5tZXNzYWdlbG9vcC5wcm94eS52Mi5PblVuc3Vic2NyaWJlZFJlc3BvbnNlEmsKDk9uRGlzY29ubmVjdGVkEisubWVzc2FnZWxvb3AucHJveHkudjIuT25EaXNjb25uZWN0ZWRSZXF1ZXN0GiwubWVzc2FnZWxvb3AucHJveHkudjIuT25EaXNjb25uZWN0ZWRSZXNwb25zZRJ3ChJBdXRoZW50aWNhdGVBUElLZXkSLy5tZXNzYWdlbG9vcC5wcm94eS52Mi5BdXRoZW50aWNhdGVBUElLZXlSZXF1ZXN0GjAubWVzc2FnZWxvb3AucHJveHkudjIuQXV0aGVudGljYXRlQVBJS2V5UmVzcG9uc2VCVlpUZ2l0aHViLmNvbS9kZWVwbG9vcGxhYnMvbWVzc2FnZWxvb3AvcHJvdG9jb2wvZ2VucHJvdG8vbWVzc2FnZWxvb3AvcHJveHkvdjI7cHJveHl2MnBiYgZwcm90bzM", [file_messageloop_shared_v2_errors, file_messageloop_shared_v2_types]);
 
 /**
  * @generated from message messageloop.proxy.v2.RPCRequest
@@ -132,6 +136,23 @@ export type AuthenticateRequest = Message<"messageloop.proxy.v2.AuthenticateRequ
    * @generated from field: string remote_addr = 5;
    */
   remoteAddr: string;
+
+  /**
+   * HTTP request headers of the connection handshake. Keys are canonical
+   * (MIME header) form; when a header was repeated the first value wins.
+   * Empty on non-HTTP transports (gRPC, QUIC, KCP).
+   *
+   * @generated from field: map<string, string> headers = 6;
+   */
+  headers: { [key: string]: string };
+
+  /**
+   * Raw query string of the connection handshake URL, without the leading
+   * '?'. Empty on non-HTTP transports (gRPC, QUIC, KCP).
+   *
+   * @generated from field: string query = 7;
+   */
+  query: string;
 };
 
 /**
@@ -171,26 +192,6 @@ export type UserInfo = Message<"messageloop.proxy.v2.UserInfo"> & {
    * @generated from field: string id = 1;
    */
   id: string;
-
-  /**
-   * @generated from field: string username = 2;
-   */
-  username: string;
-
-  /**
-   * @generated from field: string token = 3;
-   */
-  token: string;
-
-  /**
-   * @generated from field: string client_type = 4;
-   */
-  clientType: string;
-
-  /**
-   * @generated from field: string client_id = 5;
-   */
-  clientId: string;
 
   /**
    * Namespace scopes the session to a multi-tenant namespace: every
@@ -308,18 +309,61 @@ export const PublishAclResponseSchema: GenMessage<PublishAclResponse> = /*@__PUR
   messageDesc(file_messageloop_proxy_v2_proxy, 8);
 
 /**
- * @generated from message messageloop.proxy.v2.OnConnectedRequest
+ * SessionIdentity is the explicit identity of the session a lifecycle hook
+ * refers to. user_id carries only the authenticated user ID; user_id and
+ * client_id are empty on a hook for a connection that never completed
+ * authentication (only OnDisconnected can be emitted for those).
+ *
+ * @generated from message messageloop.proxy.v2.SessionIdentity
  */
-export type OnConnectedRequest = Message<"messageloop.proxy.v2.OnConnectedRequest"> & {
+export type SessionIdentity = Message<"messageloop.proxy.v2.SessionIdentity"> & {
   /**
    * @generated from field: string session_id = 1;
    */
   sessionId: string;
 
   /**
-   * @generated from field: string username = 2;
+   * @generated from field: string user_id = 2;
    */
-  username: string;
+  userId: string;
+
+  /**
+   * client_id is Connect.client_id (the device/end identifier).
+   *
+   * @generated from field: string client_id = 3;
+   */
+  clientId: string;
+
+  /**
+   * client_type is Connect.client_type.
+   *
+   * @generated from field: string client_type = 4;
+   */
+  clientType: string;
+
+  /**
+   * namespace is the session's bound multi-tenant namespace.
+   *
+   * @generated from field: string namespace = 5;
+   */
+  namespace: string;
+};
+
+/**
+ * Describes the message messageloop.proxy.v2.SessionIdentity.
+ * Use `create(SessionIdentitySchema)` to create a new message.
+ */
+export const SessionIdentitySchema: GenMessage<SessionIdentity> = /*@__PURE__*/
+  messageDesc(file_messageloop_proxy_v2_proxy, 9);
+
+/**
+ * @generated from message messageloop.proxy.v2.OnConnectedRequest
+ */
+export type OnConnectedRequest = Message<"messageloop.proxy.v2.OnConnectedRequest"> & {
+  /**
+   * @generated from field: messageloop.proxy.v2.SessionIdentity identity = 1;
+   */
+  identity?: SessionIdentity;
 };
 
 /**
@@ -327,7 +371,7 @@ export type OnConnectedRequest = Message<"messageloop.proxy.v2.OnConnectedReques
  * Use `create(OnConnectedRequestSchema)` to create a new message.
  */
 export const OnConnectedRequestSchema: GenMessage<OnConnectedRequest> = /*@__PURE__*/
-  messageDesc(file_messageloop_proxy_v2_proxy, 9);
+  messageDesc(file_messageloop_proxy_v2_proxy, 10);
 
 /**
  * @generated from message messageloop.proxy.v2.OnConnectedResponse
@@ -340,26 +384,21 @@ export type OnConnectedResponse = Message<"messageloop.proxy.v2.OnConnectedRespo
  * Use `create(OnConnectedResponseSchema)` to create a new message.
  */
 export const OnConnectedResponseSchema: GenMessage<OnConnectedResponse> = /*@__PURE__*/
-  messageDesc(file_messageloop_proxy_v2_proxy, 10);
+  messageDesc(file_messageloop_proxy_v2_proxy, 11);
 
 /**
  * @generated from message messageloop.proxy.v2.OnSubscribedRequest
  */
 export type OnSubscribedRequest = Message<"messageloop.proxy.v2.OnSubscribedRequest"> & {
   /**
-   * @generated from field: string session_id = 1;
+   * @generated from field: messageloop.proxy.v2.SessionIdentity identity = 1;
    */
-  sessionId: string;
+  identity?: SessionIdentity;
 
   /**
    * @generated from field: string channel = 2;
    */
   channel: string;
-
-  /**
-   * @generated from field: string username = 3;
-   */
-  username: string;
 };
 
 /**
@@ -367,7 +406,7 @@ export type OnSubscribedRequest = Message<"messageloop.proxy.v2.OnSubscribedRequ
  * Use `create(OnSubscribedRequestSchema)` to create a new message.
  */
 export const OnSubscribedRequestSchema: GenMessage<OnSubscribedRequest> = /*@__PURE__*/
-  messageDesc(file_messageloop_proxy_v2_proxy, 11);
+  messageDesc(file_messageloop_proxy_v2_proxy, 12);
 
 /**
  * @generated from message messageloop.proxy.v2.OnSubscribedResponse
@@ -380,26 +419,21 @@ export type OnSubscribedResponse = Message<"messageloop.proxy.v2.OnSubscribedRes
  * Use `create(OnSubscribedResponseSchema)` to create a new message.
  */
 export const OnSubscribedResponseSchema: GenMessage<OnSubscribedResponse> = /*@__PURE__*/
-  messageDesc(file_messageloop_proxy_v2_proxy, 12);
+  messageDesc(file_messageloop_proxy_v2_proxy, 13);
 
 /**
  * @generated from message messageloop.proxy.v2.OnUnsubscribedRequest
  */
 export type OnUnsubscribedRequest = Message<"messageloop.proxy.v2.OnUnsubscribedRequest"> & {
   /**
-   * @generated from field: string session_id = 1;
+   * @generated from field: messageloop.proxy.v2.SessionIdentity identity = 1;
    */
-  sessionId: string;
+  identity?: SessionIdentity;
 
   /**
    * @generated from field: string channel = 2;
    */
   channel: string;
-
-  /**
-   * @generated from field: string username = 3;
-   */
-  username: string;
 };
 
 /**
@@ -407,7 +441,7 @@ export type OnUnsubscribedRequest = Message<"messageloop.proxy.v2.OnUnsubscribed
  * Use `create(OnUnsubscribedRequestSchema)` to create a new message.
  */
 export const OnUnsubscribedRequestSchema: GenMessage<OnUnsubscribedRequest> = /*@__PURE__*/
-  messageDesc(file_messageloop_proxy_v2_proxy, 13);
+  messageDesc(file_messageloop_proxy_v2_proxy, 14);
 
 /**
  * @generated from message messageloop.proxy.v2.OnUnsubscribedResponse
@@ -420,21 +454,30 @@ export type OnUnsubscribedResponse = Message<"messageloop.proxy.v2.OnUnsubscribe
  * Use `create(OnUnsubscribedResponseSchema)` to create a new message.
  */
 export const OnUnsubscribedResponseSchema: GenMessage<OnUnsubscribedResponse> = /*@__PURE__*/
-  messageDesc(file_messageloop_proxy_v2_proxy, 14);
+  messageDesc(file_messageloop_proxy_v2_proxy, 15);
 
 /**
  * @generated from message messageloop.proxy.v2.OnDisconnectedRequest
  */
 export type OnDisconnectedRequest = Message<"messageloop.proxy.v2.OnDisconnectedRequest"> & {
   /**
-   * @generated from field: string session_id = 1;
+   * @generated from field: messageloop.proxy.v2.SessionIdentity identity = 1;
    */
-  sessionId: string;
+  identity?: SessionIdentity;
 
   /**
-   * @generated from field: string username = 2;
+   * code is the disconnect code that closed the connection (Disconnect.Code).
+   *
+   * @generated from field: uint32 code = 2;
    */
-  username: string;
+  code: number;
+
+  /**
+   * reason is the disconnect reason text.
+   *
+   * @generated from field: string reason = 3;
+   */
+  reason: string;
 };
 
 /**
@@ -442,7 +485,7 @@ export type OnDisconnectedRequest = Message<"messageloop.proxy.v2.OnDisconnected
  * Use `create(OnDisconnectedRequestSchema)` to create a new message.
  */
 export const OnDisconnectedRequestSchema: GenMessage<OnDisconnectedRequest> = /*@__PURE__*/
-  messageDesc(file_messageloop_proxy_v2_proxy, 15);
+  messageDesc(file_messageloop_proxy_v2_proxy, 16);
 
 /**
  * @generated from message messageloop.proxy.v2.OnDisconnectedResponse
@@ -455,21 +498,21 @@ export type OnDisconnectedResponse = Message<"messageloop.proxy.v2.OnDisconnecte
  * Use `create(OnDisconnectedResponseSchema)` to create a new message.
  */
 export const OnDisconnectedResponseSchema: GenMessage<OnDisconnectedResponse> = /*@__PURE__*/
-  messageDesc(file_messageloop_proxy_v2_proxy, 16);
+  messageDesc(file_messageloop_proxy_v2_proxy, 17);
 
 /**
  * @generated from message messageloop.proxy.v2.AuthenticateAPIKeyRequest
  */
 export type AuthenticateAPIKeyRequest = Message<"messageloop.proxy.v2.AuthenticateAPIKeyRequest"> & {
   /**
-   * 调用方出示的完整 Key 明文（由 proxy 后端校验）
+   * The full key plaintext presented by the caller; validated by the proxy backend.
    *
    * @generated from field: string api_key = 1;
    */
   apiKey: string;
 
   /**
-   * 审计用
+   * Caller address, for auditing.
    *
    * @generated from field: string remote_addr = 2;
    */
@@ -481,14 +524,18 @@ export type AuthenticateAPIKeyRequest = Message<"messageloop.proxy.v2.Authentica
  * Use `create(AuthenticateAPIKeyRequestSchema)` to create a new message.
  */
 export const AuthenticateAPIKeyRequestSchema: GenMessage<AuthenticateAPIKeyRequest> = /*@__PURE__*/
-  messageDesc(file_messageloop_proxy_v2_proxy, 17);
+  messageDesc(file_messageloop_proxy_v2_proxy, 18);
 
 /**
- * APIKeyInfo 是 proxy 后端裁定的 Server API 调用方身份。key_id 必须是后端 Key 的
- * 唯一 ID（非显示名：调用方 allow 列表按 "key:<id>" 匹配 principal，显示名
- * 不唯一会串权限——设计 D26）。namespaces 空列表 = 拒绝一切（fail-closed）；
- * capabilities 是能力位名称闭集，空 = 零能力；max_age_seconds 是相对时长
- * （本验证结果至多再用多久，规避两系统时钟偏斜——D14/G8），0 = 用调用方配置 TTL。
+ * APIKeyInfo is the caller identity that a proxy backend decides for a
+ * Server API key. key_id must be the backend's unique ID for the key, not a
+ * display name: the caller allow list matches principals as "key:<id>" and
+ * display names are not unique. An empty namespaces list grants access to
+ * no namespace (fail-closed). capabilities is a closed set of capability
+ * names; empty means no capabilities. max_age_seconds is a relative bound
+ * on how long the verification result may be reused, which avoids depending
+ * on clock synchronization between the two systems; 0 means the caller's
+ * configured TTL.
  *
  * @generated from message messageloop.proxy.v2.APIKeyInfo
  */
@@ -519,7 +566,7 @@ export type APIKeyInfo = Message<"messageloop.proxy.v2.APIKeyInfo"> & {
  * Use `create(APIKeyInfoSchema)` to create a new message.
  */
 export const APIKeyInfoSchema: GenMessage<APIKeyInfo> = /*@__PURE__*/
-  messageDesc(file_messageloop_proxy_v2_proxy, 18);
+  messageDesc(file_messageloop_proxy_v2_proxy, 19);
 
 /**
  * @generated from message messageloop.proxy.v2.AuthenticateAPIKeyResponse
@@ -541,14 +588,14 @@ export type AuthenticateAPIKeyResponse = Message<"messageloop.proxy.v2.Authentic
  * Use `create(AuthenticateAPIKeyResponseSchema)` to create a new message.
  */
 export const AuthenticateAPIKeyResponseSchema: GenMessage<AuthenticateAPIKeyResponse> = /*@__PURE__*/
-  messageDesc(file_messageloop_proxy_v2_proxy, 19);
+  messageDesc(file_messageloop_proxy_v2_proxy, 20);
 
 /**
  * @generated from service messageloop.proxy.v2.ProxyService
  */
 export const ProxyService: GenService<{
   /**
-   * RPC 调用
+   * Forward a client RPC to the proxy backend.
    *
    * @generated from rpc messageloop.proxy.v2.ProxyService.RPC
    */
@@ -558,7 +605,7 @@ export const ProxyService: GenService<{
     output: typeof RPCResponseSchema;
   },
   /**
-   * 认证
+   * Authenticate a connecting client.
    *
    * @generated from rpc messageloop.proxy.v2.ProxyService.Authenticate
    */
@@ -568,7 +615,7 @@ export const ProxyService: GenService<{
     output: typeof AuthenticateResponseSchema;
   },
   /**
-   * 订阅权限校验
+   * Check subscribe authorization.
    *
    * @generated from rpc messageloop.proxy.v2.ProxyService.SubscribeAcl
    */
@@ -578,7 +625,7 @@ export const ProxyService: GenService<{
     output: typeof SubscribeAclResponseSchema;
   },
   /**
-   * 发布权限校验
+   * Check publish authorization.
    *
    * @generated from rpc messageloop.proxy.v2.ProxyService.PublishAcl
    */
@@ -588,7 +635,7 @@ export const ProxyService: GenService<{
     output: typeof PublishAclResponseSchema;
   },
   /**
-   * 生命周期钩子
+   * Lifecycle hooks.
    *
    * @generated from rpc messageloop.proxy.v2.ProxyService.OnConnected
    */
@@ -622,7 +669,7 @@ export const ProxyService: GenService<{
     output: typeof OnDisconnectedResponseSchema;
   },
   /**
-   * Server API Key 校验（api_auth 指派的 proxy 后端实现）
+   * Verify a Server API key.
    *
    * @generated from rpc messageloop.proxy.v2.ProxyService.AuthenticateAPIKey
    */

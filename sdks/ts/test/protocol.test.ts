@@ -38,7 +38,7 @@ describe("B3-TS: subscription-level token", () => {
     expect(client.getSubscribedChannels()).toEqual(["plain", "tokened"]);
   });
 
-  it("unsubscribe accepts channel specs and clears bookkeeping", async () => {
+  it("unsubscribe sends a bare channel array and clears bookkeeping", async () => {
     const client = makeClient();
     const sent: any[] = [];
     (client as any).transport = {
@@ -49,13 +49,11 @@ describe("B3-TS: subscription-level token", () => {
     (client as any).isConnectedFlag = true;
 
     await client.subscribeAsync({ channel: "ch1", token: "t1" });
-    await client.unsubscribeAsync({ channel: "ch1" });
+    await client.unsubscribeAsync("ch1");
 
     const unsub = sent[sent.length - 1];
     expect(unsub.envelope.case).toBe("unsubscribe");
-    expect(unsub.envelope.value.subscriptions).toEqual([
-      expect.objectContaining({ channel: "ch1" }),
-    ]);
+    expect(unsub.envelope.value.channels).toEqual(["ch1"]);
     expect(client.getSubscribedChannels()).toEqual([]);
   });
 
@@ -336,7 +334,7 @@ describe("B3-TS: survey", () => {
 });
 
 describe("B3-TS: subRefresh", () => {
-  it("sends a subRefresh envelope with the channels", async () => {
+  it("sends a subRefresh envelope with channel/token items (PRR-12)", async () => {
     const client = makeClient();
     const sent: any[] = [];
     (client as any).transport = {
@@ -346,10 +344,26 @@ describe("B3-TS: subRefresh", () => {
     };
     (client as any).isConnectedFlag = true;
 
-    await client.subRefresh("ch1", "ch2");
+    // The call waits for the ack (PRR-12): drive the request shape first,
+    // then settle the promise with the ack carrying the request's id.
+    const pending = client.subRefresh([
+      { channel: "ch1", token: "t1" },
+      { channel: "ch2" },
+    ]);
+    await flush();
 
     expect(sent).toHaveLength(1);
     expect(sent[0].envelope.case).toBe("subRefresh");
-    expect(sent[0].envelope.value.channels).toEqual(["ch1", "ch2"]);
+    expect(sent[0].envelope.value.items).toMatchObject([
+      { channel: "ch1", token: "t1" },
+      { channel: "ch2", token: "" },
+    ]);
+
+    const ack = create(OutboundMessageSchema, {
+      id: sent[0].id,
+      envelope: { case: "subRefreshAck", value: { revoked: [] } },
+    });
+    (client as any).handleMessage(ack);
+    await expect(pending).resolves.toEqual({ revoked: [] });
   });
 });

@@ -109,6 +109,12 @@ type Session struct {
 	namespace string
 	// client is the client-reported device/end ID.
 	client string
+	// clientType is the client-reported Connect.client_type, remembered at
+	// connect time so the proxy lifecycle hooks can carry the session's full
+	// identity. Empty on sessions that never completed connect (test
+	// harnesses) and untouched by a local resume (the resumed session keeps
+	// its original identity).
+	clientType string
 	// session is the server-issued session ID.
 	session string
 	// authenticated is set once Connect completed successfully.
@@ -649,6 +655,8 @@ func (s *Session) closeTerminal(reason Disconnect, requireDetached bool) error {
 	sessionID := s.session
 	userID := s.user
 	namespace := s.namespace
+	clientID := s.client
+	clientType := s.clientType
 	metricsCharged := s.metricsCharged
 	att := s.attachment
 	s.attachment = nil
@@ -723,14 +731,28 @@ func (s *Session) closeTerminal(reason Disconnect, requireDetached bool) error {
 		s.rt.Metrics().ConnectionsTotal.WithLabelValues(s.TransportLabel()).Dec()
 	}
 
-	// Notify proxy about disconnection
-	p := s.rt.FindProxy("", "disconnect")
+	// Notify proxy about disconnection. The hook routes under its own
+	// $on_disconnected method (PRR-06) and carries the explicit identity plus
+	// the Disconnect that closed the session. This fires unconditionally —
+	// also for connections that never completed authentication, whose
+	// identity legitimately has empty user and client fields. The triggering
+	// asymmetries (OnConnected only with a token, no hook on connect-time
+	// initial subscriptions / cross-node restore / SubRefresh revocation) are
+	// documented behavior, not an oversight.
+	p := s.rt.FindProxy("", SystemMethodOnDisconnected)
 	if p != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		disconnectedReq := &proxy.OnDisconnectedProxyRequest{
-			SessionID: sessionID,
-			Username:  userID,
+			Identity: proxy.SessionIdentity{
+				SessionID:  sessionID,
+				UserID:     userID,
+				ClientID:   clientID,
+				ClientType: clientType,
+				Namespace:  namespace,
+			},
+			Code:   reason.Code,
+			Reason: reason.Reason,
 		}
 		_, _ = p.OnDisconnected(ctx, disconnectedReq) // Ignore error for notification
 	}

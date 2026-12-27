@@ -4,7 +4,11 @@
 // 	protoc        (unknown)
 // source: messageloop/proxy/v2/proxy.proto
 
-// buf:lint:ignore PACKAGE_DIRECTORY_MATCH
+// MessageLoop auth proxy contract v2
+//
+// RPCs that a pluggable proxy backend implements for the server:
+// authentication, subscribe and publish authorization, RPC forwarding,
+// lifecycle hooks, and Server API key verification.
 
 package proxyv2pb
 
@@ -194,12 +198,19 @@ func (x *RPCResponse) GetError() *v2.Error {
 }
 
 type AuthenticateRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ClientId      string                 `protobuf:"bytes,1,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
-	Token         string                 `protobuf:"bytes,2,opt,name=token,proto3" json:"token,omitempty"`
-	ClientType    string                 `protobuf:"bytes,3,opt,name=client_type,json=clientType,proto3" json:"client_type,omitempty"`
-	SessionId     string                 `protobuf:"bytes,4,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	RemoteAddr    string                 `protobuf:"bytes,5,opt,name=remote_addr,json=remoteAddr,proto3" json:"remote_addr,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	ClientId   string                 `protobuf:"bytes,1,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
+	Token      string                 `protobuf:"bytes,2,opt,name=token,proto3" json:"token,omitempty"`
+	ClientType string                 `protobuf:"bytes,3,opt,name=client_type,json=clientType,proto3" json:"client_type,omitempty"`
+	SessionId  string                 `protobuf:"bytes,4,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	RemoteAddr string                 `protobuf:"bytes,5,opt,name=remote_addr,json=remoteAddr,proto3" json:"remote_addr,omitempty"`
+	// HTTP request headers of the connection handshake. Keys are canonical
+	// (MIME header) form; when a header was repeated the first value wins.
+	// Empty on non-HTTP transports (gRPC, QUIC, KCP).
+	Headers map[string]string `protobuf:"bytes,6,rep,name=headers,proto3" json:"headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Raw query string of the connection handshake URL, without the leading
+	// '?'. Empty on non-HTTP transports (gRPC, QUIC, KCP).
+	Query         string `protobuf:"bytes,7,opt,name=query,proto3" json:"query,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -269,6 +280,20 @@ func (x *AuthenticateRequest) GetRemoteAddr() string {
 	return ""
 }
 
+func (x *AuthenticateRequest) GetHeaders() map[string]string {
+	if x != nil {
+		return x.Headers
+	}
+	return nil
+}
+
+func (x *AuthenticateRequest) GetQuery() string {
+	if x != nil {
+		return x.Query
+	}
+	return ""
+}
+
 type AuthenticateResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Error         *v2.Error              `protobuf:"bytes,1,opt,name=error,proto3" json:"error,omitempty"`
@@ -322,12 +347,8 @@ func (x *AuthenticateResponse) GetUserInfo() *UserInfo {
 }
 
 type UserInfo struct {
-	state      protoimpl.MessageState `protogen:"open.v1"`
-	Id         string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	Username   string                 `protobuf:"bytes,2,opt,name=username,proto3" json:"username,omitempty"`
-	Token      string                 `protobuf:"bytes,3,opt,name=token,proto3" json:"token,omitempty"`
-	ClientType string                 `protobuf:"bytes,4,opt,name=client_type,json=clientType,proto3" json:"client_type,omitempty"`
-	ClientId   string                 `protobuf:"bytes,5,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Id    string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
 	// Namespace scopes the session to a multi-tenant namespace: every
 	// client-visible channel must live under it ("ns:topic"). Empty means the
 	// server falls back to its static server.namespace.
@@ -369,34 +390,6 @@ func (*UserInfo) Descriptor() ([]byte, []int) {
 func (x *UserInfo) GetId() string {
 	if x != nil {
 		return x.Id
-	}
-	return ""
-}
-
-func (x *UserInfo) GetUsername() string {
-	if x != nil {
-		return x.Username
-	}
-	return ""
-}
-
-func (x *UserInfo) GetToken() string {
-	if x != nil {
-		return x.Token
-	}
-	return ""
-}
-
-func (x *UserInfo) GetClientType() string {
-	if x != nil {
-		return x.ClientType
-	}
-	return ""
-}
-
-func (x *UserInfo) GetClientId() string {
-	if x != nil {
-		return x.ClientId
 	}
 	return ""
 }
@@ -632,17 +625,99 @@ func (x *PublishAclResponse) GetError() *v2.Error {
 	return nil
 }
 
+// SessionIdentity is the explicit identity of the session a lifecycle hook
+// refers to. user_id carries only the authenticated user ID; user_id and
+// client_id are empty on a hook for a connection that never completed
+// authentication (only OnDisconnected can be emitted for those).
+type SessionIdentity struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	SessionId string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	UserId    string                 `protobuf:"bytes,2,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	// client_id is Connect.client_id (the device/end identifier).
+	ClientId string `protobuf:"bytes,3,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
+	// client_type is Connect.client_type.
+	ClientType string `protobuf:"bytes,4,opt,name=client_type,json=clientType,proto3" json:"client_type,omitempty"`
+	// namespace is the session's bound multi-tenant namespace.
+	Namespace     string `protobuf:"bytes,5,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SessionIdentity) Reset() {
+	*x = SessionIdentity{}
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SessionIdentity) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SessionIdentity) ProtoMessage() {}
+
+func (x *SessionIdentity) ProtoReflect() protoreflect.Message {
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SessionIdentity.ProtoReflect.Descriptor instead.
+func (*SessionIdentity) Descriptor() ([]byte, []int) {
+	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *SessionIdentity) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *SessionIdentity) GetUserId() string {
+	if x != nil {
+		return x.UserId
+	}
+	return ""
+}
+
+func (x *SessionIdentity) GetClientId() string {
+	if x != nil {
+		return x.ClientId
+	}
+	return ""
+}
+
+func (x *SessionIdentity) GetClientType() string {
+	if x != nil {
+		return x.ClientType
+	}
+	return ""
+}
+
+func (x *SessionIdentity) GetNamespace() string {
+	if x != nil {
+		return x.Namespace
+	}
+	return ""
+}
+
 type OnConnectedRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	Username      string                 `protobuf:"bytes,2,opt,name=username,proto3" json:"username,omitempty"`
+	Identity      *SessionIdentity       `protobuf:"bytes,1,opt,name=identity,proto3" json:"identity,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *OnConnectedRequest) Reset() {
 	*x = OnConnectedRequest{}
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[9]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -654,7 +729,7 @@ func (x *OnConnectedRequest) String() string {
 func (*OnConnectedRequest) ProtoMessage() {}
 
 func (x *OnConnectedRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[9]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -667,21 +742,14 @@ func (x *OnConnectedRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OnConnectedRequest.ProtoReflect.Descriptor instead.
 func (*OnConnectedRequest) Descriptor() ([]byte, []int) {
-	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{9}
+	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{10}
 }
 
-func (x *OnConnectedRequest) GetSessionId() string {
+func (x *OnConnectedRequest) GetIdentity() *SessionIdentity {
 	if x != nil {
-		return x.SessionId
+		return x.Identity
 	}
-	return ""
-}
-
-func (x *OnConnectedRequest) GetUsername() string {
-	if x != nil {
-		return x.Username
-	}
-	return ""
+	return nil
 }
 
 type OnConnectedResponse struct {
@@ -692,7 +760,7 @@ type OnConnectedResponse struct {
 
 func (x *OnConnectedResponse) Reset() {
 	*x = OnConnectedResponse{}
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[10]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -704,7 +772,7 @@ func (x *OnConnectedResponse) String() string {
 func (*OnConnectedResponse) ProtoMessage() {}
 
 func (x *OnConnectedResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[10]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -717,21 +785,20 @@ func (x *OnConnectedResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OnConnectedResponse.ProtoReflect.Descriptor instead.
 func (*OnConnectedResponse) Descriptor() ([]byte, []int) {
-	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{10}
+	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{11}
 }
 
 type OnSubscribedRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Identity      *SessionIdentity       `protobuf:"bytes,1,opt,name=identity,proto3" json:"identity,omitempty"`
 	Channel       string                 `protobuf:"bytes,2,opt,name=channel,proto3" json:"channel,omitempty"`
-	Username      string                 `protobuf:"bytes,3,opt,name=username,proto3" json:"username,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *OnSubscribedRequest) Reset() {
 	*x = OnSubscribedRequest{}
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[11]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -743,7 +810,7 @@ func (x *OnSubscribedRequest) String() string {
 func (*OnSubscribedRequest) ProtoMessage() {}
 
 func (x *OnSubscribedRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[11]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -756,26 +823,19 @@ func (x *OnSubscribedRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OnSubscribedRequest.ProtoReflect.Descriptor instead.
 func (*OnSubscribedRequest) Descriptor() ([]byte, []int) {
-	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{11}
+	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{12}
 }
 
-func (x *OnSubscribedRequest) GetSessionId() string {
+func (x *OnSubscribedRequest) GetIdentity() *SessionIdentity {
 	if x != nil {
-		return x.SessionId
+		return x.Identity
 	}
-	return ""
+	return nil
 }
 
 func (x *OnSubscribedRequest) GetChannel() string {
 	if x != nil {
 		return x.Channel
-	}
-	return ""
-}
-
-func (x *OnSubscribedRequest) GetUsername() string {
-	if x != nil {
-		return x.Username
 	}
 	return ""
 }
@@ -788,7 +848,7 @@ type OnSubscribedResponse struct {
 
 func (x *OnSubscribedResponse) Reset() {
 	*x = OnSubscribedResponse{}
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[12]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -800,7 +860,7 @@ func (x *OnSubscribedResponse) String() string {
 func (*OnSubscribedResponse) ProtoMessage() {}
 
 func (x *OnSubscribedResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[12]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -813,21 +873,20 @@ func (x *OnSubscribedResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OnSubscribedResponse.ProtoReflect.Descriptor instead.
 func (*OnSubscribedResponse) Descriptor() ([]byte, []int) {
-	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{12}
+	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{13}
 }
 
 type OnUnsubscribedRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Identity      *SessionIdentity       `protobuf:"bytes,1,opt,name=identity,proto3" json:"identity,omitempty"`
 	Channel       string                 `protobuf:"bytes,2,opt,name=channel,proto3" json:"channel,omitempty"`
-	Username      string                 `protobuf:"bytes,3,opt,name=username,proto3" json:"username,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *OnUnsubscribedRequest) Reset() {
 	*x = OnUnsubscribedRequest{}
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[13]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -839,7 +898,7 @@ func (x *OnUnsubscribedRequest) String() string {
 func (*OnUnsubscribedRequest) ProtoMessage() {}
 
 func (x *OnUnsubscribedRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[13]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -852,26 +911,19 @@ func (x *OnUnsubscribedRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OnUnsubscribedRequest.ProtoReflect.Descriptor instead.
 func (*OnUnsubscribedRequest) Descriptor() ([]byte, []int) {
-	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{13}
+	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{14}
 }
 
-func (x *OnUnsubscribedRequest) GetSessionId() string {
+func (x *OnUnsubscribedRequest) GetIdentity() *SessionIdentity {
 	if x != nil {
-		return x.SessionId
+		return x.Identity
 	}
-	return ""
+	return nil
 }
 
 func (x *OnUnsubscribedRequest) GetChannel() string {
 	if x != nil {
 		return x.Channel
-	}
-	return ""
-}
-
-func (x *OnUnsubscribedRequest) GetUsername() string {
-	if x != nil {
-		return x.Username
 	}
 	return ""
 }
@@ -884,7 +936,7 @@ type OnUnsubscribedResponse struct {
 
 func (x *OnUnsubscribedResponse) Reset() {
 	*x = OnUnsubscribedResponse{}
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[14]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -896,7 +948,7 @@ func (x *OnUnsubscribedResponse) String() string {
 func (*OnUnsubscribedResponse) ProtoMessage() {}
 
 func (x *OnUnsubscribedResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[14]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -909,20 +961,23 @@ func (x *OnUnsubscribedResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OnUnsubscribedResponse.ProtoReflect.Descriptor instead.
 func (*OnUnsubscribedResponse) Descriptor() ([]byte, []int) {
-	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{14}
+	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{15}
 }
 
 type OnDisconnectedRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	Username      string                 `protobuf:"bytes,2,opt,name=username,proto3" json:"username,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Identity *SessionIdentity       `protobuf:"bytes,1,opt,name=identity,proto3" json:"identity,omitempty"`
+	// code is the disconnect code that closed the connection (Disconnect.Code).
+	Code uint32 `protobuf:"varint,2,opt,name=code,proto3" json:"code,omitempty"`
+	// reason is the disconnect reason text.
+	Reason        string `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *OnDisconnectedRequest) Reset() {
 	*x = OnDisconnectedRequest{}
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[15]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -934,7 +989,7 @@ func (x *OnDisconnectedRequest) String() string {
 func (*OnDisconnectedRequest) ProtoMessage() {}
 
 func (x *OnDisconnectedRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[15]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -947,19 +1002,26 @@ func (x *OnDisconnectedRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OnDisconnectedRequest.ProtoReflect.Descriptor instead.
 func (*OnDisconnectedRequest) Descriptor() ([]byte, []int) {
-	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{15}
+	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{16}
 }
 
-func (x *OnDisconnectedRequest) GetSessionId() string {
+func (x *OnDisconnectedRequest) GetIdentity() *SessionIdentity {
 	if x != nil {
-		return x.SessionId
+		return x.Identity
 	}
-	return ""
+	return nil
 }
 
-func (x *OnDisconnectedRequest) GetUsername() string {
+func (x *OnDisconnectedRequest) GetCode() uint32 {
 	if x != nil {
-		return x.Username
+		return x.Code
+	}
+	return 0
+}
+
+func (x *OnDisconnectedRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
 	}
 	return ""
 }
@@ -972,7 +1034,7 @@ type OnDisconnectedResponse struct {
 
 func (x *OnDisconnectedResponse) Reset() {
 	*x = OnDisconnectedResponse{}
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[16]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -984,7 +1046,7 @@ func (x *OnDisconnectedResponse) String() string {
 func (*OnDisconnectedResponse) ProtoMessage() {}
 
 func (x *OnDisconnectedResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[16]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -997,20 +1059,20 @@ func (x *OnDisconnectedResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OnDisconnectedResponse.ProtoReflect.Descriptor instead.
 func (*OnDisconnectedResponse) Descriptor() ([]byte, []int) {
-	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{16}
+	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{17}
 }
 
 type AuthenticateAPIKeyRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	ApiKey        string                 `protobuf:"bytes,1,opt,name=api_key,json=apiKey,proto3" json:"api_key,omitempty"`             // 调用方出示的完整 Key 明文（由 proxy 后端校验）
-	RemoteAddr    string                 `protobuf:"bytes,2,opt,name=remote_addr,json=remoteAddr,proto3" json:"remote_addr,omitempty"` // 审计用
+	ApiKey        string                 `protobuf:"bytes,1,opt,name=api_key,json=apiKey,proto3" json:"api_key,omitempty"`             // The full key plaintext presented by the caller; validated by the proxy backend.
+	RemoteAddr    string                 `protobuf:"bytes,2,opt,name=remote_addr,json=remoteAddr,proto3" json:"remote_addr,omitempty"` // Caller address, for auditing.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *AuthenticateAPIKeyRequest) Reset() {
 	*x = AuthenticateAPIKeyRequest{}
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[17]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1022,7 +1084,7 @@ func (x *AuthenticateAPIKeyRequest) String() string {
 func (*AuthenticateAPIKeyRequest) ProtoMessage() {}
 
 func (x *AuthenticateAPIKeyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[17]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1035,7 +1097,7 @@ func (x *AuthenticateAPIKeyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AuthenticateAPIKeyRequest.ProtoReflect.Descriptor instead.
 func (*AuthenticateAPIKeyRequest) Descriptor() ([]byte, []int) {
-	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{17}
+	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *AuthenticateAPIKeyRequest) GetApiKey() string {
@@ -1052,11 +1114,15 @@ func (x *AuthenticateAPIKeyRequest) GetRemoteAddr() string {
 	return ""
 }
 
-// APIKeyInfo 是 proxy 后端裁定的 Server API 调用方身份。key_id 必须是后端 Key 的
-// 唯一 ID（非显示名：调用方 allow 列表按 "key:<id>" 匹配 principal，显示名
-// 不唯一会串权限——设计 D26）。namespaces 空列表 = 拒绝一切（fail-closed）；
-// capabilities 是能力位名称闭集，空 = 零能力；max_age_seconds 是相对时长
-// （本验证结果至多再用多久，规避两系统时钟偏斜——D14/G8），0 = 用调用方配置 TTL。
+// APIKeyInfo is the caller identity that a proxy backend decides for a
+// Server API key. key_id must be the backend's unique ID for the key, not a
+// display name: the caller allow list matches principals as "key:<id>" and
+// display names are not unique. An empty namespaces list grants access to
+// no namespace (fail-closed). capabilities is a closed set of capability
+// names; empty means no capabilities. max_age_seconds is a relative bound
+// on how long the verification result may be reused, which avoids depending
+// on clock synchronization between the two systems; 0 means the caller's
+// configured TTL.
 type APIKeyInfo struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	KeyId         string                 `protobuf:"bytes,1,opt,name=key_id,json=keyId,proto3" json:"key_id,omitempty"`
@@ -1069,7 +1135,7 @@ type APIKeyInfo struct {
 
 func (x *APIKeyInfo) Reset() {
 	*x = APIKeyInfo{}
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[18]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1081,7 +1147,7 @@ func (x *APIKeyInfo) String() string {
 func (*APIKeyInfo) ProtoMessage() {}
 
 func (x *APIKeyInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[18]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1094,7 +1160,7 @@ func (x *APIKeyInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use APIKeyInfo.ProtoReflect.Descriptor instead.
 func (*APIKeyInfo) Descriptor() ([]byte, []int) {
-	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{18}
+	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *APIKeyInfo) GetKeyId() string {
@@ -1135,7 +1201,7 @@ type AuthenticateAPIKeyResponse struct {
 
 func (x *AuthenticateAPIKeyResponse) Reset() {
 	*x = AuthenticateAPIKeyResponse{}
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[19]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1147,7 +1213,7 @@ func (x *AuthenticateAPIKeyResponse) String() string {
 func (*AuthenticateAPIKeyResponse) ProtoMessage() {}
 
 func (x *AuthenticateAPIKeyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[19]
+	mi := &file_messageloop_proxy_v2_proxy_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1160,7 +1226,7 @@ func (x *AuthenticateAPIKeyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AuthenticateAPIKeyResponse.ProtoReflect.Descriptor instead.
 func (*AuthenticateAPIKeyResponse) Descriptor() ([]byte, []int) {
-	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{19}
+	return file_messageloop_proxy_v2_proxy_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *AuthenticateAPIKeyResponse) GetError() *v2.Error {
@@ -1197,7 +1263,7 @@ const file_messageloop_proxy_v2_proxy_proto_rawDesc = "" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x128\n" +
 	"\apayload\x18\x02 \x01(\v2\x1e.messageloop.shared.v2.PayloadR\apayload\x12;\n" +
 	"\bmetadata\x18\x03 \x01(\v2\x1f.messageloop.shared.v2.MetadataR\bmetadata\x122\n" +
-	"\x05error\x18\x04 \x01(\v2\x1c.messageloop.shared.v2.ErrorR\x05error\"\xa9\x01\n" +
+	"\x05error\x18\x04 \x01(\v2\x1c.messageloop.shared.v2.ErrorR\x05error\"\xcd\x02\n" +
 	"\x13AuthenticateRequest\x12\x1b\n" +
 	"\tclient_id\x18\x01 \x01(\tR\bclientId\x12\x14\n" +
 	"\x05token\x18\x02 \x01(\tR\x05token\x12\x1f\n" +
@@ -1206,18 +1272,18 @@ const file_messageloop_proxy_v2_proxy_proto_rawDesc = "" +
 	"\n" +
 	"session_id\x18\x04 \x01(\tR\tsessionId\x12\x1f\n" +
 	"\vremote_addr\x18\x05 \x01(\tR\n" +
-	"remoteAddr\"\x87\x01\n" +
+	"remoteAddr\x12P\n" +
+	"\aheaders\x18\x06 \x03(\v26.messageloop.proxy.v2.AuthenticateRequest.HeadersEntryR\aheaders\x12\x14\n" +
+	"\x05query\x18\a \x01(\tR\x05query\x1a:\n" +
+	"\fHeadersEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x87\x01\n" +
 	"\x14AuthenticateResponse\x122\n" +
 	"\x05error\x18\x01 \x01(\v2\x1c.messageloop.shared.v2.ErrorR\x05error\x12;\n" +
-	"\tuser_info\x18\x02 \x01(\v2\x1e.messageloop.proxy.v2.UserInfoR\buserInfo\"\xa8\x01\n" +
+	"\tuser_info\x18\x02 \x01(\v2\x1e.messageloop.proxy.v2.UserInfoR\buserInfo\"y\n" +
 	"\bUserInfo\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1a\n" +
-	"\busername\x18\x02 \x01(\tR\busername\x12\x14\n" +
-	"\x05token\x18\x03 \x01(\tR\x05token\x12\x1f\n" +
-	"\vclient_type\x18\x04 \x01(\tR\n" +
-	"clientType\x12\x1b\n" +
-	"\tclient_id\x18\x05 \x01(\tR\bclientId\x12\x1c\n" +
-	"\tnamespace\x18\x06 \x01(\tR\tnamespace\"}\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1c\n" +
+	"\tnamespace\x18\x06 \x01(\tR\tnamespaceJ\x04\b\x02\x10\x03J\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06R\busernameR\x05tokenR\vclient_typeR\tclient_id\"}\n" +
 	"\x13SubscribeAclRequest\x12\x18\n" +
 	"\achannel\x18\x01 \x01(\tR\achannel\x12\x14\n" +
 	"\x05token\x18\x02 \x01(\tR\x05token\x12\x17\n" +
@@ -1233,28 +1299,30 @@ const file_messageloop_proxy_v2_proxy_proto_rawDesc = "" +
 	"\n" +
 	"session_id\x18\x04 \x01(\tR\tsessionId\"H\n" +
 	"\x12PublishAclResponse\x122\n" +
-	"\x05error\x18\x01 \x01(\v2\x1c.messageloop.shared.v2.ErrorR\x05error\"O\n" +
-	"\x12OnConnectedRequest\x12\x1d\n" +
+	"\x05error\x18\x01 \x01(\v2\x1c.messageloop.shared.v2.ErrorR\x05error\"\xa5\x01\n" +
+	"\x0fSessionIdentity\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1a\n" +
-	"\busername\x18\x02 \x01(\tR\busername\"\x15\n" +
-	"\x13OnConnectedResponse\"j\n" +
-	"\x13OnSubscribedRequest\x12\x1d\n" +
-	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x18\n" +
-	"\achannel\x18\x02 \x01(\tR\achannel\x12\x1a\n" +
-	"\busername\x18\x03 \x01(\tR\busername\"\x16\n" +
-	"\x14OnSubscribedResponse\"l\n" +
-	"\x15OnUnsubscribedRequest\x12\x1d\n" +
-	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x18\n" +
-	"\achannel\x18\x02 \x01(\tR\achannel\x12\x1a\n" +
-	"\busername\x18\x03 \x01(\tR\busername\"\x18\n" +
-	"\x16OnUnsubscribedResponse\"R\n" +
-	"\x15OnDisconnectedRequest\x12\x1d\n" +
-	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1a\n" +
-	"\busername\x18\x02 \x01(\tR\busername\"\x18\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x17\n" +
+	"\auser_id\x18\x02 \x01(\tR\x06userId\x12\x1b\n" +
+	"\tclient_id\x18\x03 \x01(\tR\bclientId\x12\x1f\n" +
+	"\vclient_type\x18\x04 \x01(\tR\n" +
+	"clientType\x12\x1c\n" +
+	"\tnamespace\x18\x05 \x01(\tR\tnamespace\"W\n" +
+	"\x12OnConnectedRequest\x12A\n" +
+	"\bidentity\x18\x01 \x01(\v2%.messageloop.proxy.v2.SessionIdentityR\bidentity\"\x15\n" +
+	"\x13OnConnectedResponse\"r\n" +
+	"\x13OnSubscribedRequest\x12A\n" +
+	"\bidentity\x18\x01 \x01(\v2%.messageloop.proxy.v2.SessionIdentityR\bidentity\x12\x18\n" +
+	"\achannel\x18\x02 \x01(\tR\achannel\"\x16\n" +
+	"\x14OnSubscribedResponse\"t\n" +
+	"\x15OnUnsubscribedRequest\x12A\n" +
+	"\bidentity\x18\x01 \x01(\v2%.messageloop.proxy.v2.SessionIdentityR\bidentity\x12\x18\n" +
+	"\achannel\x18\x02 \x01(\tR\achannel\"\x18\n" +
+	"\x16OnUnsubscribedResponse\"\x86\x01\n" +
+	"\x15OnDisconnectedRequest\x12A\n" +
+	"\bidentity\x18\x01 \x01(\v2%.messageloop.proxy.v2.SessionIdentityR\bidentity\x12\x12\n" +
+	"\x04code\x18\x02 \x01(\rR\x04code\x12\x16\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\"\x18\n" +
 	"\x16OnDisconnectedResponse\"U\n" +
 	"\x19AuthenticateAPIKeyRequest\x12\x17\n" +
 	"\aapi_key\x18\x01 \x01(\tR\x06apiKey\x12\x1f\n" +
@@ -1295,7 +1363,7 @@ func file_messageloop_proxy_v2_proxy_proto_rawDescGZIP() []byte {
 	return file_messageloop_proxy_v2_proxy_proto_rawDescData
 }
 
-var file_messageloop_proxy_v2_proxy_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
+var file_messageloop_proxy_v2_proxy_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
 var file_messageloop_proxy_v2_proxy_proto_goTypes = []any{
 	(*RPCRequest)(nil),                 // 0: messageloop.proxy.v2.RPCRequest
 	(*RPCResponse)(nil),                // 1: messageloop.proxy.v2.RPCResponse
@@ -1306,56 +1374,63 @@ var file_messageloop_proxy_v2_proxy_proto_goTypes = []any{
 	(*SubscribeAclResponse)(nil),       // 6: messageloop.proxy.v2.SubscribeAclResponse
 	(*PublishAclRequest)(nil),          // 7: messageloop.proxy.v2.PublishAclRequest
 	(*PublishAclResponse)(nil),         // 8: messageloop.proxy.v2.PublishAclResponse
-	(*OnConnectedRequest)(nil),         // 9: messageloop.proxy.v2.OnConnectedRequest
-	(*OnConnectedResponse)(nil),        // 10: messageloop.proxy.v2.OnConnectedResponse
-	(*OnSubscribedRequest)(nil),        // 11: messageloop.proxy.v2.OnSubscribedRequest
-	(*OnSubscribedResponse)(nil),       // 12: messageloop.proxy.v2.OnSubscribedResponse
-	(*OnUnsubscribedRequest)(nil),      // 13: messageloop.proxy.v2.OnUnsubscribedRequest
-	(*OnUnsubscribedResponse)(nil),     // 14: messageloop.proxy.v2.OnUnsubscribedResponse
-	(*OnDisconnectedRequest)(nil),      // 15: messageloop.proxy.v2.OnDisconnectedRequest
-	(*OnDisconnectedResponse)(nil),     // 16: messageloop.proxy.v2.OnDisconnectedResponse
-	(*AuthenticateAPIKeyRequest)(nil),  // 17: messageloop.proxy.v2.AuthenticateAPIKeyRequest
-	(*APIKeyInfo)(nil),                 // 18: messageloop.proxy.v2.APIKeyInfo
-	(*AuthenticateAPIKeyResponse)(nil), // 19: messageloop.proxy.v2.AuthenticateAPIKeyResponse
-	(*v2.Payload)(nil),                 // 20: messageloop.shared.v2.Payload
-	(*v2.Metadata)(nil),                // 21: messageloop.shared.v2.Metadata
-	(*v2.Error)(nil),                   // 22: messageloop.shared.v2.Error
+	(*SessionIdentity)(nil),            // 9: messageloop.proxy.v2.SessionIdentity
+	(*OnConnectedRequest)(nil),         // 10: messageloop.proxy.v2.OnConnectedRequest
+	(*OnConnectedResponse)(nil),        // 11: messageloop.proxy.v2.OnConnectedResponse
+	(*OnSubscribedRequest)(nil),        // 12: messageloop.proxy.v2.OnSubscribedRequest
+	(*OnSubscribedResponse)(nil),       // 13: messageloop.proxy.v2.OnSubscribedResponse
+	(*OnUnsubscribedRequest)(nil),      // 14: messageloop.proxy.v2.OnUnsubscribedRequest
+	(*OnUnsubscribedResponse)(nil),     // 15: messageloop.proxy.v2.OnUnsubscribedResponse
+	(*OnDisconnectedRequest)(nil),      // 16: messageloop.proxy.v2.OnDisconnectedRequest
+	(*OnDisconnectedResponse)(nil),     // 17: messageloop.proxy.v2.OnDisconnectedResponse
+	(*AuthenticateAPIKeyRequest)(nil),  // 18: messageloop.proxy.v2.AuthenticateAPIKeyRequest
+	(*APIKeyInfo)(nil),                 // 19: messageloop.proxy.v2.APIKeyInfo
+	(*AuthenticateAPIKeyResponse)(nil), // 20: messageloop.proxy.v2.AuthenticateAPIKeyResponse
+	nil,                                // 21: messageloop.proxy.v2.AuthenticateRequest.HeadersEntry
+	(*v2.Payload)(nil),                 // 22: messageloop.shared.v2.Payload
+	(*v2.Metadata)(nil),                // 23: messageloop.shared.v2.Metadata
+	(*v2.Error)(nil),                   // 24: messageloop.shared.v2.Error
 }
 var file_messageloop_proxy_v2_proxy_proto_depIdxs = []int32{
-	20, // 0: messageloop.proxy.v2.RPCRequest.payload:type_name -> messageloop.shared.v2.Payload
-	21, // 1: messageloop.proxy.v2.RPCRequest.metadata:type_name -> messageloop.shared.v2.Metadata
-	20, // 2: messageloop.proxy.v2.RPCResponse.payload:type_name -> messageloop.shared.v2.Payload
-	21, // 3: messageloop.proxy.v2.RPCResponse.metadata:type_name -> messageloop.shared.v2.Metadata
-	22, // 4: messageloop.proxy.v2.RPCResponse.error:type_name -> messageloop.shared.v2.Error
-	22, // 5: messageloop.proxy.v2.AuthenticateResponse.error:type_name -> messageloop.shared.v2.Error
-	4,  // 6: messageloop.proxy.v2.AuthenticateResponse.user_info:type_name -> messageloop.proxy.v2.UserInfo
-	22, // 7: messageloop.proxy.v2.SubscribeAclResponse.error:type_name -> messageloop.shared.v2.Error
-	22, // 8: messageloop.proxy.v2.PublishAclResponse.error:type_name -> messageloop.shared.v2.Error
-	22, // 9: messageloop.proxy.v2.AuthenticateAPIKeyResponse.error:type_name -> messageloop.shared.v2.Error
-	18, // 10: messageloop.proxy.v2.AuthenticateAPIKeyResponse.identity:type_name -> messageloop.proxy.v2.APIKeyInfo
-	0,  // 11: messageloop.proxy.v2.ProxyService.RPC:input_type -> messageloop.proxy.v2.RPCRequest
-	2,  // 12: messageloop.proxy.v2.ProxyService.Authenticate:input_type -> messageloop.proxy.v2.AuthenticateRequest
-	5,  // 13: messageloop.proxy.v2.ProxyService.SubscribeAcl:input_type -> messageloop.proxy.v2.SubscribeAclRequest
-	7,  // 14: messageloop.proxy.v2.ProxyService.PublishAcl:input_type -> messageloop.proxy.v2.PublishAclRequest
-	9,  // 15: messageloop.proxy.v2.ProxyService.OnConnected:input_type -> messageloop.proxy.v2.OnConnectedRequest
-	11, // 16: messageloop.proxy.v2.ProxyService.OnSubscribed:input_type -> messageloop.proxy.v2.OnSubscribedRequest
-	13, // 17: messageloop.proxy.v2.ProxyService.OnUnsubscribed:input_type -> messageloop.proxy.v2.OnUnsubscribedRequest
-	15, // 18: messageloop.proxy.v2.ProxyService.OnDisconnected:input_type -> messageloop.proxy.v2.OnDisconnectedRequest
-	17, // 19: messageloop.proxy.v2.ProxyService.AuthenticateAPIKey:input_type -> messageloop.proxy.v2.AuthenticateAPIKeyRequest
-	1,  // 20: messageloop.proxy.v2.ProxyService.RPC:output_type -> messageloop.proxy.v2.RPCResponse
-	3,  // 21: messageloop.proxy.v2.ProxyService.Authenticate:output_type -> messageloop.proxy.v2.AuthenticateResponse
-	6,  // 22: messageloop.proxy.v2.ProxyService.SubscribeAcl:output_type -> messageloop.proxy.v2.SubscribeAclResponse
-	8,  // 23: messageloop.proxy.v2.ProxyService.PublishAcl:output_type -> messageloop.proxy.v2.PublishAclResponse
-	10, // 24: messageloop.proxy.v2.ProxyService.OnConnected:output_type -> messageloop.proxy.v2.OnConnectedResponse
-	12, // 25: messageloop.proxy.v2.ProxyService.OnSubscribed:output_type -> messageloop.proxy.v2.OnSubscribedResponse
-	14, // 26: messageloop.proxy.v2.ProxyService.OnUnsubscribed:output_type -> messageloop.proxy.v2.OnUnsubscribedResponse
-	16, // 27: messageloop.proxy.v2.ProxyService.OnDisconnected:output_type -> messageloop.proxy.v2.OnDisconnectedResponse
-	19, // 28: messageloop.proxy.v2.ProxyService.AuthenticateAPIKey:output_type -> messageloop.proxy.v2.AuthenticateAPIKeyResponse
-	20, // [20:29] is the sub-list for method output_type
-	11, // [11:20] is the sub-list for method input_type
-	11, // [11:11] is the sub-list for extension type_name
-	11, // [11:11] is the sub-list for extension extendee
-	0,  // [0:11] is the sub-list for field type_name
+	22, // 0: messageloop.proxy.v2.RPCRequest.payload:type_name -> messageloop.shared.v2.Payload
+	23, // 1: messageloop.proxy.v2.RPCRequest.metadata:type_name -> messageloop.shared.v2.Metadata
+	22, // 2: messageloop.proxy.v2.RPCResponse.payload:type_name -> messageloop.shared.v2.Payload
+	23, // 3: messageloop.proxy.v2.RPCResponse.metadata:type_name -> messageloop.shared.v2.Metadata
+	24, // 4: messageloop.proxy.v2.RPCResponse.error:type_name -> messageloop.shared.v2.Error
+	21, // 5: messageloop.proxy.v2.AuthenticateRequest.headers:type_name -> messageloop.proxy.v2.AuthenticateRequest.HeadersEntry
+	24, // 6: messageloop.proxy.v2.AuthenticateResponse.error:type_name -> messageloop.shared.v2.Error
+	4,  // 7: messageloop.proxy.v2.AuthenticateResponse.user_info:type_name -> messageloop.proxy.v2.UserInfo
+	24, // 8: messageloop.proxy.v2.SubscribeAclResponse.error:type_name -> messageloop.shared.v2.Error
+	24, // 9: messageloop.proxy.v2.PublishAclResponse.error:type_name -> messageloop.shared.v2.Error
+	9,  // 10: messageloop.proxy.v2.OnConnectedRequest.identity:type_name -> messageloop.proxy.v2.SessionIdentity
+	9,  // 11: messageloop.proxy.v2.OnSubscribedRequest.identity:type_name -> messageloop.proxy.v2.SessionIdentity
+	9,  // 12: messageloop.proxy.v2.OnUnsubscribedRequest.identity:type_name -> messageloop.proxy.v2.SessionIdentity
+	9,  // 13: messageloop.proxy.v2.OnDisconnectedRequest.identity:type_name -> messageloop.proxy.v2.SessionIdentity
+	24, // 14: messageloop.proxy.v2.AuthenticateAPIKeyResponse.error:type_name -> messageloop.shared.v2.Error
+	19, // 15: messageloop.proxy.v2.AuthenticateAPIKeyResponse.identity:type_name -> messageloop.proxy.v2.APIKeyInfo
+	0,  // 16: messageloop.proxy.v2.ProxyService.RPC:input_type -> messageloop.proxy.v2.RPCRequest
+	2,  // 17: messageloop.proxy.v2.ProxyService.Authenticate:input_type -> messageloop.proxy.v2.AuthenticateRequest
+	5,  // 18: messageloop.proxy.v2.ProxyService.SubscribeAcl:input_type -> messageloop.proxy.v2.SubscribeAclRequest
+	7,  // 19: messageloop.proxy.v2.ProxyService.PublishAcl:input_type -> messageloop.proxy.v2.PublishAclRequest
+	10, // 20: messageloop.proxy.v2.ProxyService.OnConnected:input_type -> messageloop.proxy.v2.OnConnectedRequest
+	12, // 21: messageloop.proxy.v2.ProxyService.OnSubscribed:input_type -> messageloop.proxy.v2.OnSubscribedRequest
+	14, // 22: messageloop.proxy.v2.ProxyService.OnUnsubscribed:input_type -> messageloop.proxy.v2.OnUnsubscribedRequest
+	16, // 23: messageloop.proxy.v2.ProxyService.OnDisconnected:input_type -> messageloop.proxy.v2.OnDisconnectedRequest
+	18, // 24: messageloop.proxy.v2.ProxyService.AuthenticateAPIKey:input_type -> messageloop.proxy.v2.AuthenticateAPIKeyRequest
+	1,  // 25: messageloop.proxy.v2.ProxyService.RPC:output_type -> messageloop.proxy.v2.RPCResponse
+	3,  // 26: messageloop.proxy.v2.ProxyService.Authenticate:output_type -> messageloop.proxy.v2.AuthenticateResponse
+	6,  // 27: messageloop.proxy.v2.ProxyService.SubscribeAcl:output_type -> messageloop.proxy.v2.SubscribeAclResponse
+	8,  // 28: messageloop.proxy.v2.ProxyService.PublishAcl:output_type -> messageloop.proxy.v2.PublishAclResponse
+	11, // 29: messageloop.proxy.v2.ProxyService.OnConnected:output_type -> messageloop.proxy.v2.OnConnectedResponse
+	13, // 30: messageloop.proxy.v2.ProxyService.OnSubscribed:output_type -> messageloop.proxy.v2.OnSubscribedResponse
+	15, // 31: messageloop.proxy.v2.ProxyService.OnUnsubscribed:output_type -> messageloop.proxy.v2.OnUnsubscribedResponse
+	17, // 32: messageloop.proxy.v2.ProxyService.OnDisconnected:output_type -> messageloop.proxy.v2.OnDisconnectedResponse
+	20, // 33: messageloop.proxy.v2.ProxyService.AuthenticateAPIKey:output_type -> messageloop.proxy.v2.AuthenticateAPIKeyResponse
+	25, // [25:34] is the sub-list for method output_type
+	16, // [16:25] is the sub-list for method input_type
+	16, // [16:16] is the sub-list for extension type_name
+	16, // [16:16] is the sub-list for extension extendee
+	0,  // [0:16] is the sub-list for field type_name
 }
 
 func init() { file_messageloop_proxy_v2_proxy_proto_init() }
@@ -1369,7 +1444,7 @@ func file_messageloop_proxy_v2_proxy_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_messageloop_proxy_v2_proxy_proto_rawDesc), len(file_messageloop_proxy_v2_proxy_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   20,
+			NumMessages:   22,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

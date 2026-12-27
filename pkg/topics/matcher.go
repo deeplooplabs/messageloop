@@ -13,7 +13,34 @@ const (
 	// final segment of a pattern (MQTT-style suffix wildcard).
 	multiWildcard = "**"
 	empty         = ""
+	// segmentMaxLen bounds each literal topic segment. Together with the
+	// charset it keeps hub and Redis key derivations predictable.
+	segmentMaxLen = 64
+	// topicMaxLen bounds the whole topic, channel or pattern string at both
+	// validation entry points (ValidateTopic and ValidateChannel each gate
+	// their own input).
+	topicMaxLen = 255
 )
+
+// validSegment reports whether seg is a legal literal topic segment: 1 to 64
+// bytes from [A-Za-z0-9_-].
+func validSegment(seg string) bool {
+	if len(seg) == 0 || len(seg) > segmentMaxLen {
+		return false
+	}
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+			// letter or digit
+		case c == '_' || c == '-':
+			// underscore or dash
+		default:
+			return false
+		}
+	}
+	return true
+}
 
 // SplitSegments splits a topic, pattern or channel into its segments. Both
 // delimiter (".") and NSDelimiter (":") separate segments, so the namespaced
@@ -35,15 +62,19 @@ func SplitSegments(s string) []string {
 // IsWildcard reports whether the channel pattern contains a wildcard
 // character. It is the routing predicate callers use to send a subscription
 // to the matcher instead of the exact-channel path; full pattern validity
-// is ValidateTopic's job.
+// is ValidateTopic's job. Under the validated grammar a "*" can only appear
+// as a complete segment, so for validated input this is equivalent to
+// "carries a wildcard segment".
 func IsWildcard(ch string) bool {
 	return strings.Contains(ch, wildcard)
 }
 
-// ErrBadTopic is returned when a topic is rejected: it is empty, contains
-// explicit empty segments (e.g. "a.", ".a", "a..b"), contains "**" outside of
-// the final segment (e.g. "a.**.b", "a**b"), or does not fit within the
-// matcher's topic space.
+// ErrBadTopic is returned when a topic is rejected: it is empty, longer than
+// topicMaxLen bytes, contains explicit empty segments (e.g. "a.", ".a",
+// "a..b"), contains a segment with characters outside [A-Za-z0-9_-] (e.g.
+// "a/b", "a b"), a segment longer than segmentMaxLen bytes, or "*" not as a
+// complete segment (e.g. "a*b", "a**b"), or "**" outside the complete final
+// segment (e.g. "a.**.b").
 var ErrBadTopic = errors.New("topic does not fit within topic space")
 
 // ErrBadSubscriber is returned by Subscribe when sub cannot be used as a map
@@ -67,14 +98,17 @@ type Subscription struct {
 
 // Matcher contains topic subscriptions and performs matches on them.
 //
-// Topics are lists of non-empty segments separated by "." or ":" (e.g.
-// "forex.eur", "acme:chat.room1", "*", "a.b.c"). The single segment "*" is a
+// Topics are lists of segments separated by "." or ":" (e.g.
+// "forex.eur", "acme:chat.room1", "*", "a.b.c"). A literal segment carries
+// 1-64 bytes from [A-Za-z0-9_-]; the whole topic is bounded at 255 bytes.
+// The single segment "*" is a
 // wildcard matching exactly one segment. The final segment "**" is a multi-segment wildcard matching zero
 // or more segments (MQTT-style suffix wildcard): "a.**" matches "a", "a.b"
-// and "a.b.c", and a bare "**" matches every topic. "**" anywhere else
-// (middle position like "a.**.b" or embedded like "a**b") is rejected. The
-// empty topic, topics with explicit empty segments ("a.", ".a", "a..b") and
-// topics with middle-position "**" are rejected by Subscribe with ErrBadTopic
+// and "a.b.c", and a bare "**" matches every topic. "*" or "**" anywhere
+// else (middle position like "a.**.b" or embedded like "a*b"/"a**b") is
+// rejected. The empty topic, topics with explicit empty segments ("a.",
+// ".a", "a..b") and topics whose segments fail the literal grammar are
+// rejected by Subscribe with ErrBadTopic
 // and never match in Lookup. Segment count is significant for everything but
 // a trailing "**": "a" does not match "a.b".
 //
@@ -100,8 +134,10 @@ type Matcher interface {
 }
 
 // ValidateTopic reports whether topic is a valid channel or subscription
-// pattern: a non-empty list of non-empty segments separated by "." or ":"
-// with "**" allowed only as the final segment. It is the single structural
+// pattern: a non-empty list of segments separated by "." or ":", each either
+// a literal segment (1-64 bytes from [A-Za-z0-9_-]), a complete "*" or —
+// only in final position — a complete "**", with the whole string bounded at
+// 255 bytes. It is the single grammar
 // validation entry point shared by the matchers, the hub's exact-subscription
 // path and the broker publish paths; the namespace grammar (ValidateChannel)
 // layers on top of it at the session boundary.
@@ -112,20 +148,31 @@ func ValidateTopic(topic string) error {
 	return nil
 }
 
-// validTopic reports whether topic is a non-empty list of non-empty segments
-// separated by "." or ":" with "**" allowed only as the final segment. "**"
-// embedded inside a segment ("a**b") is rejected; a single "*" embedded in a
-// segment ("a*b") keeps its literal-match semantics and is allowed.
+// validTopic reports whether topic is a non-empty list of segments separated
+// by "." or ":", each either a literal segment (validSegment), a complete
+// "*" segment in any position, or a complete "**" segment in final position.
+// Embedded wildcards ("a*b", "a**b") and segments with any other characters
+// ("a/b", "a b") are rejected; the whole string is bounded at topicMaxLen
+// bytes.
 func validTopic(topic string) bool {
+	if len(topic) == 0 || len(topic) > topicMaxLen {
+		return false
+	}
 	constituents := SplitSegments(topic)
 	last := len(constituents) - 1
 	for i, constituent := range constituents {
-		if constituent == empty {
-			return false
-		}
-		if strings.Contains(constituent, multiWildcard) &&
-			(i != last || constituent != multiWildcard) {
-			return false
+		switch constituent {
+		case wildcard:
+			// A complete single-star segment is legal in any position.
+		case multiWildcard:
+			if i != last {
+				return false
+			}
+		default:
+			// Empty segments fail validSegment too.
+			if !validSegment(constituent) {
+				return false
+			}
 		}
 	}
 	return true

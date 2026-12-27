@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/deeplooplabs/messageloop/internal/log"
+	"github.com/deeplooplabs/messageloop/internal/stream"
 	"github.com/deeplooplabs/messageloop/pkg/topics"
 	"github.com/deeplooplabs/messageloop/protocol"
 	clientpb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2"
@@ -31,6 +34,22 @@ const (
 // recovery use the same rule so clients can deduplicate by ID.
 func publicationID(channel string, offset uint64) string {
 	return fmt.Sprintf("%s-%d", channel, offset)
+}
+
+// publicationClientInfo maps a Publication's server-stamped publisher
+// identity (PRR-10) into the client Message's client_info. Nil (server-side
+// publications: Server API, presence events) maps to nil, which renders as
+// an absent field on the wire. The publication's Time becomes the message's
+// publish_time at the assembly sites.
+func publicationClientInfo(ci *stream.ClientInfo) *clientpb.ClientInfo {
+	if ci == nil {
+		return nil
+	}
+	return &clientpb.ClientInfo{
+		UserId:    ci.UserID,
+		ClientId:  ci.ClientID,
+		SessionId: ci.SessionID,
+	}
 }
 
 // publicationMessageID builds the message ID delivered for a publication.
@@ -327,11 +346,11 @@ func (h *subShard) addSub(ch string, sub Subscriber) (bool, error) {
 	return false, nil
 }
 
-//func pubToProto(pub *Publication) *clientpb.Publication {
+//func pubToProto(pub *Publication) *clientpb.MessageBatch {
 //	if pub == nil {
 //		return nil
 //	}
-//	return &clientpb.Publication{
+//	return &clientpb.MessageBatch{
 //		Offset: pub.Offset,
 //		Data:   pub.Data,
 //		Info:   infoToProto(pub.Info),
@@ -402,9 +421,10 @@ func (h *Hub) BroadcastPublication(ch string, pub *Publication) error {
 
 // BroadcastPublications fans a batch of publications for one channel out to
 // every subscriber in a single frame per wire encoding: the batch's messages
-// ride one Publication envelope (clientpb.Publication.Messages is repeated),
-// so the per-subscriber enqueue cost is paid once per batch instead of once
-// per message. All publications must belong to ch, arrive in offset order,
+// ride one Publication envelope (clientpb.MessageBatch.Messages is
+// repeated), so the per-subscriber enqueue cost is paid once per batch
+// instead of once per message. All publications must belong to ch, arrive in
+// offset order,
 // and carry an offset > 0 — the batching delivery path (internal/runtime
 // publicationBatcher) guarantees all three, and transient (offset 0)
 // publications always go through the single form. A one-element slice
@@ -447,10 +467,12 @@ func (h *Hub) BroadcastPublications(ch string, pubs []*Publication) error {
 			maxOffset = pub.Offset
 		}
 		msgs[i] = &clientpb.Message{
-			Channel:  ch,
-			Id:       publicationMessageID(ch, pub.Offset),
-			Position: shared.PositionFrom(pub.Epoch, pub.Offset, true),
-			Payload:  pub.PayloadProtoV2(),
+			Channel:     ch,
+			Id:          publicationMessageID(ch, pub.Offset),
+			Position:    shared.PositionFrom(pub.Epoch, pub.Offset, true),
+			Payload:     pub.PayloadProtoV2(),
+			PublishTime: pub.Time,
+			ClientInfo:  publicationClientInfo(pub.ClientInfo),
 			Metadata: func() *sharedv2.Metadata {
 				if len(pub.Metadata) == 0 {
 					return nil
@@ -459,6 +481,196 @@ func (h *Hub) BroadcastPublications(ch string, pubs []*Publication) error {
 			}(),
 		}
 	}
+	// realPayloads, the JSON raw-splice detection and the placeholders moved
+	// into marshalPublicationFrames below: the exclude_self filtered
+	// envelope reuses the same machinery on its kept-message subset.
+
+	// Serialize the publication once per distinct wire encoding: subscribers
+	// sharing a marshaler receive the same frame bytes, so the fan-out pays
+	// one MarshalAppend (and one heap copy) per encoding instead of per
+	// subscriber. clientEncodings[i] is the marshaler of clients[i].
+	clientEncodings := make([]Marshaler, len(clients))
+	encodings := make(map[Marshaler]struct{}, 2)
+	for i, client := range clients {
+		m := client.currentMarshaler()
+		clientEncodings[i] = m
+		encodings[m] = struct{}{}
+	}
+	distinctEncodings := make([]Marshaler, 0, len(encodings))
+	for m := range encodings {
+		distinctEncodings = append(distinctEncodings, m)
+	}
+	frames, marshalErrs, out := marshalPublicationFrames(msgs, pubs, distinctEncodings)
+	control := outboundFrameClass(out)
+
+	// PRR-13 exclude_self (P2-13): subscribers that are the publishing
+	// session of at least one publication in this batch need their own
+	// filtered envelope (their entries dropped, the rest re-framed), built
+	// lazily below — a batch without a self-publishing subscriber never pays
+	// for it. Fully excluded subscribers skip enqueueing entirely while their
+	// checkpoint still advances past every offset in the batch (see the
+	// fan-out loop). Filtered envelopes are cached by exclusion-index set:
+	// two subscribers excluding different subsets of the same batch each get
+	// their own envelope.
+	anyExcludeSelf := false
+	for _, pub := range pubs {
+		if pub.ExcludeSelf && pub.ClientInfo != nil {
+			anyExcludeSelf = true
+			break
+		}
+	}
+	type filteredEnvelope struct {
+		frames map[Marshaler][]byte
+		errs   map[Marshaler]error
+		out    *clientpb.OutboundMessage
+	}
+	filtered := make(map[string]*filteredEnvelope)
+	ensureFilteredFrames := func(excluded []int) *filteredEnvelope {
+		key := excludedIndicesKey(excluded)
+		if e, ok := filtered[key]; ok {
+			return e
+		}
+		excl := make(map[int]struct{}, len(excluded))
+		for _, i := range excluded {
+			excl[i] = struct{}{}
+		}
+		keptPubs := make([]*Publication, 0, len(pubs)-len(excluded))
+		keptMsgs := make([]*clientpb.Message, 0, len(msgs)-len(excluded))
+		for i := range pubs {
+			if _, drop := excl[i]; drop {
+				continue
+			}
+			keptPubs = append(keptPubs, pubs[i])
+			keptMsgs = append(keptMsgs, msgs[i])
+		}
+		frames2, errs2, out2 := marshalPublicationFrames(keptMsgs, keptPubs, distinctEncodings)
+		e := &filteredEnvelope{frames: frames2, errs: errs2, out: out2}
+		filtered[key] = e
+		return e
+	}
+
+	// Non-blocking fan-out (S1M-17): enqueue each subscriber's pre-marshaled
+	// frame and return. A marshal failure for one encoding fails all of that
+	// encoding's sends with the same error (logged + counted, never Close —
+	// as before); a full lane keeps the queue-full policy inside
+	// sendFrameAsync (3512); a Detached session fails with
+	// ErrSessionNotAttached — its checkpoint is not advanced and resume
+	// replay re-covers the frame. Transient publications (offset 0) enqueue
+	// frames without backfill fields, so the writer never records them.
+	//
+	// PRR-13 exclude_self (P2-13): a subscriber entry of the publishing
+	// session is filtered per publication. Exclusion is delivery semantics
+	// only — the message stays in history and every other subscriber still
+	// receives it — so the excluded offsets count as DELIVERED for the
+	// publisher: a fully excluded batch merges the batch max offset straight
+	// into the delivered checkpoint through the same entry the writer
+	// backfill uses (MergeMaxWrittenOffset), and a partially excluded batch
+	// keeps backfilling the full batch max offset after its filtered frame
+	// is written. Either way resume never replays a message the publisher
+	// asked not to receive. Other subscribers' frames are untouched.
+	ctx := context.Background()
+	for i, client := range clients {
+		m := clientEncodings[i]
+		frameBytes, mErrs, env := frames, marshalErrs, out
+		if anyExcludeSelf {
+			excluded := clientExcludedIndices(pubs, client)
+			if len(excluded) == len(pubs) {
+				// Fully excluded: no frame, no delivery metric — but the
+				// batch's offsets are considered delivered for this session
+				// (see the comment above). An already-removed (channel,
+				// session) pair (unsubscribe/close between the fan-out
+				// snapshot and this merge) is a no-op, exactly like the
+				// writer backfill path.
+				h.MergeMaxWrittenOffset(ch, client, maxOffset)
+				continue
+			}
+			if len(excluded) > 0 {
+				fe := ensureFilteredFrames(excluded)
+				frameBytes, mErrs, env = fe.frames, fe.errs, fe.out
+			}
+		}
+		err, marshalFailed := mErrs[m]
+		if !marshalFailed {
+			// A panic in one enqueue must not take down the broker handler —
+			// the same guard the former serial/parallel send branches had.
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						log.ErrorContext(ctx, "panic in send publication", fmt.Errorf("panic: %v, channel: %s", r, ch))
+						err = fmt.Errorf("panic: %v", r)
+					}
+				}()
+				// The backfill offset stays the full batch max even for a
+				// filtered frame: the excluded entries ride the same
+				// checkpoint as the written ones.
+				err = client.sendFrameAsync(frameBytes[m], control, m, env, ch, maxOffset)
+			}()
+		}
+		if err != nil {
+			log.ErrorContext(ctx, "send publication error", err)
+			if client.rt.Metrics() != nil {
+				client.rt.Metrics().DeliveryFailures.Inc()
+			}
+			continue
+		}
+		// Counted at enqueue acceptance: the non-blocking fan-out no longer
+		// observes the write result, so the recipient count moved from the
+		// write confirmation to the accept point. Failures (marshal, queue
+		// full behind the 3512 close, not attached) still count as delivery
+		// failures; successes are counted exactly once per recipient frame.
+		if client.rt.Metrics() != nil {
+			client.rt.Metrics().MessagesDelivered.Inc()
+		}
+	}
+
+	return nil
+}
+
+// publicationExcludedFor reports whether one publication must be withheld
+// from the given session on the live fan-out (PRR-13 exclude_self, P2-13):
+// the publication opted in and the session is the publishing session.
+// Server-side publications (nil ClientInfo) never exclude anyone.
+func publicationExcludedFor(pub *Publication, sessionID string) bool {
+	return pub.ExcludeSelf && pub.ClientInfo != nil && pub.ClientInfo.SessionID == sessionID
+}
+
+// clientExcludedIndices returns the ascending batch positions excluded for
+// this subscriber. Empty means the subscriber receives the shared frame.
+func clientExcludedIndices(pubs []*Publication, client *Session) []int {
+	id := client.SessionID()
+	var excluded []int
+	for i, pub := range pubs {
+		if publicationExcludedFor(pub, id) {
+			excluded = append(excluded, i)
+		}
+	}
+	return excluded
+}
+
+// excludedIndicesKey is the cache key of one exclusion set ("3", "1-3-9").
+func excludedIndicesKey(excluded []int) string {
+	parts := make([]string, len(excluded))
+	for i, v := range excluded {
+		parts[i] = strconv.Itoa(v)
+	}
+	return strings.Join(parts, "-")
+}
+
+// marshalPublicationFrames marshals one publication envelope (msgs paired
+// with framePubs — the publications the messages were built from) once per
+// marshaler in the given set, sharing the frame bytes across the subscribers
+// of each encoding. It returns the frame bytes per marshaler, per-marshaler
+// marshal errors, and the envelope itself (sendFrameAsync re-marshals it when
+// a subscriber's encoding changed between fan-out and enqueue). This is the
+// extracted serialization block of the fan-out, reused for the whole batch
+// and for an exclude_self-filtered subset alike.
+func marshalPublicationFrames(msgs []*clientpb.Message, framePubs []*Publication, marshalers []Marshaler) (map[Marshaler][]byte, map[Marshaler]error, *clientpb.OutboundMessage) {
+	out := MakeOutboundMessage(nil, func(out *clientpb.OutboundMessage) {
+		out.Envelope = &clientpb.OutboundMessage_Publication{Publication: &clientpb.MessageBatch{
+			Messages: msgs,
+		}}
+	})
+
 	// realPayloads keeps each message's constructed payload so the JSON
 	// placeholder swap in the marshal loop is a pointer shuffle, not a
 	// re-marshal.
@@ -478,14 +690,14 @@ func (h *Hub) BroadcastPublications(ch string, pubs []*Publication) error {
 	// scalars) cannot be represented by structpb and would degrade to text
 	// regardless.
 	var jsonRaws [][]byte
-	if len(pubs) == 1 {
-		pub := pubs[0]
+	if len(framePubs) == 1 {
+		pub := framePubs[0]
 		if pub.Kind == PayloadKindJSON && isJSONObject(pub.Payload) {
 			jsonRaws = [][]byte{bytes.TrimSpace(pub.Payload)}
 		}
 	} else {
-		candidates := make([][]byte, len(pubs))
-		for i, pub := range pubs {
+		candidates := make([][]byte, len(framePubs))
+		for i, pub := range framePubs {
 			if pub.Kind != PayloadKindJSON || !isJSONObject(pub.Payload) {
 				candidates = nil
 				break
@@ -498,35 +710,17 @@ func (h *Hub) BroadcastPublications(ch string, pubs []*Publication) error {
 	// marshaled, so protojson emits one empty-Struct splice point per
 	// message. Each keeps its publication's ContentType: the spliced raw
 	// bytes replace only the data site, the content type renders as-is.
-	jsonPlaceholders := make([]*sharedv2.Payload, len(pubs))
-	for i, pub := range pubs {
+	jsonPlaceholders := make([]*sharedv2.Payload, len(framePubs))
+	for i, pub := range framePubs {
 		jsonPlaceholders[i] = &sharedv2.Payload{
 			ContentType: pub.ContentType,
 			Data:        &sharedv2.Payload_Json{Json: &structpb.Struct{}},
 		}
 	}
 
-	out := MakeOutboundMessage(nil, func(out *clientpb.OutboundMessage) {
-		out.Envelope = &clientpb.OutboundMessage_Publication{Publication: &clientpb.Publication{
-			Messages: msgs,
-		}}
-	})
-
-	// Serialize the publication once per distinct wire encoding: subscribers
-	// sharing a marshaler receive the same frame bytes, so the fan-out pays
-	// one MarshalAppend (and one heap copy) per encoding instead of per
-	// subscriber. clientEncodings[i] is the marshaler of clients[i].
-	clientEncodings := make([]Marshaler, len(clients))
-	encodings := make(map[Marshaler]struct{}, 2)
-	for i, client := range clients {
-		m := client.currentMarshaler()
-		clientEncodings[i] = m
-		encodings[m] = struct{}{}
-	}
-	control := outboundFrameClass(out)
-	frames := make(map[Marshaler][]byte, len(encodings))
-	marshalErrs := make(map[Marshaler]error, len(encodings))
-	for m := range encodings {
+	frames := make(map[Marshaler][]byte, len(marshalers))
+	marshalErrs := make(map[Marshaler]error, len(marshalers))
+	for _, m := range marshalers {
 		buf := getBuffer()
 		var b []byte
 		var err error
@@ -579,50 +773,7 @@ func (h *Hub) BroadcastPublications(ch string, pubs []*Publication) error {
 		}
 		putBuffer(buf)
 	}
-
-	// Non-blocking fan-out (S1M-17): enqueue each subscriber's pre-marshaled
-	// frame and return. A marshal failure for one encoding fails all of that
-	// encoding's sends with the same error (logged + counted, never Close —
-	// as before); a full lane keeps the queue-full policy inside
-	// sendFrameAsync (3512); a Detached session fails with
-	// ErrSessionNotAttached — its checkpoint is not advanced and resume
-	// replay re-covers the frame. Transient publications (offset 0) enqueue
-	// frames without backfill fields, so the writer never records them.
-	ctx := context.Background()
-	for i, client := range clients {
-		m := clientEncodings[i]
-		err, marshalFailed := marshalErrs[m]
-		if !marshalFailed {
-			// A panic in one enqueue must not take down the broker handler —
-			// the same guard the former serial/parallel send branches had.
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						log.ErrorContext(ctx, "panic in send publication", fmt.Errorf("panic: %v, channel: %s", r, ch))
-						err = fmt.Errorf("panic: %v", r)
-					}
-				}()
-				err = client.sendFrameAsync(frames[m], control, m, out, ch, maxOffset)
-			}()
-		}
-		if err != nil {
-			log.ErrorContext(ctx, "send publication error", err)
-			if client.rt.Metrics() != nil {
-				client.rt.Metrics().DeliveryFailures.Inc()
-			}
-			continue
-		}
-		// Counted at enqueue acceptance: the non-blocking fan-out no longer
-		// observes the write result, so the recipient count moved from the
-		// write confirmation to the accept point. Failures (marshal, queue
-		// full behind the 3512 close, not attached) still count as delivery
-		// failures; successes are counted exactly once per recipient frame.
-		if client.rt.Metrics() != nil {
-			client.rt.Metrics().MessagesDelivered.Inc()
-		}
-	}
-
-	return nil
+	return frames, marshalErrs, out
 }
 
 // isJSONObject reports whether data holds a valid JSON object. It decides

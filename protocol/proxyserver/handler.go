@@ -7,8 +7,10 @@
 // to New; the returned Server implements proxypb.ProxyServiceServer and takes
 // care of payload conversion, error mapping and unimplemented-capability
 // responses. RPC requests are dispatched through RPCMux, which routes on
-// (channel, method) glob patterns with the same semantics as the server-side
-// proxy router (first registered match wins).
+// (channel, method) glob patterns in registration order (first match wins).
+// Note that this differs from the MessageLoop server-side proxy router,
+// which picks the MOST SPECIFIC route among all matches (P1-15): register
+// broad fallbacks last here.
 package proxyserver
 
 import (

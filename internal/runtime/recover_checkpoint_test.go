@@ -74,7 +74,7 @@ func TestRecoveryCursor_ResumeCheckpointMaxSHC(t *testing.T) {
 	for _, tc := range checkpointMatrix() {
 		t.Run(tc.name, func(t *testing.T) {
 			sub := tc.subscription()
-			cursor, cursorSet, epochReset, since, skip := node.recoveryCursor("v2", sub, tc.snapshot(), true, nil)
+			cursor, cursorSet, epochReset, since, mode, skip := node.recoveryCursor("v2", sub, tc.snapshot(), true, nil)
 			if tc.wantSkip {
 				assert.Empty(t, cursor, "a skipped resume must not echo an offset")
 				assert.False(t, cursorSet)
@@ -89,6 +89,7 @@ func TestRecoveryCursor_ResumeCheckpointMaxSHC(t *testing.T) {
 			assert.True(t, cursorSet, "the checkpoint echo must be set")
 			assert.Equal(t, tc.wantCheckpoint, cursor, "checkpoint = max(S,H,C 中存在者)")
 			assert.Equal(t, tc.wantCheckpoint+1, since, "since = checkpoint+1")
+			assert.Equal(t, replayModePosition, mode, "a resume checkpoint is a position-mode replay")
 			assert.Empty(t, node.recoverySkip("v2", sub, tc.snapshot(), nil))
 		})
 	}
@@ -106,19 +107,20 @@ func TestRecoveryCursor_ResumeSetZeroCursorCounts(t *testing.T) {
 		ChannelOffsets: map[string]uint64{"ckpt.ch": 5},
 	}
 	sub := &clientpb.Subscription{Channel: "ckpt.ch", Recover: true, Cursor: cursorOf("v2", 0)}
-	cursor, cursorSet, epochReset, _, skip := node.recoveryCursor("v2", sub, snapshot, true, nil)
+	cursor, cursorSet, epochReset, _, _, skip := node.recoveryCursor("v2", sub, snapshot, true, nil)
 	assert.False(t, epochReset)
 	assert.Empty(t, skip)
 	assert.True(t, cursorSet)
 	assert.Equal(t, uint64(5), cursor, "max(S=5, C=0) = 5")
 
 	snapshot = &ClusterSessionSnapshot{SessionID: "sess-ckpt", BrokerEpoch: "v2"}
-	cursor, cursorSet, epochReset, since, skip := node.recoveryCursor("v2", sub, snapshot, true, nil)
+	cursor, cursorSet, epochReset, since, mode, skip := node.recoveryCursor("v2", sub, snapshot, true, nil)
 	assert.False(t, epochReset)
 	assert.Empty(t, skip, "a set cursor offset counts even when it is 0")
 	assert.True(t, cursorSet)
 	assert.Equal(t, uint64(0), cursor)
 	assert.Equal(t, uint64(1), since, "checkpoint 0 resumes from 1")
+	assert.Equal(t, replayModePosition, mode)
 }
 
 // TestRecoveryCursor_ResumeEpochMismatchResets walks the matrix with a
@@ -130,8 +132,9 @@ func TestRecoveryCursor_ResumeEpochMismatchResets(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			snapshot := tc.snapshot()
 			snapshot.BrokerEpoch = "v1" // broker restarted since the snapshot
-			cursor, cursorSet, epochReset, _, skip := node.recoveryCursor("v2", tc.subscription(), snapshot, true, nil)
+			cursor, cursorSet, epochReset, _, mode, skip := node.recoveryCursor("v2", tc.subscription(), snapshot, true, nil)
 			assert.True(t, epochReset, "a snapshot epoch mismatch must reset every cell")
+			assert.Equal(t, replayModePosition, mode, "an epoch reset is still a position-mode replay")
 			assert.False(t, cursorSet)
 			assert.Zero(t, cursor)
 			assert.Empty(t, skip, "an epoch reset streams, it does not skip")
@@ -154,7 +157,7 @@ func TestRecoveryCursor_ResumeStaleClientCursorEpochResets(t *testing.T) {
 			FlushedOffsets: map[string]uint64{"ckpt.ch": 7},
 		}
 		sub := &clientpb.Subscription{Channel: "ckpt.ch", Recover: true, Cursor: staleCursor()}
-		_, cursorSet, epochReset, _, skip := node.recoveryCursor("v2", sub, snapshot, true, nil)
+		_, cursorSet, epochReset, _, _, skip := node.recoveryCursor("v2", sub, snapshot, true, nil)
 		assert.True(t, epochReset, "an old-generation cursor must reset the whole resume")
 		assert.False(t, cursorSet)
 		assert.Empty(t, skip)
@@ -164,7 +167,7 @@ func TestRecoveryCursor_ResumeStaleClientCursorEpochResets(t *testing.T) {
 	t.Run("stale_cursor_alone", func(t *testing.T) {
 		snapshot := &ClusterSessionSnapshot{SessionID: "sess-ckpt", BrokerEpoch: "v2"}
 		sub := &clientpb.Subscription{Channel: "ckpt.ch", Recover: true, Cursor: staleCursor()}
-		_, _, epochReset, _, skip := node.recoveryCursor("v2", sub, snapshot, true, nil)
+		_, _, epochReset, _, _, skip := node.recoveryCursor("v2", sub, snapshot, true, nil)
 		assert.True(t, epochReset, "a stale cursor without S/H resets too — it does not skip")
 		assert.Empty(t, skip)
 	})
@@ -178,7 +181,8 @@ func TestRecoveryCursor_ResumeStaleClientCursorEpochResets(t *testing.T) {
 			FlushedOffsets: map[string]uint64{"ckpt.ch": 4},
 		}
 		sub := &clientpb.Subscription{Channel: "ckpt.ch", Recover: true, Cursor: cursorOf("", 6)}
-		cursor, cursorSet, epochReset, since, skip := node.recoveryCursor("v2", sub, snapshot, true, nil)
+		cursor, cursorSet, epochReset, since, mode, skip := node.recoveryCursor("v2", sub, snapshot, true, nil)
+		assert.Equal(t, replayModePosition, mode, "a resume checkpoint is a position-mode replay")
 		assert.False(t, epochReset)
 		assert.Empty(t, skip)
 		assert.True(t, cursorSet)

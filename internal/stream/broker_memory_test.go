@@ -714,6 +714,116 @@ func offsetsOf(pubs []*Publication) []uint64 {
 	return offsets
 }
 
+// --- PRR-07: exact paging metadata and the latest-N read mode ---
+
+// TestMemoryBroker_History_PagingMetadata verifies the PRR-07 §2.2 contract:
+// NextSince is the last returned offset + 1, an empty page echoes the
+// requested offset, and HasMore is exact — a page that exactly covers the
+// retained range is Truncated but has nothing newer.
+func TestMemoryBroker_History_PagingMetadata(t *testing.T) {
+	b := NewMemoryBroker(MemoryBrokerOptions{})
+	for i := 0; i < 5; i++ {
+		_, err := b.Publish("ch", publishPub([]byte{byte(i)}, false))
+		require.NoError(t, err)
+	}
+
+	// Page 1 (limit 2): offsets 1-2, cursor 3, more newer entries exist.
+	page, err := b.History("ch", 0, 2)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{1, 2}, offsetsOf(page.Pubs()))
+	require.Equal(t, uint64(3), page.NextSince, "next_since must be the last returned offset + 1")
+	require.True(t, page.HasMore)
+	require.True(t, page.Truncated)
+
+	// A page that exactly covers the retained range: Truncated by the old
+	// heuristic, but HasMore must not claim entries that do not exist.
+	page, err = b.History("ch", 0, 5)
+	require.NoError(t, err)
+	require.Len(t, page.Pubs(), 5)
+	require.True(t, page.Truncated)
+	require.False(t, page.HasMore, "HasMore must be exact, not the len==limit heuristic")
+	require.Equal(t, uint64(6), page.NextSince)
+
+	// Continue from the cursor: offsets 3-4 then the tail entry.
+	page, err = b.History("ch", 3, 2)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{3, 4}, offsetsOf(page.Pubs()))
+	require.True(t, page.HasMore)
+
+	page, err = b.History("ch", 5, 2)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{5}, offsetsOf(page.Pubs()))
+	require.False(t, page.HasMore)
+	require.Equal(t, uint64(6), page.NextSince)
+
+	// An empty page passes the requested offset through unchanged.
+	page, err = b.History("ch", 6, 2)
+	require.NoError(t, err)
+	require.Empty(t, page.Pubs())
+	require.False(t, page.HasMore)
+	require.Equal(t, uint64(6), page.NextSince, "an empty page must echo the requested offset")
+
+	// A never-published channel echoes its offset the same way.
+	page, err = b.History("never.ch", 9, 2)
+	require.NoError(t, err)
+	require.Empty(t, page.Pubs())
+	require.Equal(t, uint64(9), page.NextSince)
+}
+
+// TestMemoryBroker_HistoryLatest_Boundaries covers the PRR-07 latest read
+// mode across the 0 / <N / ==N / >N retained-entry boundaries.
+func TestMemoryBroker_HistoryLatest_Boundaries(t *testing.T) {
+	t.Run("empty", func(t *testing.T) {
+		b := NewMemoryBroker(MemoryBrokerOptions{})
+		page, err := b.HistoryLatest("ch", 3)
+		require.NoError(t, err)
+		require.Empty(t, page.Pubs())
+		require.False(t, page.HasMore)
+		require.False(t, page.Truncated)
+		require.Zero(t, page.NextSince, "latest mode never sets a forward cursor")
+	})
+
+	t.Run("fewer than limit", func(t *testing.T) {
+		b := NewMemoryBroker(MemoryBrokerOptions{})
+		for i := 0; i < 3; i++ {
+			_, err := b.Publish("ch", publishPub([]byte{byte(i)}, false))
+			require.NoError(t, err)
+		}
+		page, err := b.HistoryLatest("ch", 10)
+		require.NoError(t, err)
+		require.Equal(t, []uint64{1, 2, 3}, offsetsOf(page.Pubs()), "ascending order")
+		require.False(t, page.HasMore)
+		require.False(t, page.Truncated)
+	})
+
+	t.Run("exactly limit", func(t *testing.T) {
+		b := NewMemoryBroker(MemoryBrokerOptions{})
+		for i := 0; i < 4; i++ {
+			_, err := b.Publish("ch", publishPub([]byte{byte(i)}, false))
+			require.NoError(t, err)
+		}
+		page, err := b.HistoryLatest("ch", 4)
+		require.NoError(t, err)
+		require.Equal(t, []uint64{1, 2, 3, 4}, offsetsOf(page.Pubs()))
+		require.False(t, page.HasMore, "a full-window read has nothing older")
+		require.True(t, page.Truncated)
+	})
+
+	t.Run("more than limit", func(t *testing.T) {
+		b := NewMemoryBroker(MemoryBrokerOptions{})
+		for i := 0; i < 6; i++ {
+			_, err := b.Publish("ch", publishPub([]byte{byte(i)}, false))
+			require.NoError(t, err)
+		}
+		page, err := b.HistoryLatest("ch", 2)
+		require.NoError(t, err)
+		require.Equal(t, []uint64{5, 6}, offsetsOf(page.Pubs()), "the newest window, ascending")
+		require.True(t, page.HasMore, "older retained entries exist")
+		require.Equal(t, uint64(1), page.FirstRetained, "the ring always knows its retained head")
+		require.Zero(t, page.NextSince)
+	})
+}
+
 // --- benchmarks ---
 
 func BenchmarkMemoryBroker_Publish(b *testing.B) {
@@ -827,12 +937,12 @@ func TestMemoryBroker_PublishOccupancy_InterestGate(t *testing.T) {
 	<-b.(interface{ Ready() <-chan struct{} }).Ready()
 
 	require.NoError(t, b.Subscribe("im.**"))
-	require.NoError(t, b.PublishOccupancy("im.room.1", occupancy.OccupancyEvent{Gen: 1, Event: &clientpb.PresenceEvent{Action: "join"}}))
+	require.NoError(t, b.PublishOccupancy("im.room.1", occupancy.OccupancyEvent{Gen: 1, Event: &clientpb.PresenceEvent{Action: clientpb.PresenceAction_JOIN}}))
 	occMu.Lock()
 	require.Len(t, occ, 1, "an im.** interest covers im.room.1 occupancy")
 	occMu.Unlock()
 
-	require.NoError(t, b.PublishOccupancy("stocks.1", occupancy.OccupancyEvent{Gen: 2, Event: &clientpb.PresenceEvent{Action: "join"}}))
+	require.NoError(t, b.PublishOccupancy("stocks.1", occupancy.OccupancyEvent{Gen: 2, Event: &clientpb.PresenceEvent{Action: clientpb.PresenceAction_JOIN}}))
 	occMu.Lock()
 	require.Len(t, occ, 1, "an unrelated channel must not reach the occupancy handler")
 	occMu.Unlock()
@@ -850,7 +960,7 @@ func TestMemoryBroker_PublishOccupancy_NeverPublication(t *testing.T) {
 	<-b.(interface{ Ready() <-chan struct{} }).Ready()
 
 	require.NoError(t, b.Subscribe("chat.1"))
-	require.NoError(t, b.PublishOccupancy("chat.1", occupancy.OccupancyEvent{Gen: 1, Event: &clientpb.PresenceEvent{Action: "join"}}))
+	require.NoError(t, b.PublishOccupancy("chat.1", occupancy.OccupancyEvent{Gen: 1, Event: &clientpb.PresenceEvent{Action: clientpb.PresenceAction_JOIN}}))
 	require.Zero(t, mp.count(), "the publication handler must never see occupancy")
 }
 

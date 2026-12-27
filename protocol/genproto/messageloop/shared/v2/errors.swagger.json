@@ -1,7 +1,8 @@
 {
   "swagger": "2.0",
   "info": {
-    "title": "buf:lint:ignore PACKAGE_DIRECTORY_MATCH",
+    "title": "MessageLoop error envelope v2",
+    "description": "The Error envelope carried in every server-to-client failure response: a\nstring code from the well-known table, a coarse failure type, a\nhuman-readable message, and optional structured metadata.",
     "version": "version not set"
   },
   "consumes": [
