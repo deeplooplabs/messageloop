@@ -155,6 +155,7 @@ Operational requirements:
 - `cluster.node_id` must be unique per logical node.
 - All nodes must share the same command-bus HMAC key: at least 32 bytes, configured via exactly one of `cluster.hmac_key` or `cluster.hmac_key_file` — startup is refused otherwise.
 - Session-targeted Server API operations and cluster-wide survey only become cluster-aware when `cluster.enabled: true`.
+- For multi-cell deployments, declare `cluster.cell_id` plus the `cluster.cells` routing table (`{cell_id, namespaces, endpoints}`) so connects and resumes for a foreign-cell namespace are redirected home (`Redirect{WRONG_CELL}` + disconnect 3516). An empty table disables cell routing entirely. See the [deployment guide](docs/deployment.md#multi-node-cluster) for a sample and the endpoint scheme caveats.
 
 ## Configuration Overview
 
@@ -162,11 +163,11 @@ MessageLoop reads a single YAML file passed through `--config`.
 
 | Section | Purpose | Key Fields |
 | --- | --- | --- |
-| `server` | Server-side listeners and core runtime behavior | `http.addr`, `api.addr`, `api.tls.*`, `heartbeat.idle_timeout`, `rpc_timeout`, `limits.*`, `authorizer.rules`, `broadcast.*` |
+| `server` | Server-side listeners and core runtime behavior | `http.addr`, `api.addr`, `api.tls.*`, `heartbeat.idle_timeout`, `rpc_timeout`, `limits.*`, `authorizer.rules`, `broadcast.*` (on by default), `presence_batching.*` (off by default), `shutdown.drain_window` |
 | `transport.websocket` | WebSocket listener configuration | `addr`, `path`, `check_origin`, `compression`, `write_timeout`, `tls.*` |
 | `transport.grpc` | Client gRPC streaming listener configuration | `addr`, `write_timeout`, `tls.*` |
 | `broker` | Messaging backend selection | `type`, `redis.addr` / `redis.addrs`, `redis.cluster`, `redis.db`, `redis.stream_approximate` |
-| `cluster` | Optional distributed control plane | `enabled`, `node_id`, `backend` |
+| `cluster` | Optional distributed control plane | `enabled`, `node_id`, `backend`, `cell_id`, `cells` |
 | `proxy` | Backend routing rules for RPC and hooks | `name`, `endpoint`, `timeout`, `http`, `grpc`, `routes` |
 
 ### Limits And Authorizer Rules
@@ -174,6 +175,7 @@ MessageLoop reads a single YAML file passed through `--config`.
 ```yaml
 server:
   limits:
+    max_connections: 20000
     max_connections_per_user: 3
     max_subscriptions_per_client: 100
     max_publishes_per_second: 50
@@ -188,6 +190,7 @@ server:
 
 Behavior notes:
 
+- The admission keys protect the node before any auth or session work: `max_connections` (total ceiling), `max_pending_connections` (handshake-completed but not yet connected — pointer key: omitted keeps the **active default 5000**, explicit `0` means unlimited), and `max_connects_per_second` (connect token bucket, omitted default 1000). Over-limit connects get `Redirect{SERVER_BUSY, retry_after_ms}` then disconnect 3515.
 - `server.authorizer` is the single authorization table: a `default` fallback ChannelPolicySpec plus `rules[]`, each rule carrying `pattern`, `deny_all`, `allow_subscribe` / `allow_publish` / `allow_survey`, and inline channel-policy fields.
 - Allow lists are user-ID lists: unset means the action is not constrained, an explicit empty list denies it, and `"*"` allows any authenticated user.
 - When no rule matches a channel, the default policy applies (subscribe and publish are allowed, survey is off).
@@ -198,21 +201,36 @@ Behavior notes:
 
 ```yaml
 server:
-  broadcast:
-    max_delay: 8ms          # flush window; (0s, 500ms]
-    max_messages: 32        # batch size cap
+  broadcast:              # omitting the whole block keeps batching ON with these defaults
+    enabled: true         # the only off switch: an explicit false disables batching entirely
+    max_delay: 8ms        # flush window; (0s, 500ms]
+    max_messages: 32      # batch size cap
     max_batch_bytes: 16384  # raw payload byte budget; 2× must fit limits.max_message_size
-    min_subscribers: 256    # activation threshold (local subscriber count)
-    idle_reap: 30s          # idle accumulator TTL
+    min_subscribers: 256  # activation threshold (local subscriber count)
+    idle_reap: 30s        # idle accumulator TTL
   authorizer:
     rules:
       - pattern: "game.*"
-        batching: true      # per-pattern override (false keeps a channel unbatched)
+        batching: true    # per-pattern override (false keeps a channel unbatched)
 ```
 
-Omitting `server.broadcast` disables batching entirely: every publication fans out immediately, one frame per subscriber. When enabled, a channel whose local subscriber count reaches `min_subscribers` merges the publications arriving within `max_delay` (or up to `max_messages` / `max_batch_bytes`) into **one multi-message frame** — the per-subscriber enqueue and write-confirmation cost is paid once per batch instead of once per message, which is what makes single-channel fan-out at tens of thousands of subscribers affordable. Transient events (presence join/leave) never batch; recovery/replay is untouched.
+**Omitting `server.broadcast` does NOT disable batching — batching is on by default** (since S1M-18): a nil block constructs the batcher with the documented defaults above, and when a block is present an omitted `enabled` key also defaults to ON. The only way to turn batching off is an explicit `enabled: false`, which skips constructing the batcher entirely — every publication fans out immediately, one frame per subscriber, the config-validation bounds are skipped, and the remaining keys stand as inert documentation values until batching is turned back on.
+
+When enabled, a channel whose local subscriber count reaches `min_subscribers` merges the publications arriving within `max_delay` (or up to `max_messages` / `max_batch_bytes`) into **one multi-message frame** — the per-subscriber enqueue and write-confirmation cost is paid once per batch instead of once per message, which is what makes single-channel fan-out at tens of thousands of subscribers affordable. Small channels below the threshold are unaffected (immediate fan-out). Presence join/leave events have their own optional batcher (next section) and are never merged into broadcast batches; recovery/replay is untouched.
 
 Memory safety is structural, not tunable: each channel's buffer is bounded by both caps and a full buffer **blocks the producing delivery worker** (backpressure along the broker's existing chain) instead of growing or dropping. `messageloop_broadcast_batch_pending_bytes` pinned at the ceiling plus rising `messageloop_broadcast_batch_backpressure_total` means the channel's rate exceeds the node's fan-out capacity — add nodes rather than retuning. See `docs/design/2026-10-20-broadcast-batching.md` for the full design.
+
+### Presence Batching (Optional, Off By Default)
+
+```yaml
+server:
+  presence_batching:      # the block IS the switch: omit it and every presence event
+    max_delay: 100ms      #   fans out one frame per event per subscriber, as before
+    max_events: 64        # batch size cap (>= 2)
+    max_batch_bytes: 16384 # per-event byte budget (>= 1KiB); idle accumulators reaped after a fixed 30s
+```
+
+Mirroring the broadcast batcher with the opposite default: **omitting `server.presence_batching` leaves presence batching OFF** — there is no nested `enabled` key, the block's presence is the switch. When present, a channel's join/leave events within the window merge into one `presence_batch` frame (ordered by occupancy generation), capping each subscriber's presence frame rate at the window's reciprocal (100ms default → at most 10 frames/s). This is transparent to applications: SDK callbacks fire once per event with exactly the semantics of the individual `presence_event` frames, and per-channel `presence_batching: true/false` policy rules override the global switch (`presence: false` channels emit no events and batch nothing).
 
 ### Proxy Routing
 
@@ -256,6 +274,7 @@ The client protocol supports these core flows:
 - ping and pong heartbeats
 - subscription refresh
 - survey request and reply
+- Redirect-guided reconnection: before disconnect 3515 (server busy) or 3516 (draining / wrong cell) the server sends a `Redirect` frame with `retry_after_ms` and, for wrong-cell, the owning cell's `endpoint`; see [docs/protocol.md](docs/protocol.md)
 
 ### Presence And History
 

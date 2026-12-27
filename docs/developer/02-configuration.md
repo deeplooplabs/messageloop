@@ -14,10 +14,10 @@
 
 容器部署可以不重打包就改配置：`MESSAGELOOP_` 前缀的环境变量覆盖配置文件中的同名键，映射规则为「前缀 + 点分路径，点换下划线」，如 `broker.redis.addr` → `MESSAGELOOP_BROKER_REDIS_ADDR`，环境变量优先于文件。两类键可用：
 
-- **注册白名单**（`envConfigKeys`）：部署相关的标量键——`server.http.*`、`server.api.*`、`server.heartbeat.*`、`server.rpc_timeout`、`server.require_auth`、`server.namespace`、`server.limits.*`、四个传输的 addr/timeout/tls、`broker.*`、`cluster.*`。文件里省略这些键时，仅白名单键能凭环境变量出现。
+- **注册白名单**（`envConfigKeys`）：部署相关的标量键——`server.http.*`、`server.api.*`、`server.heartbeat.*`、`server.rpc_timeout`、`server.require_auth`、`server.namespace`、`server.broadcast.enabled`、`server.presence_batching.max_delay` / `.max_events` / `.max_batch_bytes`（裸键仅在 YAML 播种了该 block 后才会生效——block 本身 config-file only）、`server.shutdown.drain_window`、`server.limits.*`（含准入三键 `max_connections` / `max_pending_connections` / `max_connects_per_second`）、四个传输的 addr/timeout/tls、`proxy.auth_timeout` / `proxy.auth_cache_ttl`、`broker.*`（含 `redis.live_connections`）、`cluster.*`（含 `cell_id` 与全部控制面时长/速率键）。文件里省略这些键时，仅白名单键能凭环境变量出现。
 - **文件内已有键**：`AutomaticEnv` 还会覆盖文件中已出现的任意标量键；字符串数组接受逗号分隔值。
 
-复杂嵌套结构（`server.authorizer.rules`、`proxy` 后端数组）不支持环境变量，只能写配置文件；`registry.*` 整段不在白名单，同样只能写配置文件。
+复杂嵌套结构（`server.authorizer.rules`、`proxy` 后端数组、`cluster.cells` 条目列表）不支持环境变量，只能写配置文件；`registry.*` 整段不在白名单，同样只能写配置文件。
 
 ### 改名迁移：Admin API → Server API
 
@@ -42,18 +42,24 @@
 2. **时长格式**：以下字段若非空必须是合法的 Go duration 字符串（如 `"30s"`、`"1m30s"`）：`server.heartbeat.idle_timeout`、`server.heartbeat.ping_interval`、`server.heartbeat.ping_timeout`、`server.rpc_timeout`、`transport.websocket.read_timeout` / `write_timeout`、`transport.grpc.write_timeout`、`transport.quic.write_timeout` / `read_timeout`、`transport.kcp.write_timeout` / `read_timeout`。
 3. **写超时必须为正**：四个传输的 `write_timeout` 显式配置 `<= 0` 一律拒绝（省略字段则用默认值；0 会让一个卡住的对端无限拖住投递）。
 4. **心跳取值约束**：`idle_timeout` / `ping_interval` / `ping_timeout` 非 0 值必须 ≥1s；`ping_timeout` 显式 `"0s"` 仅在 `ping_interval > 0` 时被拒绝。`idle_timeout < ping_interval + ping_timeout` 时打印警告（探测窗口大于空闲超时，配置可疑但不阻断启动）。
-5. **TLS 证书/密钥成对**：以下五处的 `cert_file` 与 `key_file` 必须同时设置或同时为空：`server.api.tls`、`transport.websocket.tls`、`transport.grpc.tls`、`transport.quic.tls`、`transport.kcp.tls`。
-6. **Server API 鉴权**（`validateAPIAuth`）：`server.api.addr` 非空时必须至少配置一种凭证路径——`auth_tokens`、`proxy[].api_auth: true` 指派或 `allow_insecure: true`，否则 Validate 失败；每把 `auth_tokens` ≥ 20 字符；`auth_cache_ttl` 非空时必须是合法且为正的 Go duration；`proxy[].api_auth` 至多一个条目可指派且该条目必须带 `name`（G3）；`allow_insecure` 只允许搭配回环 `server.api.addr`（G5，非 loopback 即 Validate 错误）；`server.http.addr` 非 loopback 时必须配置 `server.http.auth_token`（admin HTTP 同规则对齐）。
-7. **broker 校验**：`broker.type` 必须为 `memory` 或 `redis`（空等价于 `memory`）；为 `redis` 时 `broker.redis.addr` 必填；`broker.redis.consumer_group` 非空直接拒绝（字段声明但未实现）；`broker.redis.stream_approximate` 非 true（含显式 false 与省略）直接拒绝（只实现了近似截断，必须显式确认）。
-8. **registry 校验**（`validateRegistry`）：`registry.enabled` 为 false（含省略）时唯一检查是 service 耦合——任一 proxy 条目写了 `service` 即拒绝（提示 `set registry.enabled=true`）。启用时 `registry.backend` 必填且当前仅接受 `redis`（`consul` 显式拒绝，计划下一发布；其他值报 `unknown registry.backend`）；`registry.redis` 的未设置项逐字段继承 `broker.redis`（显式值优先，继承在 `Validate()` 内就地回填，见 [registry 节](#registry-节)）；继承后 `addr` 仍为空即拒绝；`dial_timeout` / `read_timeout` / `write_timeout` 必须是合法 Go duration（在继承之后校验，继承来的非法值同样拒绝）；`key_prefix` 为空时回填 `ml:registry/`。
-9. **cluster 前置条件与 HMAC**：`cluster.enabled: true` 要求 `broker.type: redis`（`cluster requires broker.type=redis`）。启用集群时 HMAC 密钥源校验也在 `Validate()` 内执行：`hmac_key` 与 `hmac_key_file` 二选一（两源同设或均未设置即拒绝），内联 `hmac_key` 长度不足 32 字节即拒绝。
-10. **Server API 能力位闭集**：`server.api.capabilities` 的每个名字都必须在闭集内（见 [server 节](#server-节)）。
-11. **已删除键拒绝**：`server.acl`、`server.channels`、`server.presence.cluster_emit` 任一出现即失败（无兼容期）。
-12. **授权表**：`server.authorizer` 的规则 `pattern` 非空且是订阅 key 语言（`*` 单段、`**` 仅末尾、字面前缀非空）；`history_size` 设置时 ≥ 0；`history_ttl` / `max_survey_timeout` 非空时必须是合法 Go duration。
-13. **namespace**：`server.namespace` 非空时按 `topics.ValidateNamespace` 校验标识符（`[a-z0-9-]`、1-32 字符、以 `[a-z0-9]` 开头结尾）；为空且 `require_auth` 为 false 时必须提供（没有代理可以提供 namespace，fail-closed）。
-14. **Server API 地址必填**：`server.api.addr` 必填（`prepareGRPCServers` 无条件预绑定该监听器）。
+5. **准入键下限**（S1M-14）：`server.limits.max_connections` 显式值必须 ≥ 0（0 = 不限）；`max_pending_connections` / `max_connects_per_second` 是 pointer 键——**省略与显式 0 语义不同**：省略取活跃默认（5000 / 1000），显式值必须 ≥ 0 且 0 = 不限（三个准入键共用同一 0 语义）。
+6. **排空窗口约束**（S1M-15）：`server.shutdown.drain_window` 非空时必须是合法 duration 且 > 0（省略取默认 10s）；并要求 `drain_window + 10s ≤ 30s`（`ProcessShutdownBudget`，与 cmd/server 传给 lynx 的关闭预算同源）——排空一旦开始就不允许被进程的终止宽限期中途截断。
+7. **TLS 证书/密钥成对**：以下五处的 `cert_file` 与 `key_file` 必须同时设置或同时为空：`server.api.tls`、`transport.websocket.tls`、`transport.grpc.tls`、`transport.quic.tls`、`transport.kcp.tls`。
+8. **Server API 鉴权**（`validateAPIAuth`）：`server.api.addr` 非空时必须至少配置一种凭证路径——`auth_tokens`、`proxy[].api_auth: true` 指派或 `allow_insecure: true`，否则 Validate 失败；每把 `auth_tokens` ≥ 20 字符；`auth_cache_ttl` 非空时必须是合法且为正的 Go duration；`proxy[].api_auth` 至多一个条目可指派且该条目必须带 `name`（G3）；`allow_insecure` 只允许搭配回环 `server.api.addr`（G5，非 loopback 即 Validate 错误）；`server.http.addr` 非 loopback 时必须配置 `server.http.auth_token`（admin HTTP 同规则对齐）。
+9. **broker 校验**：`broker.type` 必须为 `memory` 或 `redis`（空等价于 `memory`）；为 `redis` 时 `broker.redis.addr` 必填；`broker.redis.consumer_group` 非空直接拒绝（字段声明但未实现）；`broker.redis.stream_approximate` 非 true（含显式 false 与省略）直接拒绝（只实现了近似截断，必须显式确认）；`broker.redis.live_connections` 显式值必须在 1–64（0 取默认 4，S1M-16）。
+10. **registry 校验**（`validateRegistry`）：`registry.enabled` 为 false（含省略）时唯一检查是 service 耦合——任一 proxy 条目写了 `service` 即拒绝（提示 `set registry.enabled=true`）。启用时 `registry.backend` 必填且当前仅接受 `redis`（`consul` 显式拒绝，计划下一发布；其他值报 `unknown registry.backend`）；`registry.redis` 的未设置项逐字段继承 `broker.redis`（显式值优先，继承在 `Validate()` 内就地回填，见 [registry 节](#registry-节)）；继承后 `addr` 仍为空即拒绝；`dial_timeout` / `read_timeout` / `write_timeout` 必须是合法 Go duration（在继承之后校验，继承来的非法值同样拒绝）；`key_prefix` 为空时回填 `ml:registry/`。
+11. **cluster 前置条件与 HMAC**：`cluster.enabled: true` 要求 `broker.type: redis`（`cluster requires broker.type=redis`）。启用集群时 HMAC 密钥源校验也在 `Validate()` 内执行：`hmac_key` 与 `hmac_key_file` 二选一（两源同设或均未设置即拒绝），内联 `hmac_key` 长度不足 32 字节即拒绝。
+12. **cluster 时长与速率键**（S1M-10/11/13/14/18）：`cluster.resume_window` / `offset_flush_interval` / `projection_flush_interval` 显式值必须合法且 ≥ 0（0 各有意义——分别禁用 detached 保留计时器、周期 offsets 刷写、投影批刷）；`cluster.node_lease_ttl` / `membership_interval` / `reconcile_interval` / `presence_grace` / `takeover_timeout` 显式值必须 > 0（零或负的租约 TTL 会让对端立即判死，非周期的扫描/宽限会让修复循环空转）；`cluster.leave_rate` / `max_concurrent_resumes` / `resume_replay_rate` 必须 ≥ 0（0 应用运行时默认，操作者无法用 0 误关上限）。
+13. **cells 校验**（S1M-19，`validateCells`）：逐条目 `cell_id` 必填且全表唯一、`namespaces` 至少一个 glob（方言：`*`、`前缀*`（前缀限 `[a-z0-9-]` 且不以 `-` 开头）、精确标识符；`**` / 内嵌星等永不匹配的形态拒绝）、`endpoints` 四个键非空时必须是 `host:port`；跨条目两两 glob 重叠即拒绝（「一个命名空间恰好属于一个 Cell」不变量；同条目内的冗余 glob 不拒绝）。空表是回滚形态，直通不校验。
+14. **Server API 能力位闭集**：`server.api.capabilities` 的每个名字都必须在闭集内（见 [server 节](#server-节)）。
+15. **broadcast 攒批校验**（S1M-18）：块存在且攒批处于开启态（整块省略 = 默认开；显式 `enabled: false` 跳过全部检查——batcher 不构造，其余键是惰性文档值）时，`Resolve()` 的 bounds 生效（`max_delay ∈ (0, 500ms]`、`max_messages ≥ 2`、`max_batch_bytes ≥ 1KiB`），并执行帧膨胀门：`2 × max_batch_bytes ≤ 有效 max_message_size`（64 KB 默认）。
+16. **presence 攒批校验**（S1M-22）：块即开关——整块省略（默认关）跳过全部检查；块存在时 bounds（`max_delay ∈ (0, 1s]`、`max_events ≥ 2`、`max_batch_bytes ≥ 1KiB`）与同一帧膨胀门（`2 × max_batch_bytes ≤ 有效 max_message_size`）恒生效。
+17. **已删除键拒绝**：`server.acl`、`server.channels`、`server.presence.cluster_emit` 任一出现即失败（无兼容期）。
+18. **授权表**：`server.authorizer` 的规则 `pattern` 非空且是订阅 key 语言（`*` 单段、`**` 仅末尾、字面前缀非空）；`history_size` 设置时 ≥ 0；`history_ttl` / `max_survey_timeout` 非空时必须是合法 Go duration。
+19. **namespace**：`server.namespace` 非空时按 `topics.ValidateNamespace` 校验标识符（`[a-z0-9-]`、1-32 字符、以 `[a-z0-9]` 开头结尾）；为空且 `require_auth` 为 false 时必须提供（没有代理可以提供 namespace，fail-closed）。
+20. **Server API 地址必填**：`server.api.addr` 必填（`prepareGRPCServers` 无条件预绑定该监听器）。
 
-不在 `Validate()` 内的校验：`cluster.node_id` 必填在 `ClusterOptions.Normalize()`（internal/cluster/contracts.go）与启动接线（cmd/server/main.go 的 `normalizeClusterOptions`）两处检查；`hmac_key_file` 的文件读取与密钥长度在启动接线 `ClusterConfig.ResolveHMACKey()`（internal/config/config.go）执行，失败即拒绝启动；proxy 条目的 `endpoint` / `service` 互斥与 `routing` 语义在启动接线 `Node.SetupProxy`（internal/runtime/node.go）内逐条 `proxy.ProxyConfig.Validate`（internal/proxy/proxy.go）检查，先于任何代理后端构造——同样启动即失败，但报错时机在 `Validate()` 之后（见 [proxy 节](#proxy-节)）。
+不在 `Validate()` 内的校验：`cluster.node_id` 必填在 `ClusterOptions.Normalize()`（internal/cluster/contracts.go）与启动接线（cmd/server/main.go 的 `normalizeClusterOptions`）两处检查；`hmac_key_file` 的文件读取与密钥长度在启动接线 `ClusterConfig.ResolveHMACKey()`（internal/config/config.go）执行，失败即拒绝启动；`cluster.cells` 配了条目但其中没有本进程 `cell_id` 时，cmd/server 的 `warnCellRoutingConfig` 打启动 WARNING（跨进程一致性不可校验，告警不拒绝——空表连告警都没有）；proxy 条目的 `endpoint` / `service` 互斥与 `routing` 语义在启动接线 `Node.SetupProxy`（internal/runtime/node.go）内逐条 `proxy.ProxyConfig.Validate`（internal/proxy/proxy.go）检查，先于任何代理后端构造——同样启动即失败，但报错时机在 `Validate()` 之后（见 [proxy 节](#proxy-节)）。
 
 ### 常量与默认值分布
 
@@ -106,10 +112,13 @@ server:
   rpc_timeout: "30s"
   namespace: "dev"              # 静态命名空间；require_auth 关闭时必填
   limits:
+    max_connections: 0          # 每节点连接总数上限；0 = 不限（超限拒 3515）
     max_connections_per_user: 0
     max_subscriptions_per_client: 0
     max_publishes_per_second: 0
     max_message_size: 65536
+    # max_pending_connections: 5000   # pointer 键：省略=5000，显式 0=不限
+    # max_connects_per_second: 1000   # pointer 键：省略=1000，显式 0=不限
   authorizer:                   # 唯一授权表，见下节；可省略
     default:
       history: true
@@ -130,6 +139,19 @@ server:
       - pattern: "chat.private.*"
         deny_all: true
   require_auth: false
+  broadcast:                    # 广播攒批：整块省略 = 默认开（nil=开，S1M-18）
+    enabled: true               # 唯一关闭方式是显式 false（batcher 不构造）
+    max_delay: "8ms"            # 攒批窗口；(0, 500ms]
+    max_messages: 32            # 批条数上限；≥2
+    max_batch_bytes: 16384      # 批原始负载字节预算；≥1KiB
+    min_subscribers: 256        # 激活阈值（本地订阅数）
+    idle_reap: "30s"            # 闲置 accumulator 回收
+  presence_batching:            # presence 攒批：整块省略 = 默认关（S1M-22，块即开关）
+    max_delay: "100ms"          # (0, 1s]
+    max_events: 64              # 批事件数上限；≥2
+    max_batch_bytes: 16384      # ≥1KiB；闲置回收固定 30s（非配置键）
+  shutdown:
+    drain_window: "10s"         # SIGTERM 排空窗口；drain_window+10s ≤ 30s（校验规则 6）
 ```
 
 | 字段 | 类型 | 默认值 | 说明 |
@@ -137,7 +159,7 @@ server:
 | `server.http.addr` | string | `127.0.0.1:8080` | 管理 HTTP 监听地址，暴露 `/health` 与 `/metrics`。为空时回退到 `127.0.0.1:8080`。指标说明见[《可观测性指南》](05-observability.md) |
 | `server.http.auth_token` | string | 未设置 | 管理 HTTP 的 Bearer token。设置后 `/health` 与 `/metrics` 都要求 `Authorization: Bearer <token>`（常量时间比较，失败返回 401）。**绑定到非回环地址时必填**（G5 fail-closed：未设置且非 loopback 是 Validate 错误，不再是 WARN） |
 | `server.api.addr` | string | 未设置（**必填**） | Server API 监听地址。启动时无条件预绑定（见 [启动要求](#启动要求)）。接口清单见[《Server API 参考》](03-server-api.md) |
-| `server.api.tls.cert_file` / `.key_file` | string | 未设置 | Server API 的 TLS 证书与私钥，二者必须成对设置（校验规则 5） |
+| `server.api.tls.cert_file` / `.key_file` | string | 未设置 | Server API 的 TLS 证书与私钥，二者必须成对设置（校验规则 7） |
 | `server.api.auth_tokens` | string[] | 未设置 | 静态超管 Bearer token **列表**，通过 `authorization: Bearer <token>` 头传递，逐把常数时间比较，任一命中即超管身份（namespace `["*"]` + 能力位上限）。**每把 ≥ 20 字符**（Validate 强制）。列表形态让轮换无空窗：加新 → 滚动重启 → 删旧。**no-compat 替换**：单值键 `auth_token` 已删除，配置中出现会被忽略（三种凭证路径齐缺时 Validate 拒绝启动） |
 | `server.api.auth_cache_ttl` | duration | `30s` | API Key 经 `api_auth` 指派 proxy 校验后的正缓存 TTL（`DefaultAuthCacheTTL`），同时是 Key 撤销传播的时间上界；生效值还会被 Key 自带 `max_age_seconds` 收紧、下限 1s。省略取默认；显式值必须为合法正 duration（Validate） |
 | `server.api.allow_insecure` | bool | `false` | 显式放弃强制鉴权：无凭证请求注入 insecure 超管身份，每个请求记录 WARN。**仅限回环绑定**（G5 fail-closed）：非 loopback 的 `addr` 搭配 `true` 是 Validate 错误。仅限受控环境（开发/内网） |
@@ -151,10 +173,25 @@ server:
 | `server.limits.max_subscriptions_per_client` | int | 0（不限） | 单个客户端可订阅的频道数上限。0 = 不限 |
 | `server.limits.max_publishes_per_second` | int | 0（不限） | 单客户端发布速率上限（令牌桶），超限返回 `RATE_LIMITED`。0 = 不限 |
 | `server.limits.max_message_size` | int | 0 = 默认 64 KB | 入站消息大小上限（字节）。0 时取 `DefaultMaxMessageSize`。该限制同时作用于 WebSocket（读限制 + 解压后上限）与 gRPC（`MaxRecvMsgSize`）。注意 0 的语义是"默认值"而非"不限" |
+| `server.limits.max_connections` | int | 0（不限） | 每节点连接总数上限（S1M-14）。超限连接在**任何鉴权或接管流量之前**被拒：先发 `Redirect{SERVER_BUSY, retry_after_ms（1–5s 随机）}` 再以 3515 关闭（Reject 帧序固定）。显式值必须 ≥ 0（校验规则 5） |
+| `server.limits.max_pending_connections` | int（pointer） | 省略 = 5000 | 完成传输握手但尚未收到 `Connected` 的连接数上限（S1M-14）。**pointer 键：省略与显式 0 语义不同**——省略取活跃默认 5000；显式 0 = 不限；显式正值即上限。超限拒绝路径与 `max_connections` 相同（Redirect{SERVER_BUSY} + 3515） |
+| `server.limits.max_connects_per_second` | int（pointer） | 省略 = 1000 | 每节点新连接令牌桶速率（S1M-14）。同上：省略 = 1000（默认即活跃，裸部署也能削连接风暴），显式 0 = 不限。超限拒绝路径相同 |
 | `server.authorizer.default` | 对象 | 见各字段默认 | 未命中任何规则的频道的兜底 Effects。各字段均可用同名键覆盖默认；`history_ttl` / `max_survey_timeout` 用字符串以区分「未设置」与 `"0s"` |
 | `server.authorizer.rules` | 数组 | 空 | 授权表：pattern → allow 名单 / deny_all / Effects，按配置顺序 overlay（见下） |
 | `server.require_auth` | bool | `false` | 拒绝空 token 的连接。开启后：连接未携带 token 直接拒绝（`AUTH_REQUIRED`）；携带 token 但没有匹配 `$authenticate` 路由的代理时同样拒绝——非空 token 不得绕过认证。实际认证总是由代理后端完成，见 [proxy 节](#proxy-节) |
 | `server.presence.cluster_emit` | — | **键已删除** | 写进 YAML（无论 true/false）都会让 `Validate()` 失败。Occupancy 跨节点统一走 LiveBus 精确频道 + Interest 编译（见[《分布式集群指南》](04-cluster.md)） |
+| `server.broadcast` | 对象（pointer） | **整块省略 = 默认开** | 广播攒批（S1M-18）。**nil 块 = 以文档默认值构造 batcher（默认开）**；唯一关闭方式是显式 `enabled: false`（batcher 不构造、每条发布立即逐订阅者扇出，其余键照常解析、bounds 门跳过——键退化为惰性文档值）。开启时本地订阅数 ≥ `min_subscribers` 的频道把窗口内的发布合帧（详见 README「Broadcast Batching」与 internal/runtime/broadcast_batcher.go） |
+| `server.broadcast.enabled` | bool（pointer） | nil = 开 | 攒批总开关（S1M-18）。nil（省略）保持默认开；显式 `false` 关闭（此时其余键 inert）；省略 ≠ 显式 false。环境变量白名单含此键 |
+| `server.broadcast.max_delay` | duration | `8ms` | 攒批窗口：缓冲中的发布至多等这么久即刷批。显式值必须在 (0, 500ms] |
+| `server.broadcast.max_messages` | int | `32` | 单批发布条数上限；显式值必须 ≥ 2 |
+| `server.broadcast.max_batch_bytes` | int | `16384`（16 KiB） | 单批累计原始负载字节预算；显式值必须 ≥ 1KiB。单条超过预算的发布绕过缓冲（先清空在途批再立即发送，保序）。Validate 帧膨胀门：`2 × max_batch_bytes ≤ 有效 max_message_size`（攒批开启时，校验规则 15） |
+| `server.broadcast.min_subscribers` | int | `256` | 激活阈值：频道本地订阅数达到该值才攒批；低于则每条发布立即扇出（小频道不付额外延迟） |
+| `server.broadcast.idle_reap` | duration | `30s` | 无发布的闲置频道 accumulator 保留时长，到期回收 |
+| `server.presence_batching` | 对象（pointer） | **整块省略 = 默认关** | presence join/leave 攒批合帧（S1M-22）。**块即开关，与 broadcast 的默认开互为镜像**：nil 块 = 每个事件独立一帧逐订阅者扇出（与该特性存在前完全一致）；块存在 = 开启攒批（省略的键取文档默认值）。**没有嵌套 `enabled` 键**。开启后同频道窗口内的多条 join/leave 合成一个 `presence_batch` 线协议帧，帧内按事件 occupancy gen 排序，对应用透明（两 SDK 逐事件走 OnPresence）；GapNotice 不攒。频道 policy `presence_batching`（true/false，nil 继承全局）可按 pattern 覆盖；`presence: false` 的频道天然不发事件 |
+| `server.presence_batching.max_delay` | duration | `100ms` | 攒批窗口。显式值必须在 (0, 1s]（比 broadcast 的 500ms 上限宽——窗口倒数即每订阅者帧率上限） |
+| `server.presence_batching.max_events` | int | `64` | 单批事件数上限；显式值必须 ≥ 2 |
+| `server.presence_batching.max_batch_bytes` | int | `16384`（16 KiB） | 单批累计事件字节预算；显式值必须 ≥ 1KiB。单条超预算事件绕过缓冲逐帧发送。Validate 帧膨胀门同 broadcast（块存在时恒生效，校验规则 16）。闲置 accumulator 回收固定 30s，**不是配置键** |
+| `server.shutdown.drain_window` | duration | `10s` | SIGTERM 排空窗口（S1M-15）：既是每会话 `Redirect{DRAIN}` 的 `retry_after` 取值上界（每会话在 [0, drain_window) 内均匀取值），也是等待连接自行关闭的时长（其后 +5s 关停宽限再兜底 `DrainAll(3516)`）。显式值必须 > 0 且满足 `drain_window + 10s ≤ 30s`（进程关闭预算 `ProcessShutdownBudget`，校验规则 6——排空不会被终止宽限期中途截断）。四步排空语义见[《部署指南》](../deployment.md#graceful-shutdown) |
 
 ### Authorizer 求值语义
 
@@ -239,7 +276,7 @@ transport:
 | `transport.websocket.allow_all_origins` | bool | `false` | 允许任意 Origin 的跨域连接（仅限开发环境） |
 | `transport.websocket.allowed_origins` | string[] | 未设置 | Origin 白名单，对 `Origin` 请求头做精确匹配。仅在 `allow_all_origins` 与 `check_origin` 均为 false 时生效 |
 | `transport.websocket.compression` | bool | `false` | 启用 WebSocket 扩展 permessage-deflate。启用后解压输出同样受 `max_message_size` 约束（防解压炸弹） |
-| `transport.websocket.tls.cert_file` / `.key_file` | string | 未设置 | 启用 HTTPS/WSS，二者必须成对设置（校验规则 5） |
+| `transport.websocket.tls.cert_file` / `.key_file` | string | 未设置 | 启用 HTTPS/WSS，二者必须成对设置（校验规则 7） |
 | `transport.websocket.check_origin` | bool | `false` | **已废弃**：为 true 时行为与 `allow_all_origins: true` 完全一致，仅作向后兼容保留 |
 
 ### Origin 校验行为
@@ -266,7 +303,7 @@ transport:
 | --- | --- | --- | --- |
 | `transport.grpc.addr` | string | 未设置 | 客户端面向的 gRPC 流式监听地址（`clientpb.MessageLoopService`，双向流）。**必填**（校验规则 1） |
 | `transport.grpc.write_timeout` | string | 10s | 流式下行写超时。显式设置后注入 handler；未设置时由传输层默认（10s）兜底。显式 `<= 0` 被 Validate 拒绝 |
-| `transport.grpc.tls.cert_file` / `.key_file` | string | 未设置 | 为 gRPC 监听器启用 TLS，二者必须成对设置（校验规则 5） |
+| `transport.grpc.tls.cert_file` / `.key_file` | string | 未设置 | 为 gRPC 监听器启用 TLS，二者必须成对设置（校验规则 7） |
 
 该监听器的 `MaxRecvMsgSize` 由 `server.limits.max_message_size` 统一决定，无需单独配置。
 
@@ -359,7 +396,8 @@ broker:
 | `broker.redis.addr` | string | 未设置 | Redis 地址（`host:port`）。`broker.type: redis` 时必填。启动时 Ping 不通（5s 超时）则节点启动失败 |
 | `broker.redis.password` | string | 未设置 | Redis 认证密码 |
 | `broker.redis.db` | int | 0 | 逻辑数据库编号。多套环境建议用不同 `db` 隔离 |
-| `broker.redis.pool_size` | int | 10 | go-redis 连接池大小 |
+| `broker.redis.pool_size` | int | 32 | go-redis 连接池大小（S1M-16 起默认 32，应用于 broker 数据面客户端；旧默认为 10）。省略/0 时取该默认 |
+| `broker.redis.live_connections` | int | 4 | live-bus 实时 pub/sub 并行连接数（S1M-16）：频道按 `fnv1a(channel) % K` 固定到一条连接，重连前后订阅不漂移。显式值必须在 1–64（校验规则 9）；0 取默认 4；`1` 退化为单连接旧行为 |
 | `broker.redis.min_idle_conns` | int | 5 | 连接池保持的最小空闲连接数 |
 | `broker.redis.max_retries` | int | 3 | 网络错误时的最大重试次数 |
 | `broker.redis.dial_timeout` | string | `5s` | 建立连接超时 |
@@ -397,20 +435,51 @@ cluster:
   enabled: false       # 启用分布式控制面
   node_id: node-a      # 逻辑节点唯一 ID
   backend: redis       # 当前仅 redis 有实际实现
+  # resume_window: "10m"             # detached 保留期；0 = 禁用该计时器
+  # node_lease_ttl: "20s"            # 节点租约存活视界；续租周期 = TTL/4
+  # membership_interval: "2s"        # OnLeave 扫描基周期（±20% 抖动）
+  # reconcile_interval: "30s"        # 投影重发布 + 节点自审周期
+  # presence_grace: "60s"            # 死亡清理 phase-2 边界
+  # offset_flush_interval: "60s"     # 逐会话 offsets HASH 周期刷写；0 = 只保留 detach 写
+  # projection_flush_interval: "1s"  # 投影脏集批刷周期；0 = 退回逐次往返
+  # leave_rate: 2000                 # phase-2 合成 leave 限速（/s）；0 = 应用默认
+  # takeover_timeout: "2s"           # takeover 命令族预算；其他命令仍 5s
+  # max_concurrent_resumes: 2000     # 每节点恢复并发上限；0 = 应用默认
+  # resume_replay_rate: 50000        # 每节点回放预算（条/s）；0 = 应用默认
+  # cell_id: default                 # 本 Cell 标识；省略 = "default"
+  # cells:                           # Cell 路由表（config-file only）；空表 = 路由关闭
+  #   - cell_id: cell-a
+  #     namespaces: ["acme-*", "beta"]
+  #     endpoints:
+  #       websocket: "ws-a.example.com:9080"
+  #       grpc: "ws-a.example.com:9090"
   hmac_key_file: /path/to/cluster-hmac.key  # 命令总线 HMAC 密钥（与 hmac_key 二选一）
 ```
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `cluster.enabled` | bool | `false` | 启用 Redis 支撑的分布式控制面。启用时要求 `broker.type: redis`（校验规则 9） |
+| `cluster.enabled` | bool | `false` | 启用 Redis 支撑的分布式控制面。启用时要求 `broker.type: redis`（校验规则 11） |
 | `cluster.node_id` | string | 未设置 | 逻辑节点标识，集群内必须唯一；启用时必填（`ClusterOptions.Normalize` 检查） |
 | `cluster.backend` | string | `redis` | 控制面后端。为空时默认 `redis`；接受 `redis` / `memory` / `noop`，其他值报错。仅 `redis` 在二进制中接入实际组件（会话目录、命令总线、查询投影、节点租约、投影修复） |
+| `cluster.resume_window` | duration | `10m`（运行时默认） | detached 保留期（S1M-10）：会话进入 Detached 后超过该时长未被动接手即注销（释放 + 移出 hub）。显式值必须合法且 ≥ 0；**0 禁用 detached 保留计时器**（此时 detached 移交只由同步解析兜底）。S1M-10 起**会话租约不再带 TTL**——会话存续由本键、死亡清理与节点自审共同界定，不由 TTL 界定 |
+| `cluster.node_lease_ttl` | duration | `20s`（运行时默认） | 节点租约存活视界（S1M-11）：对端在此窗口内未见续租即判该 incarnation 离开；目录错误也须老化超过该窗口（稳定窗）才允许 OnLeave 清理。显式值必须 > 0；续租周期由它派生（TTL/4，默认 5s），续租失败连续升级阈值 = TTL/间隔 |
+| `cluster.membership_interval` | duration | `2s`（运行时默认） | 节点租约 SCAN 基周期（S1M-11）：驱动 membership OnLeave 检测与三阶段死亡清理的推进节拍，每拍 ±20% 抖动防齐射。显式值必须 > 0 |
+| `cluster.reconcile_interval` | duration | `30s`（运行时默认） | 投影重发布 + 节点自审（orphan 审计）周期（S1M-11 §3.2 自审）。显式值必须 > 0 |
+| `cluster.presence_grace` | duration | `60s`（运行时默认） | 三阶段死亡清理的 phase-2 边界（S1M-11）：T0 + presence_grace 时移除死 incarnation 名下仍归属会话的 presence 并按 `leave_rate` 限速合成 leave——宽限内在他处 resume 的会话不会观察到 leave。显式值必须 > 0 |
+| `cluster.offset_flush_interval` | duration | `60s`（运行时默认） | 逐会话 offsets HASH（`ml:cluster:session:offsets:{sid}`）的周期刷写（S1M-13）：每周期把自上轮以来 Max Written offsets 有变化的会话 pipeline 写出（HSET+PEXPIRE）。显式值必须合法且 ≥ 0；**0 只禁用周期刷写——detach 时的写入保留**（0 部署的意图是削减周期性 Redis 负载，不是删掉 offsets 唯一持久化点） |
+| `cluster.projection_flush_interval` | duration | `1s`（运行时默认） | 频道投影脏集批刷周期（S1M-18）：逐订阅 ±1 增量先累积进节点本地脏集，每周期一次 pipeline 刷出，`GetChannels` 计数滞后至多一个周期。显式值必须合法且 ≥ 0；**0 禁用批刷**，退回每次订阅调整一次往返（测试/直连逃生口） |
+| `cluster.leave_rate` | int | `2000` | 死亡清理 phase-2 合成 presence leave 的限速（条/秒，S1M-11）。显式值必须 ≥ 0；**0 应用默认**（不是关闭限速） |
+| `cluster.takeover_timeout` | duration | `2s`（命令总线默认） | takeover 命令族的命令总线预算（S1M-14）：注入命令总线的 per-type 预算表（takeover / reactivate-lease 族专属）——死 owner 的接管在该预算内快速失败，而不是吊满通用命令超时。显式值必须 > 0；其他命令类型仍走通用默认 5s |
+| `cluster.max_concurrent_resumes` | int | `2000` | 每节点恢复并发上限（S1M-14）：覆盖「resume 租约读 → 订阅恢复完成」全程。超限恢复在任何集群状态被触碰之前以 `Redirect{SERVER_BUSY}` + 3515 拒绝。显式值必须 ≥ 0；**0 应用默认**（不是不限） |
+| `cluster.resume_replay_rate` | int | `50000` | 节点级共享回放预算（条/秒，S1M-14）：全部历史回放共享一个速率池，拿不到预算的回放在自己已持有的 resume 槽位内阻塞等待。显式值必须 ≥ 0；**0 应用默认** |
+| `cluster.cell_id` | string | `default` | 本进程的 Cell 标识（S1M-19）：`Connected.cell_id` 无条件回带给客户端（resume 时客户端原样回带到 `Connect.cell_id`），并与 `cells` 表比对。省略或空白即 `DefaultCellID`（`"default"`）。环境变量白名单含此键 |
+| `cluster.cells` | 对象列表 | 空（路由关闭） | Cell 路由表（S1M-19）：每条 `{cell_id, namespaces: [glob], endpoints: {websocket, grpc, quic, kcp}}`。glob 方言：`*` 全匹配、`前缀*` 字面前缀（前缀限 `[a-z0-9-]` 且不以 `-` 开头）、其余按精确标识符匹配——`**`/内嵌星在启动即拒。Validate（校验规则 13）：`cell_id` 必填且全表唯一、每条目 `namespaces` 至少一个、endpoints 非空时须 `host:port`、**跨条目 glob 两两重叠即拒绝**（「一个命名空间恰好属于一个 Cell」不变量）。空表 = 两条路由检查点全部直通（回滚不变量）；**表里没有本 `cell_id` 条目是启动 WARNING 不是拒绝**（`warnCellRoutingConfig`，跨进程一致性不可校验）。结构体列表不支持环境变量（config-file only）。部署样例见[《部署指南》](../deployment.md#multi-node-cluster) |
 | `cluster.hmac_key` | string | 未设置 | 内联 HMAC-SHA256 命令总线密钥，至少 32 字节；与 `hmac_key_file` 二选一 |
 | `cluster.hmac_key_file` | string | 未设置 | 密钥文件路径；文件尾单个换行（LF 或 CRLF）会被裁剪 |
 
 **HMAC 密钥校验分两层**：
 
-1. `Validate()`（校验规则 9）：两源同设、均未设置、内联 `hmac_key` 长度不足 32 字节（报错文案 `cluster.hmac_key must be at least 32 bytes`）都在配置校验期拒绝。
+1. `Validate()`（校验规则 11）：两源同设、均未设置、内联 `hmac_key` 长度不足 32 字节（报错文案 `cluster.hmac_key must be at least 32 bytes`）都在配置校验期拒绝。
 2. 启动接线 `ClusterConfig.ResolveHMACKey()`：读取 `hmac_key_file`（读失败报 `read cluster.hmac_key_file: ...`）并再次检查长度（报错文案 `cluster hmac key must be at least 32 bytes`），失败即拒绝启动。
 
 集群内所有节点必须共用同一密钥；密钥不会写入任何 Redis 键、日志或 metrics 标签。
@@ -421,7 +490,7 @@ cluster:
 
 ## registry 节
 
-`registry` 配置服务注册发现（v1.1 PR-A），是 service 型 proxy 后端（`proxy[].service`）的前置：后端实例从 Redis 解析，经事件订阅与轮询保持新鲜。`enabled: false`（含省略）时本段不做任何校验，唯一例外是耦合检查——任一 proxy 条目写了 `service` 即被 `Validate()` 拒绝（校验规则 8）。启用只意味着启动时构建发现栈（独立 Redis 客户端 + Resolver 节点单例），没有任何 service 型 proxy 消费它时是纯惰性开销；registry 与 `cluster.enabled` 完全解耦，单节点部署照常可用。启用还会在 admin HTTP listener（`server.http.addr`）上暴露目录 API `/registry/v1/`（注册/心跳/注销/列表，后端服务由此自注册，见[《Server API 指南》](03-server-api.md#注册方契约战斗服)）——鉴权沿用 `server.http.auth_token`，本段无新增字段。
+`registry` 配置服务注册发现（v1.1 PR-A），是 service 型 proxy 后端（`proxy[].service`）的前置：后端实例从 Redis 解析，经事件订阅与轮询保持新鲜。`enabled: false`（含省略）时本段不做任何校验，唯一例外是耦合检查——任一 proxy 条目写了 `service` 即被 `Validate()` 拒绝（校验规则 10）。启用只意味着启动时构建发现栈（独立 Redis 客户端 + Resolver 节点单例），没有任何 service 型 proxy 消费它时是纯惰性开销；registry 与 `cluster.enabled` 完全解耦，单节点部署照常可用。启用还会在 admin HTTP listener（`server.http.addr`）上暴露目录 API `/registry/v1/`（注册/心跳/注销/列表，后端服务由此自注册，见[《Server API 指南》](03-server-api.md#注册方契约战斗服)）——鉴权沿用 `server.http.auth_token`，本段无新增字段。
 
 ```yaml
 registry:
@@ -447,7 +516,7 @@ registry:
 | `registry.redis.addr` | string | 继承 `broker.redis.addr` | registry 的 Redis 地址。继承后仍为空即 Validate 错误（报错同时提示可设 `broker.redis.addr`）。registry 与 broker 允许指向不同实例，但注册方（写实例键的后端服务）必须与 registry 同源同前缀 |
 | `registry.redis.password` | string | 继承 `broker.redis.password` | Redis 认证密码 |
 | `registry.redis.db` | int | 继承 `broker.redis.db` | 逻辑数据库编号 |
-| `registry.redis.pool_size` | int | 继承 `broker.redis.pool_size` 的配置值 | 连接池大小。两边都未设置时为 0，由 go-redis 内置默认兜底——broker 侧文档中的默认 10 是 redisbroker options 的生效值，**不会**流经继承 |
+| `registry.redis.pool_size` | int | 继承 `broker.redis.pool_size` 的配置值 | 连接池大小。两边都未设置时为 0，由 go-redis 内置默认兜底——broker 侧文档中的默认 32 是 redisbroker options 的生效值，**不会**流经继承 |
 | `registry.redis.min_idle_conns` | int | 继承 `broker.redis.min_idle_conns` 的配置值 | 连接池保持的最小空闲连接数；同上，两边都未设置时为 0 |
 | `registry.redis.dial_timeout` | string | 继承 `broker.redis.dial_timeout` | 建立连接超时。非空必须是合法 Go duration——**与 `broker.redis` 自身不同，这里校验而非静默忽略**，且校验发生在继承之后（从 `broker.redis` 继承来的非法值同样拒绝启动） |
 | `registry.redis.read_timeout` | string | 继承 `broker.redis.read_timeout` | 读操作超时。校验规则同上 |
@@ -457,7 +526,7 @@ registry:
 补充事实：
 
 - **继承的精确语义**：`validateRegistry`（internal/config/config.go，位于 broker 校验之后、cluster 校验之前）逐字段比较，标量零值（`""` / `0`）视为「未设置」并取 `broker.redis` 对应字段的**配置值**——是 YAML 里写了什么，不是 broker 的生效默认。继承结果就地回填进配置，cmd/server 装配（`newRegistryResolver`）直接消费解析后的值。
-- `registry.redis` 的字段集比 `broker.redis` 小：没有 `max_retries` / `stream_max_length` / `stream_approximate` / `history_ttl` / `consumer_group`（发现栈不写 Stream、不参与历史）。
+- `registry.redis` 的字段集比 `broker.redis` 小：没有 `max_retries` / `live_connections` / `stream_max_length` / `stream_approximate` / `history_ttl` / `consumer_group`（发现栈不写 Stream、不参与历史、不挂 live-bus）。
 - registry 恒使用独立 `*redis.Client`：注册轮询与事件订阅不与 broker 数据面抢连接池。
 - `registry.*` 各键不在环境变量白名单（见[环境变量覆盖](#环境变量覆盖cmdserverenvconfiggo)），只能写配置文件。
 - 实例注册契约（心跳 TTL、健康语义）与 `messageloop_proxy_service_*` 指标见[《Server API 参考》](03-server-api.md)与[《可观测性指南》](05-observability.md)。
@@ -496,7 +565,7 @@ proxy:
 | --- | --- | --- | --- |
 | `name` | string | 未设置 | 代理标识，用于日志与排障；`api_auth: true` 时必填（按名解析校验器实例） |
 | `endpoint` | string | 未设置 | 后端地址。gRPC 后端为 `host:port`；HTTP 后端为完整 URL（`http://` / `https://` 前缀）。与 `service` 互斥，二者必须恰有其一 |
-| `service` | string | 未设置 | 发现式后端（v1.1）：registry 服务名，每次请求从 registry 解析该服务的健康实例（仅消费 `StatusPassing` 且带 gRPC endpoint 的实例；实例注册契约见[《Server API 参考》](03-server-api.md)）。与 `endpoint` **互斥，恰有其一**——校验时机见下节。`registry.enabled` 未开启时配置任何 `service` 直接被 `Config.Validate()` 拒绝（校验规则 8）。仅支持 gRPC 实例；`grpc` 段的连接/TLS 设置由该服务全部实例共享 |
+| `service` | string | 未设置 | 发现式后端（v1.1）：registry 服务名，每次请求从 registry 解析该服务的健康实例（仅消费 `StatusPassing` 且带 gRPC endpoint 的实例；实例注册契约见[《Server API 参考》](03-server-api.md)）。与 `endpoint` **互斥，恰有其一**——校验时机见下节。`registry.enabled` 未开启时配置任何 `service` 直接被 `Config.Validate()` 拒绝（校验规则 10）。仅支持 gRPC 实例；`grpc` 段的连接/TLS 设置由该服务全部实例共享 |
 | `routing` | 对象 | 零值 = `consistent_hash` + `channel` | service 型后端的实例选择，`strategy` 与 `key` 两个字段，语义与校验见 [service 型后端与实例路由](#service-型后端与实例路由)。对静态 `endpoint` 后端**不生效，但取值仍会被校验** |
 | `api_auth` | bool | `false` | 将该代理指派为**管理 API 的 API Key 校验器**（proxy 契约的 `AuthenticateAPIKey` RPC）。全配置至多一个条目可指派，两处指派即 Validate 错误（G3：显式布尔指派，不用方法名路由——**不存在 `$authenticate_admin`** 之类的管理面方法名）。指派与 `routes` 解耦：admin 认证不走 channel/method glob 匹配，客户端面 `$authenticate` 等钩子不受影响。指派语义与校验链详见[《Server API 参考》](03-server-api.md) |
 | `timeout` | string | `30s` | 代理级请求超时。0 或未设置取默认 30s；解析失败在启动时报错。与 `server.rpc_timeout` 的关系见 [三层超时](#三层超时) |
@@ -536,7 +605,7 @@ proxy:
 
 **校验时机（全部启动即失败，不留运行期惊喜）**，分三层：
 
-1. `Config.Validate()`（校验规则 8）：`registry.enabled` 未开启时出现任何 `service` 条目即拒绝；
+1. `Config.Validate()`（校验规则 10）：`registry.enabled` 未开启时出现任何 `service` 条目即拒绝；
 2. `Node.SetupProxy`（internal/runtime/node.go，启动接线）：逐条 `proxy.ProxyConfig.Validate`（internal/proxy/proxy.go）——`endpoint` 与 `service` 必须恰有其一；`routing` 值域检查（**对 endpoint 型后端也执行**，只是其取值不生效）；service 型配置遇 nil resolver（registry 未构建）拒绝。先于任何后端构造，失败即启动中止；
 3. `ToProxyConfig`（internal/config/config.go）：`timeout` duration 解析失败同样启动中止。
 

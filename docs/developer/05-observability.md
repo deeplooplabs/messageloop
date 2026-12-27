@@ -86,6 +86,7 @@ curl -s http://127.0.0.1:8080/metrics | grep '^messageloop_'
 | `messageloop_messages_delivered_total` | counter | 无 | 实时投递给订阅者成功累计数（hub 广播路径）。不计入历史恢复（recovery）投递，仅统计实时广播 |
 | `messageloop_delivery_failures_total` | counter | 无 | 投递失败累计数（死信）。广播时 `Send` 返回错误即 +1；occupancy 事件扇出失败同样计数 |
 | `messageloop_live_drop_total` | counter | 无 | LiveBus 实时投递丢失累计数：live publication 的稠密 seq 相对投递基线前跳时，按跳过的条数累加（go-redis 缓冲满时静默丢弃的 publication 由此被计数）；legacy（Seq==0）与重连基线重置后的首条不计。投递受压（worker 队列满）时被非阻塞丢弃的 occupancy 事件同样按条累加——两类丢弃互不重叠，无双计 |
+| `messageloop_live_reorder_total` | counter | 无 | live 去重器丢弃的乱序 publication 数：该频道已有严格更高的 offset 被投递过（PUBLISH/offset 重排证据）；原子发布脚本下应恒为 0，持续增长说明发布链路出现乱序写入 |
 | `messageloop_live_degraded_channels` | gauge | 无 | 当前处于降级状态的频道数：频道因 occupancy 投递队列满被丢、或检出 publication 稠密 seq 跳变（缓冲溢出证据）时置位；该频道下一次成功入队时清除；pub/sub 重连时整体清空 |
 
 **缓冲满语义**：投递 worker 队列（16 workers × 256 深）满时，occupancy 事件优先被非阻塞丢弃——计数 + Warn 日志 + 频道降级标记，状态由下一 occupancy 快照/事件自愈；publication 保持阻塞发送（反压到消费循环），最终由 go-redis 1024 缓冲溢出兜底并经 seq 跳变检测计数。降级标记仅用于指标与日志，不反向影响 Interest 或发布判定。
@@ -108,6 +109,8 @@ curl -s http://127.0.0.1:8080/metrics | grep '^messageloop_'
 | `messageloop_cluster_command_unknown_final_state_total` | counter | 无 | 集群命令进入 `unknown_final_state` 的次数（同一文件） |
 | `messageloop_cluster_command_hmac_reject_total` | counter | `reason`（`missing`/`bad`/`skew`/`id`） | 集群命令信封被 HMAC 校验拒绝的次数，按原因分类 |
 | `messageloop_cluster_node_lease_renew_failures_total` | counter | 无 | 节点租约续期失败次数（internal/runtime/cluster_state.go） |
+| `messageloop_cluster_orphan_sessions` | gauge | 无 | 最近一轮节点自审（reconcile 档，S1M-11）的孤儿数：目录 owner-set 记在本节点名下但本地 hub 没有对应会话；常态应为 0，反复非零说明注册路径与自审之间存在泄漏窗口 |
+| `messageloop_cleanup_lag_seconds` | histogram | 无 | 三阶段死亡清理各段越过其目标时刻（T0+presence_grace / T0+resume_window）的滞后秒数（S1M-11，internal/runtime/cluster_repair.go）；持续高值说明清理执行器跟不上待清理队列 |
 | `messageloop_cluster_projection_repairs_total` | counter | 无 | 投影修复成功的轮次（internal/runtime/cluster_repair.go） |
 | `messageloop_cluster_projection_repair_failures_total` | counter | 无 | 投影修复失败的轮次（同一文件） |
 | `messageloop_bind_fenced_total` | counter | 无 | 会话绑定/接管被 fencing 淘汰的次数：首登 CAS(nil) 抢权失败 + takeover CAS claim 失败 |
@@ -130,6 +133,8 @@ curl -s http://127.0.0.1:8080/metrics | grep '^messageloop_'
 | `messageloop_server_api_auth_requests_total` | counter | `verifier`（`static`/`insecure`/`proxy`）、`key_id`、`result`（`allow`/`deny`） | Server API 认证尝试按验证通道与身份归因计数；只携带 key_id（无法归因时 `unknown`），永不含凭证明文（internal/serverapi/auth.go） |
 | `messageloop_server_api_rpc_total` | counter | `method`（gRPC 全方法名）、`key_id`、`result`（`denied`/`ok`/`error`） | Server API RPC 按调用方身份归因计数：`denied` 为认证层拒绝（未进 handler），`ok`/`error` 为 handler 结果（internal/serverapi/auth.go） |
 | `messageloop_survey_client_total` | counter | `result`（`ok` 或顶层错误码，如 `SURVEY_DISABLED`/`PERMISSION_DENIED`/`NAMESPACE_MISMATCH`/`SURVEY_TOO_MANY_SUBSCRIBERS`/`RATE_LIMITED`） | 客户端发起的 Survey 按结果计数（internal/session/client.go） |
+| `messageloop_redirects_sent_total` | counter | `reason`（`drain`/`server_busy`/`wrong_cell`） | Redirect 信封按原因的发送数（internal/wire/redirect.go）：`drain` 为排空的逐会话 DRAIN（S1M-15，`DrainSessions` 批量累加）、`wrong_cell` 为跨 Cell 连接/resume 拒绝（S1M-19）；`server_busy` 为准入/恢复槽位拒绝的标签值——**当前没有计数点**（该拒绝发生在会话边界之前的传输层，见 §6.1 告警行以 3515 断连的客户端观测为准）。滚动排空只增 `drain`，从不触碰断连码 3503 |
+| `messageloop_auth_cache_hits_total` / `messageloop_auth_cache_misses_total` | counter | 无 | `$authenticate` 可选结果缓存（`proxy[].auth_cache_ttl`，默认关）的命中 / 未命中数（S1M-15，internal/proxy/auth_cache.go）。未命中包含后端拒绝与错误——只缓存成功；命中率上升说明连接风暴正被缓存吸收 |
 | `messageloop_presence_publish_failures_total` | counter | 无 | presence join/leave 伴生频道（`ch/__presence`）发布失败累计 |
 | `messageloop_presence_failures_total` | counter | `op`（`deliver`/`store`/`companion`/`emit`/`gen`） | presence 按操作分类的失败次数：`deliver` 事件投递失败、`store` presence 存储读写失败、`companion` 伴生发布失败、`emit` LiveBus occupancy 事件发布失败、`gen` occupancy generation 签发失败 |
 | `messageloop_occupancy_gen_discard_total` | counter | 无 | 迟到 occupancy 事件丢弃次数：该 (channel, session) 已应用过同等或更新的 generation |
@@ -144,6 +149,26 @@ curl -s http://127.0.0.1:8080/metrics | grep '^messageloop_'
 | `messageloop_proxy_service_no_instance_total` | counter | `service` | 因服务无健康实例而被拒的请求数（客户端可见 `PROXY_ERROR`）；伴随一条 WARN 日志。持续增长且 gauge 为 0 即后端全灭 |
 | `messageloop_proxy_service_key_fallback_total` | counter | `service` | `metadata:<name>` 路由 key 取不到（缺失或空串）而回退到 channel 的 RPC 次数（仅键策略）；持续增长通常意味着上游没有写入该 metadata 字段 |
 | `messageloop_proxy_service_membership_events_total` | counter | `service`、`event`（`join`/`leave`） | 连接池边界的实例进出事件：`join` = 首次向该实例建连，`leave` = 实例离开快照后连接池剪除；每次事件伴随一条 Info 日志（实例 ID + endpoint） |
+
+### 3.7 攒批指标（broadcast 与 presence batching）
+
+两族攒批指标自 `73fac23`（S1M-22 验收期注册修复）起随其他 `messageloop_*` 指标一并注册、真实暴露在 `/metrics`（此前 broadcast 族自 d05917c 起构造但从未注册——观测时注意历史版本的缺口）。桶与标签以 internal/metrics/metrics.go 为权威：
+
+**broadcast 攒批**（`server.broadcast`，默认开；关闭的部署恒为 0）：
+
+| 指标名 | 类型 | 标签 | 含义 |
+| --- | --- | --- | --- |
+| `messageloop_broadcast_batch_messages` | histogram | `trigger`（`delay`=窗口到期 / `messages`=条数上限 / `explicit`=超大绕过排空 / `shutdown`=最终冲刷） | 每个攒批广播帧的 publication 条数；桶为计数刻度 `[1..128]` |
+| `messageloop_broadcast_batch_flush_seconds` | histogram | 无 | 一次攒批扇出的耗时（marshal 到最后一个写确认）；桶为默认桶 |
+| `messageloop_broadcast_batch_pending_bytes` | gauge | 无 | 全部频道攒批缓冲中持有的原始负载字节数。**持续钉在 `max_batch_bytes` 上限即反压已生效**：频道消息率超过本节点扇出容量 |
+| `messageloop_broadcast_batch_backpressure_total` | counter | 无 | 攒批 append 因频道缓冲满而阻塞投递 worker 的次数（有界缓冲反压契约在工作） |
+
+**presence 攒批**（`server.presence_batching`，默认关；关闭的部署恒为 0）：
+
+| 指标名 | 类型 | 标签 | 含义 |
+| --- | --- | --- | --- |
+| `messageloop_presence_batch_events_total` | counter | 无 | 进入攒批 accumulator 的 presence 事件总数（policy 或全局开关关闭的频道不计数，S1M-22） |
+| `messageloop_presence_batch_flush_seconds` | histogram | `trigger`（`window`=max_delay 到期 / `size`=max_events 上限 / `bytes`=max_batch_bytes 上限 / `shutdown`=Close 最终冲刷） | 一次攒批 presence 扇出的耗时（收件人快照到最后入队）；桶为默认桶 |
 
 ## 4. 日志
 
@@ -196,7 +221,7 @@ curl -s http://127.0.0.1:8080/metrics | grep '^messageloop_'
 | 3500 | `DisconnectInvalidToken` | `invalid token` | token 无效、`require_auth` 下未携带 token、命名空间无法解析或跨命名空间 resume | 是 | 修复/刷新 token 后重连；不要无限重试 |
 | 3501 | `DisconnectBadRequest` | `bad request` | 协议帧格式错误（如已鉴权再发 Connect） | 是 | 检查 SDK 版本与协议兼容性，属客户端 bug |
 | 3502 | `DisconnectStale` | `stale` | 会话 fencing 失效：集群租约被其他节点抢占、恢复/接管失败回滚、或写路径检出本附件已陈旧 | 是（集群接管/恢复） | 携带 `SessionId` 重连到任意节点 |
-| 3503 | `DisconnectForceNoReconnect` | `force disconnect` | 服务端要求不要重连（如关停排空） | 是 | 停止重连，等待外部恢复信号 |
+| 3503 | `DisconnectForceNoReconnect` | `force disconnect` | 保留定义。S1M-15 起内部排空路径不再使用该码（收窄为 3516），源码中当前没有固定触发点；Server API `Disconnect` RPC 按调用方指定的 code 下发，是它唯一可能的到达面 | 否（保留定义） | 收到即停止重连 |
 | 3504 | `DisconnectConnectionLimit` | `connection limit` | 超过每用户连接数上限（`limits.max_connections_per_user`） | 是 | 先断开该用户的旧连接；检查客户端是否泄漏连接 |
 | 3505 | `DisconnectChannelLimit` | `channel limit` | 超过每客户端订阅数上限（`limits.max_subscriptions_per_client`） | 是 | 收敛订阅数；检查订阅清理逻辑 |
 | 3506 | `DisconnectInappropriateProtocol` | `inappropriate protocol` | 传输无法承载的数据 | 否（保留定义） | 频道数据格式与客户端编码不匹配，属集成错误 |
@@ -207,12 +232,14 @@ curl -s http://127.0.0.1:8080/metrics | grep '^messageloop_'
 | 3512 | `DisconnectSlowConsumer` | `slow consumer` | 客户端消费速度跟不上，写失败或写队列满触发 | 是 | 加快消费；客户端能力与频道吞吐不匹配 |
 | 3513 | `DisconnectInternal` | `internal error` | connect 路径内部错误（如集群状态同步失败），连接被强制关闭 | 是 | 不要在同一连接上重试；检查服务端日志与集群/Redis 状态后重新连接 |
 | 3514 | `DisconnectUnsupportedVersion` | `unsupported version` | Connect 携带的协议版本低于服务端版本门（internal/wire/version.go） | 是 | 升级 SDK 到与服务端兼容的版本 |
+| 3515 | `DisconnectServerBusy` | `server busy` | 准入控制拒绝（S1M-14）：连接总数 / pending 上限 / 新连接令牌桶超限，或恢复槽位（`cluster.max_concurrent_resumes`）耗尽。断连前先发 `Redirect{SERVER_BUSY, retry_after_ms}`（1–5s 均匀随机；接管快失败按旧 owner 租约剩余时间取值） | 是 | 等待 `retry_after_ms` 后重连（自动重连开启的 SDK 自动遵循） |
+| 3516 | `DisconnectServerDraining` | `server draining` | 节点排空（S1M-15：断连前先发 `Redirect{DRAIN, retry_after_ms ∈ [0, drain_window)}`）或命名空间/回带 cell 归属其他 Cell（S1M-19：先发 `Redirect{WRONG_CELL, endpoint}`，无 retry_after 指引） | 是 | 排空：等待 `retry_after_ms` 后重连任意节点；跨 Cell：立即改拨 Redirect 的 `endpoint`（scheme 需与本连接传输一致，裸 host:port 仅对 gRPC 客户端有效） |
 
 说明：
 
 - 3510 在代码中未定义；
-- 收到 35xx 终态码时，除 3503 外均可在修正根因后重连；重连策略与错误展示的协议细节见 [../protocol.md](../protocol.md) 的 Error Codes 与 Disconnect Codes 章节；
-- 服务端只有 3511 一个按码断连指标：`messageloop_heartbeat_idle_disconnects_total`（§3.5）。其余码的断连统计需要从客户端侧聚合断连事件（SDK 在收到断开通知时可上报，见[《Go SDK 指南》](07-sdk-go.md)、[《TypeScript SDK 指南》](08-sdk-ts.md)）。
+- 收到 35xx 终态码时，除 3503/3514 外均可在修正根因后重连；3515/3516 的断连帧前有 Redirect 指引（`retry_after_ms` / `endpoint`），重连策略与错误展示的协议细节见 [../protocol.md](../protocol.md) 的 Redirect 与 Disconnect Codes 章节；
+- 服务端只有 3511 一个按码断连指标：`messageloop_heartbeat_idle_disconnects_total`（§3.5）——核查后现况仍真：S1M-14/15/19 新增的拒绝面不产生按码断连计数，`messageloop_redirects_sent_total{reason}` 计的是 Redirect 信封而非断连（且 `server_busy` 标签值当前没有计数点，见 §3.5）。其余码的断连统计需要从客户端侧聚合断连事件（SDK 在收到断开通知时可上报，见[《Go SDK 指南》](07-sdk-go.md)、[《TypeScript SDK 指南》](08-sdk-ts.md)）。
 
 ## 6. 监控建议
 
@@ -229,6 +256,8 @@ curl -s http://127.0.0.1:8080/metrics | grep '^messageloop_'
 | 节点租约续期失败 | `messageloop_cluster_node_lease_renew_failures_total` | 速率 > 0 即排查该节点到 Redis 的网络；持续失败意味着节点即将从集群视图消失 |
 | 投影修复失败 | `messageloop_cluster_projection_repair_failures_total` | 速率 > 0 即告警：查询投影与真实状态不一致的风险 |
 | 心跳超时断连 | `messageloop_heartbeat_idle_disconnects_total`（§3.5） | 速率 > 0 即排查：客户端未按时 Ping，或服务端 ping 未应答（配合 `ping_interval`/`ping_timeout` 配置）；辅以日志与客户端侧 3511 断连码计数 |
+| 准入饱和 | `messageloop_connections_total` 贴近 `server.limits.max_connections`；客户端侧 3515 断连码速率 | 连接总数持续贴上限或 3515 速率抬头即告警：容量不足或连接风暴（服务端当前无按码计数——3515 由客户端聚合，`redirects_sent_total{server_busy}` 亦无计数点，见 §3.5）；配合 `connect rejected: server busy` Warn 日志定位触发的准入键 |
+| 攒批反压 | `messageloop_broadcast_batch_backpressure_total` 持续增长（配合 `messageloop_broadcast_batch_pending_bytes` 钉在 `max_batch_bytes` 上限） | 反压计数持续增长说明频道消息率超过节点扇出容量——优先扩节点而非调参（README「Broadcast Batching」节的解读同样适用）；偶发短促增长属于正常抖动 |
 
 ### 6.2 生产注意事项
 

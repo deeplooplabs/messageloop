@@ -96,6 +96,8 @@ Envelope types:
 | `gap_notice` | GapNotice | Catch-up gap notification (`channel`, `position`, `gap_reason`); `gap_reason` is `GAP_REASON_MIDDLE` or `GAP_REASON_REPLAY_TRUNCATED`; `position` is the last known safe position (offset omitted when unknown); at most one per channel per catch-up |
 | `presence` | PresenceSnapshot | Presence snapshot answering a `presence_query` (exact, non-ephemeral channels) |
 | `presence_event` | PresenceEvent | Presence join/leave event on an exact channel (`action` is `join` or `leave`, carries the occupancy generation `gen`) |
+| `redirect` | Redirect | Connection migration guidance, sent **before** the disconnect code 3515/3516 (`reason` is `DRAIN` = 1, `WRONG_CELL` = 2, or `SERVER_BUSY` = 3; `endpoint` = suggested reconnect address for `WRONG_CELL`, empty for `DRAIN`/`SERVER_BUSY`; `retry_after_ms` = wait before redialing). See [Redirect](#redirect-connection-migration) |
+| `presence_batch` | PresenceBatch | Batched presence join/leave events for one channel (`events`, in occupancy-gen order) — semantically equivalent to the individual `presence_event` frames; see [Presence](#presence) |
 
 ## Connection Lifecycle
 
@@ -137,7 +139,17 @@ Fields:
 | `token` | No | Authentication token (passed to proxy if configured) |
 | `subscriptions` | No | Channels to subscribe immediately on connect |
 | `session_id` | No | Previous session ID to attempt resumption |
+| `cell_id` | No | Cell echo for resumption: the resumed session's `Connected.cell_id`. Fresh connections leave it empty; a non-empty echo naming a foreign cell gets `Redirect{WRONG_CELL}` + disconnect 3516 (see [Redirect](#redirect-connection-migration)) |
 | `version` | Yes | Client protocol version; see the version gate below |
+
+Two connect-time rejections ride the same Redirect discipline: an admission
+reject (connection/pending/rate ceilings) is answered with
+`Redirect{SERVER_BUSY, retry_after_ms}` (uniform random 1–5 s) followed by
+disconnect **3515**; a connect whose namespace belongs to another cell gets
+`Redirect{WRONG_CELL, endpoint}` followed by disconnect **3516**. The
+`Connected` response carries `cell_id` — the identity of the cell now
+serving the session (defaults to `"default"`); clients resuming must echo
+it back in `Connect.cell_id`.
 
 ### Version Gate
 
@@ -180,6 +192,34 @@ An offset of 0 — or an absent cursor — never means "from the start".
 During session resume the server trusts its own recorded per-channel
 offset; a channel without one is skipped (`RECOVER_SKIPPED`) and history
 is never replayed from scratch.
+
+**Cross-cell resumes**: if the echoed `Connect.cell_id` names a foreign cell
+known to the server's `cluster.cells` table, the resume never reaches the
+hub — the server answers `Redirect{WRONG_CELL, endpoint}` (the owning
+cell's address for this connection's transport) and closes with disconnect
+**3516**; the client dials that endpoint immediately (no `retry_after`
+guidance). An empty echo, the server's own cell id, or an id the table does
+not list resumes normally on this server.
+
+### Redirect (Connection Migration)
+
+`Redirect` is a top-level outbound envelope sent **immediately before** the
+coded disconnect, in a fixed frame order (Redirect first, then the
+disconnect, then the transport close):
+
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `reason` | `DRAIN` (1) | The node is draining for shutdown; reconnect to any node after `retry_after_ms` |
+| `reason` | `WRONG_CELL` (2) | The namespace (connect) or the echoed `cell_id` (resume) belongs to another cell; dial `endpoint` (this connection's transport) immediately — no `retry_after` guidance. An empty `endpoint` means "wrong place, retry your own entry point" |
+| `reason` | `SERVER_BUSY` (3) | Admission control rejected the connect; retry after `retry_after_ms` (uniform random 1–5 s) |
+
+`retry_after_ms` is honored only by clients with automatic reconnection
+(the Go SDK's `AutoReconnect` defaults to `false`, TypeScript's to `true`);
+endpoint dialing additionally requires the client's redirect-following
+option (`allowRedirect`/`AllowRedirect`, both SDKs default `true`) and a
+scheme-compatible address — see the endpoint scheme notes in the
+[deployment guide](deployment.md#multi-node-cluster). Disconnect codes
+3515 (admission) and 3516 (drain / wrong cell) both mean "may reconnect".
 
 ## Pub/Sub
 
@@ -544,7 +584,7 @@ When the server closes a connection, it sends a disconnect with a numeric code. 
 | 3500 | InvalidToken | Yes | Invalid token, or missing token when `require_auth` is enabled |
 | 3501 | BadRequest | Yes | Malformed protocol frame (e.g. second Connect on an authenticated connection) |
 | 3502 | Stale | Yes | Cluster session resume failed (remote session lease CAS claim failed, or resume/takeover rollback) |
-| 3503 | ForceNoReconnect | No | Server requires the client not to reconnect (e.g. shutdown drain) |
+| 3503 | ForceNoReconnect | No | Reserved definition: stop reconnecting if received. The internal shutdown drain uses 3516 since S1M-15 — 3503 has no fixed server-side trigger point (the Server API `Disconnect` RPC forwards a caller-specified code, which is the only surface that could still deliver it) |
 | 3504 | ConnectionLimit | Yes | Per-user connection limit exceeded |
 | 3505 | ChannelLimit | Yes | Per-client subscription limit exceeded |
 | 3506 | InappropriateProtocol | Yes | Transport cannot carry the data (e.g. binary data to a JSON client). Reserved definition; no current trigger point |
@@ -556,7 +596,7 @@ When the server closes a connection, it sends a disconnect with a numeric code. 
 | 3513 | Internal | Yes | Connect path internal error (e.g. cluster state sync failed), connection forced closed (`disconnectOnConnectError`, `client.go`) |
 | 3514 | UnsupportedVersion | No | Connect `version` generation not supported by this server (only generation 2 is accepted); upgrade the SDK before reconnecting |
 | 3515 | ServerBusy | Yes | Admission control rejected the connect; follow the Redirect retry_after_ms |
-| 3516 | ServerDraining | Yes | Server draining for shutdown or wrong cell; follow retry_after_ms |
+| 3516 | ServerDraining | Yes | Server draining for shutdown (follow the preceding Redirect's `retry_after_ms`) or wrong cell (dial the Redirect's `endpoint`) |
 
 ## Channel Naming
 
@@ -581,7 +621,8 @@ Presence is tracked per subscribed channel. A subscription is tracked only when 
 - Wildcard patterns, ephemeral subscriptions and `presence=false` channels produce no store entry, no snapshot entry and no events.
 - Presence failures never disconnect the client and never revoke a subscription.
 - By default no companion channel is written. With `legacy_presence_channel: true` (exact channels only), join/leave is additionally published transiently on `<channel>/__presence` in the legacy JSON format.
-- Phase 1 delivers presence events locally only (no cross-node emit). With `server.presence.cluster_emit: true` (default `false`; enable only after every node runs PR-04a+) join/leave events are published through the broker on the exact channel and rewritten by every node, so members on other nodes receive them too; the joiner/leaver still never receives its own event.
+- Occupancy events always cross nodes over the live bus (exact channel + compiled interest — no extra configuration; the old `server.presence.cluster_emit` switch was removed, and writing it in YAML fails validation). The joiner/leaver still never receives its own event.
+- **Presence batching** (`server.presence_batching`, off by default; a channel policy `presence_batching` overrides per pattern): when enabled, the join/leave events a channel produces within the batching window are merged into a single `presence_batch` envelope (field `events`), ordered by occupancy generation inside the frame. This is transparent to applications: each event is converted and delivered exactly as its individual `presence_event` frame would be — SDK callbacks (e.g. `OnPresence`) fire once per event with identical semantics, per-event dedup and snapshot self-healing are unchanged. Oversize events, policy-disabled channels, and `GapNotice` frames are never batched; `presence: false` channels emit no events at all.
 
 Presence state is also served via the Server API `GetPresence` (backed by the presence store).
 
