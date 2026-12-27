@@ -142,19 +142,19 @@ func TestParseFlagsValidation(t *testing.T) {
 	assert.NoError(err)
 }
 
-// --- seq gaps (spec §2.5) ---
+// --- seq gaps (spec §2.5; S1M-21: keyed per (conn, channel)) ---
 
 func TestGapStatsAdjacentDifferences(t *testing.T) {
 	g := newGapStats()
 
 	// 1, 2, 3: contiguous, no gaps.
-	g.Observe("dev:loadgen.room.0", 1)
-	g.Observe("dev:loadgen.room.0", 2)
-	g.Observe("dev:loadgen.room.0", 3)
-	assert.Equal(t, gapReport{Total: 0, ChannelsAffected: 0, MaxSingleChannel: 0}, g.snapshot())
+	g.Observe(0, "dev:loadgen.room.0", 1)
+	g.Observe(0, "dev:loadgen.room.0", 2)
+	g.Observe(0, "dev:loadgen.room.0", 3)
+	assert.Equal(t, gapReport{}, g.snapshot())
 
 	// 7 after 3: one adjacent difference > 1 → one gap event.
-	g.Observe("dev:loadgen.room.0", 7)
+	g.Observe(0, "dev:loadgen.room.0", 7)
 	got := g.snapshot()
 	assert.Equal(t, uint64(1), got.Total)
 	assert.Equal(t, uint64(1), got.ChannelsAffected)
@@ -162,20 +162,69 @@ func TestGapStatsAdjacentDifferences(t *testing.T) {
 
 	// Backwards offsets (duplicates, replay re-delivery) never count as gaps
 	// and never move the high-water mark: the next 8 is contiguous from 7.
-	g.Observe("dev:loadgen.room.0", 5)
-	g.Observe("dev:loadgen.room.0", 8)
+	g.Observe(0, "dev:loadgen.room.0", 5)
+	g.Observe(0, "dev:loadgen.room.0", 8)
 	got = g.snapshot()
 	assert.Equal(t, uint64(1), got.Total)
 
 	// A second channel accumulates its own gaps; the aggregate counts
 	// channels affected and the worst single channel.
 	for i := 0; i < 4; i++ {
-		g.Observe("dev:loadgen.room.1", uint64(10+2*i)) // 10, 12, 14, 16: 3 gaps
+		g.Observe(0, "dev:loadgen.room.1", uint64(10+2*i)) // 10, 12, 14, 16: 3 gaps
 	}
 	got = g.snapshot()
 	assert.Equal(t, uint64(4), got.Total)
 	assert.Equal(t, uint64(2), got.ChannelsAffected)
 	assert.Equal(t, uint64(3), got.MaxSingleChannel)
+}
+
+func TestGapStatsPerConnectionViews(t *testing.T) {
+	g := newGapStats()
+
+	// Room members receive the same channel at their own pace: each
+	// receiver's own sequence is dense and per-connection ordered, so the
+	// interleaving of two observers must NOT count as gaps.
+	g.Observe(0, "dev:loadgen.room.0", 1)
+	g.Observe(1, "dev:loadgen.room.0", 1)
+	g.Observe(0, "dev:loadgen.room.0", 2)
+	g.Observe(0, "dev:loadgen.room.0", 3)
+	g.Observe(1, "dev:loadgen.room.0", 2)
+	g.Observe(1, "dev:loadgen.room.0", 3)
+	g.Observe(1, "dev:loadgen.room.0", 4)
+	g.Observe(0, "dev:loadgen.room.0", 4)
+	assert.Equal(t, gapReport{}, g.snapshot(),
+		"interleaved receivers at different paces produce no false gaps")
+
+	// A REAL hole on one receiver still reports: conn 1 skips 5 and 6.
+	g.Observe(1, "dev:loadgen.room.0", 7)
+	got := g.snapshot()
+	assert.Equal(t, uint64(1), got.Total)
+	assert.Equal(t, uint64(1), got.ChannelsAffected)
+	assert.Equal(t, uint64(1), got.MaxSingleChannel)
+}
+
+func TestGapStatsStreamOffsetDomain(t *testing.T) {
+	g := newGapStats()
+
+	// Redis-broker offsets are stream IDs (ms « 16 | seq): adjacent deltas
+	// are millions even on a healthy channel (calibration probe: ~2.1e8 per
+	// 5 msg/s hop). The first jump above the threshold classifies the
+	// channel as stream-offset; nothing after that counts as a gap.
+	const base = uint64(1885714037681946624)
+	g.Observe(0, "dev:loadgen.room.0", base)
+	g.Observe(0, "dev:loadgen.room.0", base+210763776)
+	g.Observe(0, "dev:loadgen.room.0", base+421527552)
+	got := g.snapshot()
+	assert.Equal(t, uint64(0), got.Total, "stream-ID jumps are the offset family, not holes")
+	assert.Equal(t, uint64(1), got.StreamOffsetChannels)
+
+	// A dense channel alongside keeps counting normally.
+	g.Observe(1, "dev:loadgen.room.1", 1)
+	g.Observe(1, "dev:loadgen.room.1", 5)
+	got = g.snapshot()
+	assert.Equal(t, uint64(1), got.Total)
+	assert.Equal(t, uint64(1), got.ChannelsAffected)
+	assert.Equal(t, uint64(1), got.StreamOffsetChannels)
 }
 
 // --- histogram buckets and percentiles (spec §2.5) ---
@@ -253,7 +302,7 @@ func TestHistogramEmpty(t *testing.T) {
 
 func TestReportJSONRoundTrip(t *testing.T) {
 	g := newGapStats()
-	g.Observe("dev:loadgen.room.0", 5)
+	g.Observe(0, "dev:loadgen.room.0", 5)
 
 	resume := newHistogram()
 	resume.Observe(40 * time.Millisecond)

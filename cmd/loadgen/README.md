@@ -1,12 +1,17 @@
 # loadgen
 
-MessageLoop load generator (S1M-07): a WebSocket / gRPC client fleet that
-soaks a server or cluster with connections, subscriptions, publications and
-churn, and reports what the million-connection design's acceptance criteria
-are read from — disconnect codes, reconnects, resume latency, end-to-end
-latency and per-channel sequence gaps. The scenario matrix itself is
-S1M-08/S1M-21 (design `docs/design/2026-12-26-million-connection-cluster.md`
-§7); this tool is the harness.
+MessageLoop load generator (S1M-07, extended by S1M-21): a WebSocket / gRPC
+client fleet that soaks a server or cluster with connections, subscriptions,
+publications and churn, and reports what the million-connection design's
+acceptance criteria are read from — disconnect codes, reconnects, resume
+latency, end-to-end latency and per-channel sequence gaps — plus the S1M-21
+assertion faces: presence-event counters, periodic `/metrics` scrapes of the
+server's admin endpoint, progressive checkpoint lines and event markers.
+The scenario matrix itself is design
+`docs/design/2026-12-26-million-connection-cluster.md` §7; the executable
+form is the S1M-21 campaign (`scripts/campaign.sh`, report
+`docs/testing/s1m-21-loadtest-report.md`, full-scale runbook
+`docs/testing/s1m-21-runbook.md`).
 
 ## Build and run
 
@@ -18,8 +23,8 @@ go run ./cmd/loadgen -help
 `loadgen` uses only the Go SDK's public surface (`sdks/go`, wired into the
 root module via a `replace` directive) — `Dial` / `DialGRPC`,
 `WithClientID` / `WithToken`, `WithAutoReconnect(true)` (full-jitter backoff
-defaults), `Publish`, `OnMessage` / `OnError` / `OnReconnecting` /
-`OnReconnected`, `SessionID`.
+defaults), `Publish`, `OnMessage` / `OnPresence` / `OnError` /
+`OnReconnecting` / `OnReconnected`, `SessionID`.
 
 ## Flags
 
@@ -37,7 +42,21 @@ defaults), `Publish`, `OnMessage` / `OnError` / `OnReconnecting` /
 | `-admin-token` | `""` | Server API bearer token (`server.api.auth_tokens`); empty works on APIs that allow anonymous calls. |
 | `-token` | `""` | Client auth token for `require_auth` deployments. |
 | `-namespace` | `dev` | Session namespace; every channel is `<namespace>:...` (namespaced channel grammar, `pkg/topics`). |
-| `-json` | `false` | Print a single-line JSON report (S1M-08 consumes it) instead of text. |
+| `-endpoints` | `""` | Comma-separated client endpoint list for cluster fleets: connection `i` dials `list[i mod n]` for its whole life (the SDK auto-reconnect dials its original address unless a Redirect steers it). Every entry must classify as the same transport as `-endpoint`; duplicates are refused. Empty = `-endpoint` only. |
+| `-metrics-addr` | `""` | Admin HTTP address (`server.http.addr`) scraped every 5 s (fixed constant: assertion rates are per this window) and embedded in the report as `server_metrics`. Bare `host:port` gets `http://` prepended. Empty disables scraping. |
+| `-metrics-token` | `""` | Admin HTTP bearer token (`server.http.auth_token`) sent as `Authorization: Bearer` with every scrape. |
+| `-checkpoint` | `0s` | Emit one self-contained progressive JSON snapshot line per interval on stdout (also accumulated into the report's `checkpoints` array): uptime, active/established counts, received/publish counters, disconnect-code map, resume/e2e percentile anchors, seq gaps, presence counters and the latest server-metrics readings. The 24 h long-run anti-loss floor and drift curve source. `0` disables. |
+| `-json` | `false` | Print a single-line JSON report (the campaign consumes it) instead of text. |
+
+### Event markers
+
+`SIGUSR1` appends a timeline marker — printed as one
+`{"loadgen_event":{...}}` JSON line (wall-clock `wall_unix_ms` + `uptime_ms`)
+and kept in the report's `events` array. The campaign script raises it
+around fault injections (node kill, Redis restart, drain trigger) so the
+report carries the fault anchors aligned with the campaign `.log`'s wall
+clock. There is deliberately no flag for this (spec §2a took the simplest
+form that keeps one clock).
 
 ## Channel model
 
@@ -67,6 +86,42 @@ with each slot's current `SessionID()`), not users: anonymous deployments
 (`require_auth` off — the smoke shape) never bind a user id, while session
 ids are addressable in both modes.
 
+## Presence observation
+
+Every presence event the fleet receives feeds the report's `presence`
+block: per-channel join/leave counters, `self_join_events` /
+`self_leave_events` (events whose session id equals the receiving
+connection's own — receiving one is a server defect: the actor is excluded
+from its own join/leave fan-out), unknown-action events and the per-channel
+`join_leave_delta` (joins − leaves; non-zero deltas on a fleet that fully
+joined and left are the client-visible face of orphaned presence). The
+callback is always wired and costs nothing on runs whose channels carry no
+presence (the server only emits events for `presence: true` channels).
+
+Not client-assertable from loadgen: in-frame **gen monotonicity**. The wire
+`PresenceEvent` carries `OccupancyGen`, but the SDK's public
+`messageloopgo.PresenceEvent` type does not expose it (`sdks/go` is
+read-only for S1M-21) — callback delivery order still inherits the in-frame
+order, and the frame rate itself is asserted server-side via
+`messageloop_presence_batch_flush_seconds_count` deltas. Registered as a
+deviation in the campaign report.
+
+## Server-metrics face
+
+With `-metrics-addr`, every 5 s scrape folds the admin endpoint's
+Prometheus text (parsed by a minimal in-repo reader — no new dependency)
+into the role table at the top of `metrics.go`; that table is the only
+place server metric names appear. Report roles (level + counter delta/rate
++ worst-interval rate): `connections_ws` / `connections_grpc`,
+`subscriptions`, `messages_published` / `messages_delivered` /
+`delivery_failures`, `presence_batch_frames` / `presence_batch_events` /
+`presence_failures`, `broadcast_batch_frames`, `recovery_attempts` /
+`recovery_truncated` / `recovery_gaps` / `recovery_publications`,
+`live_gap_notices`, `redirects_sent` (the drain gate's reading),
+`orphan_sessions`, `dual_activation_observations`,
+`heartbeat_idle_disconnects`, `server_api_auth_requests`,
+`auth_cache_misses`.
+
 ## Observations
 
 - **Disconnect codes**: `OnError` → `errors.As` `*messageloopgo.DisconnectError`
@@ -82,10 +137,22 @@ ids are addressable in both modes.
   not filtered: anonymous deployments have none (sessions are not
   resumable), and in authenticated churn runs they appear as outlier
   buckets. The gap tracker tolerates backwards offsets by design.
-- **Seq gaps**: per-channel adjacent differences of
+- **Seq gaps**: per-(connection, channel) adjacent differences of
   `Message.Metadata["offset"]` greater than 1, each counted as one gap
-  event; the report aggregates total events, channels affected, and the
-  worst single channel.
+  event; the report aggregates total events, channels affected, the worst
+  single channel, and `stream_offset_channels`. The offset family is
+  auto-classified per channel: the memory broker assigns dense per-channel
+  seqs (1,2,3,… — gap logic applies), while the redis broker's wire offset
+  is the redis **stream ID** (ms-timestamp « 16 | seq — monotonic,
+  non-dense BY DESIGN). A jump above 2^24 classifies the channel as
+  stream-offset; its jumps stop counting (reported separately). Without
+  this classification a redis run counts nearly every delivery as a "gap"
+  (the 1k calibration measured 5874 "gaps" while the server counted zero
+  drops — client received == server delivered, exactly; the probe measured
+  ~2.1e8 adjacent deltas on a 5 msg/s channel). The redis-run continuity
+  face is the equality of client `received_total` with the server's
+  `messageloop_messages_delivered_total` delta plus zero
+  `messageloop_live_gap_notice_total` / `messageloop_delivery_failures_total`.
 - **Histograms**: log buckets from 10µs to 30s, each bucket 1.5× the
   previous; p50/p90/p99/p99.9 interpolate linearly inside the target bucket
   (bucket-accurate, dependency-free).
@@ -94,8 +161,42 @@ ids are addressable in both modes.
   Report fields: `uptime_ms`, `conns_established` / `conns_active` /
   `conns_failed`, `disconnect_codes` (+ terminal/resumable sums),
   `reconnect_attempts` / `reconnects`, `resume_latency`, `e2e_latency`,
-  `seq_gaps`, `publishes_total`, `subscriptions_total`, plus the effective
-  configuration block.
+  `seq_gaps`, `publishes_total` / `received_total`, `presence`,
+  `server_metrics`, `checkpoints`, `events`, `subscriptions_total`, plus
+  the effective configuration block (including the `-endpoints` list).
+- **Bounded-state note (long-run leak review)**: every accumulating
+  structure in the report is bounded — per-channel gap/presence maps by the
+  room count R = ceil(conns/room_size), disconnect-code counters by the
+  fixed code domain, histogram buckets by the fixed log scale, checkpoints
+  by duration ÷ interval (24 h at 5 s ≈ 17k lines ≈ a few MB), metrics
+  tracker by two snapshots + one float per role. Nothing scales with
+  received events.
+
+## Scenario matrix (S1M-21 §7, flag combinations)
+
+Scenarios are flag combinations — there is no `-scenario` preset key. The
+local campaign (`scripts/campaign.sh`) drives these exact shapes at the
+machine's calibrated scale and writes the evidence into
+`docs/testing/s1m-21-loadtest-report.md`; the full-scale (350k / 1M) forms
+live in `docs/testing/s1m-21-runbook.md` with the same flags at deployment
+scale. `<N>` = calibrated per-run connection cap (see the report's
+calibration table; memory budget: N × (server RSS/conn + client RSS/conn)
++ Redis ≤ the campaign's 4 GiB ceiling — measure with `free -h` before
+each run).
+
+| §7 scenario | Local flag shape (replayable) | Server config |
+| --- | --- | --- |
+| 稳态 steady | `-conns <N> -room-size 100 -pub-rate 50 -duration 600 -checkpoint 5s -metrics-addr ...` | single node, redis broker (calibration reuses the 1k vs N points) |
+| 节点 kill | `-endpoints proxyA,proxyB -conns 2×<N/2> -ramp 200 -room-size 50 -duration ...` + script kills node A mid-run (`SIGUSR1` anchors) | 2-node cluster, socat front ports as LB stand-in |
+| Redis 故障转移 | steady shape + `docker restart` of the campaign Redis container mid-run | 2-node cluster, campaign Redis on port 6390 |
+| 滚动发布 | steady shape + `SIGTERM` (drain) to one node mid-run; assert zero 3503 + drain within `drain_window` via `redirects_sent{reason="drain"}` | 2-node cluster |
+| 万人房 presence=off（千人等比） | `-conns 1000 -room-size 1000 -ramp 167 -pub-rate 200 -duration 120` | single node, `authorizer.default.presence: false` |
+| 万人房 presence=on + presence_batching（千人等比） | same shape; assert `presence_batch_frames` rate ≤ local subscribers × 10/s, self-join 0, join-leave delta 0 | single node, presence on + `presence_batching` block |
+| 万人房节点死亡（千人等比） | `-endpoints proxyA,proxyB -room-size 1000 -conns 1000`; kill the node holding room members | 2-node cluster |
+
+WS + gRPC both participate (the matrix above runs WS; the gRPC transport
+repeats the steady + kill shapes with a bare `host:port` endpoint).
+QUIC/KCP stay out per design §7.
 
 ## Whole-machine smoke
 

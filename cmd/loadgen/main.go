@@ -64,26 +64,36 @@ const (
 	// above 1000/s publish perTick messages per tick instead of ticking
 	// faster than timers reliably fire.
 	publishTickInterval = time.Millisecond
+	// metricsScrapeInterval is the fixed period of the -metrics-addr admin
+	// scrape (spec §2a: the scrape face keeps the flag count at the address
+	// only; the interval is a documented constant because every §7 assertion
+	// rate is derived per interval and must be identical across scenarios).
+	metricsScrapeInterval = 5 * time.Second
 	// metadata keys the SDK stamps on received messages (message.go).
 	offsetMetadataKey  = "offset"
 	channelMetadataKey = "channel"
 )
 
-// config is the parsed -flag set (spec s1m-07 §2.2).
+// config is the parsed -flag set (spec s1m-07 §2.2 plus the S1M-21 keys).
 type config struct {
-	endpoint   string
-	conns      int
-	ramp       float64 // connections per second; 0 = connect everything at once
-	subPerConn int
-	pubRate    float64 // total publications per second; 0 = pure connection soak
-	roomSize   int
-	churn      float64 // percent of live connections kicked per minute
-	duration   time.Duration
-	adminAddr  string
-	adminToken string
-	token      string
-	namespace  string
-	jsonOut    bool
+	endpoint        string
+	endpointList    []string
+	conns           int
+	ramp            float64 // connections per second; 0 = connect everything at once
+	subPerConn      int
+	pubRate         float64 // total publications per second; 0 = pure connection soak
+	roomSize        int
+	churn           float64 // percent of live connections kicked per minute
+	duration        time.Duration
+	adminAddr       string
+	adminToken      string
+	token           string
+	namespace       string
+	endpointListRaw string
+	metricsAddr     string
+	metricsToken    string
+	checkpoint      time.Duration
+	jsonOut         bool
 }
 
 // transportKind classifies the endpoint exactly like the SDK's addrScheme:
@@ -126,6 +136,10 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&cfg.adminToken, "admin-token", "", "Server API bearer token (server.api.auth_tokens)")
 	fs.StringVar(&cfg.token, "token", "", "client auth token (require_auth deployments)")
 	fs.StringVar(&cfg.namespace, "namespace", "dev", "session namespace: channels are <namespace>:loadgen.room.<r>")
+	fs.StringVar(&cfg.endpointListRaw, "endpoints", "", "comma-separated client endpoint list; connection i dials list[i mod n] (cluster fleets). Every entry must classify as the same transport. Empty = -endpoint only")
+	fs.StringVar(&cfg.metricsAddr, "metrics-addr", "", "admin HTTP address (server.http.addr) scraped every 5s for the server-side assertion readings; empty disables scraping")
+	fs.StringVar(&cfg.metricsToken, "metrics-token", "", "admin HTTP bearer token (server.http.auth_token)")
+	fs.DurationVar(&cfg.checkpoint, "checkpoint", 0, "emit one progressive JSON snapshot line every interval (long-run anti-loss floor); 0 disables")
 	fs.BoolVar(&cfg.jsonOut, "json", false, "print a single-line JSON report instead of human-readable text")
 
 	if err := fs.Parse(args); err != nil {
@@ -161,7 +175,55 @@ func parseFlags(args []string) (config, error) {
 	if transportKind(cfg.endpoint) == "" {
 		return cfg, fmt.Errorf("-endpoint %q is not classifiable as ws or gRPC (bare host:port means gRPC)", cfg.endpoint)
 	}
+	if strings.TrimSpace(cfg.endpointListRaw) != "" {
+		// A -endpoints list without an explicit -endpoint must not keep the
+		// default endpoint as the validation primary (S2g's first attempt was
+		// refused as "mixed transports" for exactly this reason) — the list's
+		// first entry IS the primary.
+		first := strings.Split(cfg.endpointListRaw, ",")[0]
+		cfg.endpoint = strings.TrimSpace(first)
+	}
+	var epErr error
+	cfg.endpointList, epErr = parseEndpointList(cfg.endpoint, cfg.endpointListRaw)
+	if epErr != nil {
+		return cfg, epErr
+	}
+	if cfg.checkpoint < 0 {
+		return cfg, fmt.Errorf("-checkpoint must be >= 0")
+	}
 	return cfg, nil
+}
+
+// parseEndpointList splits the -endpoints value and validates the transport
+// homogeneity: a mixed ws/gRPC list would silently split the fleet across
+// incompatible transports. Empty or absent yields the single -endpoint form.
+func parseEndpointList(primary, raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return []string{primary}, nil
+	}
+	parts := strings.Split(raw, ",")
+	list := make([]string, 0, len(parts))
+	seen := make(map[string]bool, len(parts))
+	kind := transportKind(primary)
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return nil, fmt.Errorf("-endpoints contains an empty entry")
+		}
+		k := transportKind(p)
+		if k == "" {
+			return nil, fmt.Errorf("-endpoints entry %q is not classifiable as ws or gRPC", p)
+		}
+		if k != kind {
+			return nil, fmt.Errorf("-endpoints mixes transports: %q is %s but -endpoint is %s", p, k, kind)
+		}
+		if seen[p] {
+			return nil, fmt.Errorf("-endpoints contains duplicate entry %q", p)
+		}
+		seen[p] = true
+		list = append(list, p)
+	}
+	return list, nil
 }
 
 func main() {
@@ -197,42 +259,93 @@ type pubPayload struct {
 	SentAtUnixNano int64  `json:"sent_at_unix_nano"`
 }
 
-// gapReport is the aggregate seq-gap view (spec §2.5): per-channel adjacent
-// offset differences > 1 counted as one gap each, aggregated into the total
-// event count, the number of channels affected and the worst single channel.
+// gapReport is the aggregate seq-gap view (spec §2.5): per-(conn, channel)
+// adjacent offset differences > 1 counted as one gap each, aggregated into
+// the total event count, the number of channels affected and the worst
+// single channel. Channels whose offset family turned out to be redis
+// stream IDs (monotonic, non-dense — see streamOffsetThreshold) are excluded
+// from the gap counts and reported under StreamOffsetChannels instead.
 type gapReport struct {
-	Total            uint64 `json:"total"`
-	ChannelsAffected uint64 `json:"channels_affected"`
-	MaxSingleChannel uint64 `json:"max_single_channel"`
+	Total                uint64 `json:"total"`
+	ChannelsAffected     uint64 `json:"channels_affected"`
+	MaxSingleChannel     uint64 `json:"max_single_channel"`
+	StreamOffsetChannels uint64 `json:"stream_offset_channels"`
 }
 
-// gapStats tracks the last offset seen per channel. A single mutex is fine:
-// the tracker is touched once per received message and its critical sections
-// are map reads/writes only.
+// gapKey is the observation identity of the gap tracker: ONE receiving
+// connection on ONE channel. Per-receiver keying localizes a real hole to
+// the receivers it hit (the wire guarantees per-connection ordering, so a
+// dense channel cannot produce a false gap by interleaving alone).
+type gapKey struct {
+	conn    int
+	channel string
+}
+
+// streamOffsetThreshold classifies a channel's offset domain. The two
+// brokers expose different offset families on the wire: the memory broker
+// assigns dense per-channel seqs (1,2,3,… — adjacent-difference gap logic
+// applies), while the redis broker's offset is the redis STREAM ID
+// (ms-timestamp « 16 | seq — monotonic and non-dense BY DESIGN; the
+// calibration probe measured adjacent deltas of ~2.1e8 on a 5 msg/s
+// channel). The S1M-07 tracker assumed the dense family, so a redis run
+// counted nearly every delivery as a "gap" (5874 on the 1k stage while the
+// server counted zero drops: client received == server delivered, exactly).
+// A delta above the threshold marks the channel stream-offset and its gaps
+// stop counting (reported separately) — redis-stream IDs are ≥ 2^44 by
+// construction, dense seqs stay far below any realistic campaign.
+const streamOffsetThreshold = 1 << 24
+
+// gapStats tracks the last offset seen per (connection, channel). A single
+// mutex is fine: the tracker is touched once per received message and its
+// critical sections are map reads/writes only. Bounded by the fleet's
+// subscription set (conns × sub-per-conn entries) plus one bool per channel.
 type gapStats struct {
-	mu         sync.Mutex
-	last       map[string]uint64
-	perChannel map[string]uint64
-	total      uint64
+	mu             sync.Mutex
+	last           map[gapKey]uint64
+	perKey         map[gapKey]uint64
+	perChannel     map[string]uint64
+	streamDomain   map[string]bool
+	channelsHit    uint64
+	streamChannels uint64
+	total          uint64
 }
 
 func newGapStats() *gapStats {
-	return &gapStats{last: make(map[string]uint64), perChannel: make(map[string]uint64)}
+	return &gapStats{
+		last:         make(map[gapKey]uint64),
+		perKey:       make(map[gapKey]uint64),
+		perChannel:   make(map[string]uint64),
+		streamDomain: make(map[string]bool),
+	}
 }
 
-// Observe folds one offset into the per-channel gap accounting. Offsets that
-// move backwards (replays, duplicates) never count as gaps and never move
-// the high-water mark.
-func (g *gapStats) Observe(channel string, offset uint64) {
+// Observe folds one offset into the per-(conn, channel) gap accounting.
+// Offsets that move backwards (replays, duplicates) never count as gaps and
+// never move the high-water mark. Channels whose offsets belong to the
+// stream-ID family are high-water tracked only (their gaps are not
+// countable — see streamOffsetThreshold).
+func (g *gapStats) Observe(conn int, channel string, offset uint64) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	last, seen := g.last[channel]
+	k := gapKey{conn: conn, channel: channel}
+	last, seen := g.last[k]
 	if seen && offset > last+1 {
-		g.total++
-		g.perChannel[channel]++
+		if g.streamDomain[channel] {
+			// Stream-ID domain: a jump is the offset family, not a hole.
+		} else if offset-last > streamOffsetThreshold {
+			g.streamDomain[channel] = true
+			g.streamChannels++
+		} else {
+			g.total++
+			g.perKey[k]++
+			if g.perChannel[channel] == 0 {
+				g.channelsHit++
+			}
+			g.perChannel[channel]++
+		}
 	}
 	if !seen || offset > last {
-		g.last[channel] = offset
+		g.last[k] = offset
 	}
 }
 
@@ -240,12 +353,17 @@ func (g *gapStats) snapshot() gapReport {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	maxSingle := uint64(0)
-	for _, n := range g.perChannel {
+	for _, n := range g.perKey {
 		if n > maxSingle {
 			maxSingle = n
 		}
 	}
-	return gapReport{Total: g.total, ChannelsAffected: uint64(len(g.perChannel)), MaxSingleChannel: maxSingle}
+	return gapReport{
+		Total:                g.total,
+		ChannelsAffected:     g.channelsHit,
+		MaxSingleChannel:     maxSingle,
+		StreamOffsetChannels: g.streamChannels,
+	}
 }
 
 // histogram is a lock-free log-bucket latency histogram (spec §2.5: no new
@@ -398,24 +516,40 @@ func (s histSnapshot) report() histogramReport {
 }
 
 // reportConfig records the effective configuration in the report so a
-// -json line is self-describing for S1M-08.
+// -json line is self-describing for the campaign.
 type reportConfig struct {
-	Endpoint   string  `json:"endpoint"`
-	Namespace  string  `json:"namespace"`
-	Conns      int     `json:"conns"`
-	Ramp       float64 `json:"ramp"`
-	SubPerConn int     `json:"sub_per_conn"`
-	PubRate    float64 `json:"pub_rate"`
-	RoomSize   int     `json:"room_size"`
-	Churn      float64 `json:"churn"`
-	DurationMs float64 `json:"duration_ms"`
-	TokenUsed  bool    `json:"token_used"`
-	AdminUsed  bool    `json:"admin_used"`
+	Endpoint     string   `json:"endpoint"`
+	Endpoints    []string `json:"endpoints,omitempty"`
+	Namespace    string   `json:"namespace"`
+	Conns        int      `json:"conns"`
+	Ramp         float64  `json:"ramp"`
+	SubPerConn   int      `json:"sub_per_conn"`
+	PubRate      float64  `json:"pub_rate"`
+	RoomSize     int      `json:"room_size"`
+	Churn        float64  `json:"churn"`
+	DurationMs   float64  `json:"duration_ms"`
+	TokenUsed    bool     `json:"token_used"`
+	AdminUsed    bool     `json:"admin_used"`
+	Metrics      bool     `json:"metrics_used"`
+	CheckpointMs float64  `json:"checkpoint_ms"`
+}
+
+// loadgenEvent is one externally-triggered timeline marker (SIGUSR1): the
+// campaign script raises it around node kills / Redis restarts / drain
+// triggers so the report carries the fault-injection anchors aligned with
+// the .log wall clock.
+type loadgenEvent struct {
+	Kind       string  `json:"kind"`
+	WallUnixMs int64   `json:"wall_unix_ms"`
+	UptimeMs   float64 `json:"uptime_ms"`
+	Label      string  `json:"label"`
 }
 
 // report carries every §2.5 observation: uptime, connection counts,
 // per-code disconnects, reconnects, the two latency histograms, the seq-gap
-// aggregate, and the publish/subscription totals.
+// aggregate, the publish/subscription totals, and the S1M-21 additions
+// (received counter, presence counters, server-metrics readings, checkpoint
+// series and event markers).
 type report struct {
 	Config              reportConfig      `json:"config"`
 	UptimeMs            float64           `json:"uptime_ms"`
@@ -427,6 +561,7 @@ type report struct {
 	SubscriptionsTotal  uint64            `json:"subscriptions_total"`
 	PublishesTotal      uint64            `json:"publishes_total"`
 	PublishErrors       uint64            `json:"publish_errors"`
+	ReceivedTotal       uint64            `json:"received_total"`
 	ChurnKicks          uint64            `json:"churn_kicks"`
 	ChurnErrors         uint64            `json:"churn_errors"`
 	ReconnectAttempts   uint64            `json:"reconnect_attempts"`
@@ -437,6 +572,10 @@ type report struct {
 	ResumeLatency       *histogramReport  `json:"resume_latency"`
 	E2ELatency          *histogramReport  `json:"e2e_latency"`
 	SeqGaps             gapReport         `json:"seq_gaps"`
+	Presence            presenceReport    `json:"presence"`
+	ServerMetrics       *metricsReport    `json:"server_metrics,omitempty"`
+	Checkpoints         []checkpointLine  `json:"checkpoints"`
+	Events              []loadgenEvent    `json:"events"`
 }
 
 // lgConn is one load-generator connection slot.
@@ -461,6 +600,7 @@ type runStats struct {
 	subscriptions     atomic.Uint64
 	publishes         atomic.Uint64
 	publishErrors     atomic.Uint64
+	received          atomic.Uint64
 	churnKicks        atomic.Uint64
 	churnErrors       atomic.Uint64
 	reconnectAttempts atomic.Uint64
@@ -469,16 +609,18 @@ type runStats struct {
 	e2e               *histogram
 	resume            *histogram
 	gaps              *gapStats
+	presence          *presenceStats
 	codeMu            sync.Mutex
 	codes             map[uint32]uint64
 }
 
 func newRunStats() *runStats {
 	return &runStats{
-		e2e:    newHistogram(),
-		resume: newHistogram(),
-		gaps:   newGapStats(),
-		codes:  make(map[uint32]uint64),
+		e2e:      newHistogram(),
+		resume:   newHistogram(),
+		gaps:     newGapStats(),
+		presence: newPresenceStats(),
+		codes:    make(map[uint32]uint64),
 	}
 }
 
@@ -488,11 +630,41 @@ func (s *runStats) recordDisconnect(dis *messageloopgo.DisconnectError) {
 	s.codeMu.Unlock()
 }
 
+// codesSnapshot copies the per-code counters (bounded by the disconnect-code
+// domain — a fixed family, per design §5.1).
+func (s *runStats) codesSnapshot() map[string]uint64 {
+	s.codeMu.Lock()
+	defer s.codeMu.Unlock()
+	out := make(map[string]uint64, len(s.codes))
+	for code, n := range s.codes {
+		out[strconv.FormatUint(uint64(code), 10)] = n
+	}
+	return out
+}
+
 type loadgen struct {
-	cfg   config
-	rooms int
-	conns []*lgConn
-	stats *runStats
+	cfg          config
+	rooms        int
+	conns        []*lgConn
+	stats        *runStats
+	start        time.Time
+	metrics      *metricsTracker
+	checkpointMu sync.Mutex
+	checkpoints  []checkpointLine
+	eventMu      sync.Mutex
+	events       []loadgenEvent
+}
+
+// endpointFor returns the endpoint connection i dials: connection i is bound
+// to list[i mod n] for the whole run (the SDK redials its original address on
+// every auto-reconnect; a Redirect may steer a single reconnect, after which
+// the binding stays the fleet's shape contract).
+func (g *loadgen) endpointFor(i int) string {
+	list := g.cfg.endpointList
+	if len(list) == 0 {
+		return g.cfg.endpoint
+	}
+	return list[i%len(list)]
 }
 
 // roomCount is R = ceil(conns / room_size) (spec §2.3).
@@ -575,6 +747,7 @@ func run(cfg config) (*report, error) {
 	for i := range g.conns {
 		g.conns[i] = &lgConn{idx: i}
 	}
+	g.start = time.Now()
 
 	runCtx, runCancel := context.WithCancel(context.Background())
 	defer runCancel()
@@ -593,7 +766,31 @@ func run(cfg config) (*report, error) {
 		churnAPI = api
 	}
 
-	start := time.Now()
+	if cfg.metricsAddr != "" {
+		g.metrics = newMetricsTracker(cfg.metricsAddr, cfg.metricsToken, metricsScrapeInterval)
+		metricsDone := make(chan struct{})
+		defer close(metricsDone)
+		go g.metrics.loop(metricsDone)
+	}
+
+	// SIGUSR1 is the event-marker channel: the campaign script raises it
+	// around fault injections (node kill, Redis restart, drain trigger) and
+	// the marker lands in the stdout stream (wall-clock aligned with the
+	// .log) and in the final report's event list.
+	annotateCh := make(chan os.Signal, 8)
+	signal.Notify(annotateCh, syscall.SIGUSR1)
+	defer func() { signal.Stop(annotateCh) }()
+	go func() {
+		for range annotateCh {
+			g.annotate("sigusr1")
+		}
+	}()
+
+	var checkpointDone chan struct{}
+	if cfg.checkpoint > 0 {
+		checkpointDone = make(chan struct{})
+		go g.checkpointLoop(sigCtx, checkpointDone)
+	}
 
 	rampDone := make(chan struct{})
 	go func() {
@@ -630,6 +827,9 @@ func run(cfg config) (*report, error) {
 	stopSignals()
 	<-rampDone
 	loops.Wait()
+	if checkpointDone != nil {
+		close(checkpointDone)
+	}
 	g.awaitReconnectQuiesce(reconnectQuiesceWindow)
 
 	// Count the still-connected slots before the teardown close: the report's
@@ -648,7 +848,57 @@ func run(cfg config) (*report, error) {
 		}
 	}
 
-	return g.buildReport(start, active), nil
+	return g.buildReport(active), nil
+}
+
+// checkpointLoop emits one checkpoint line every cfg.checkpoint until ctx is
+// cancelled or done closes. active is approximated with the established
+// counter minus terminal disconnects during the run; the precise per-slot
+// IsConnected poll is the shutdown-time face only (polling 50k slots every
+// interval would cost more than the checkpoint is worth — the established
+// count plus the disconnect-code counters give the drift picture).
+func (g *loadgen) checkpointLoop(ctx context.Context, done <-chan struct{}) {
+	ticker := time.NewTicker(g.cfg.checkpoint)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-done:
+			return
+		case <-ticker.C:
+			line := g.checkpointNow(g.stats.established.Load())
+			fmt.Println(renderCheckpointLine(line))
+			g.checkpointMu.Lock()
+			g.checkpoints = append(g.checkpoints, line)
+			g.checkpointMu.Unlock()
+		}
+	}
+}
+
+// annotate records one externally-triggered event marker: printed as a JSON
+// line on stdout (wall-clock aligned with the campaign .log) and kept for
+// the final report's event list.
+func (g *loadgen) annotate(label string) {
+	ev := loadgenEvent{
+		Kind:       "annotate",
+		WallUnixMs: time.Now().UnixMilli(),
+		UptimeMs:   ms(time.Since(g.start)),
+		Label:      label,
+	}
+	fmt.Println(renderEventLine(ev))
+	g.eventMu.Lock()
+	g.events = append(g.events, ev)
+	g.eventMu.Unlock()
+}
+
+// renderEventLine renders one event marker as a single-line JSON object.
+func renderEventLine(ev loadgenEvent) string {
+	data, err := json.Marshal(map[string]any{"loadgen_event": ev})
+	if err != nil {
+		return fmt.Sprintf(`{"loadgen_event":{"kind":%q,"label":%q}}`, ev.Kind, ev.Label)
+	}
+	return string(data)
 }
 
 // ramp connects the fleet. ramp <= 0 connects everything at once (bounded by
@@ -695,6 +945,7 @@ func (g *loadgen) ramp(ctx context.Context) {
 // scenarios expect).
 func (g *loadgen) connectConn(ctx context.Context, i int) {
 	conn := g.conns[i]
+	endpoint := g.endpointFor(i)
 
 	opts := []messageloopgo.Option{
 		messageloopgo.WithClientID(fmt.Sprintf("loadgen-conn-%d-%d", i, 1)),
@@ -706,10 +957,10 @@ func (g *loadgen) connectConn(ctx context.Context, i int) {
 
 	var cl messageloopgo.Client
 	var err error
-	if transportKind(g.cfg.endpoint) == "ws" {
-		cl, err = messageloopgo.Dial(g.cfg.endpoint, opts...)
+	if transportKind(endpoint) == "ws" {
+		cl, err = messageloopgo.Dial(endpoint, opts...)
 	} else {
-		cl, err = messageloopgo.DialGRPC(g.cfg.endpoint, opts...)
+		cl, err = messageloopgo.DialGRPC(endpoint, opts...)
 	}
 	if err != nil {
 		g.stats.dialFailures.Add(1)
@@ -753,6 +1004,7 @@ func (g *loadgen) connectConn(ctx context.Context, i int) {
 func (g *loadgen) registerCallbacks(conn *lgConn) {
 	conn.cl.OnMessage(func(msgs []*messageloopgo.Message) {
 		now := time.Now()
+		g.stats.received.Add(uint64(len(msgs)))
 		for _, m := range msgs {
 			// The OnMessage surface does not carry the replay flag (it is a
 			// field of the SDK's ReceivedMessage API, not of Message), so
@@ -766,10 +1018,24 @@ func (g *loadgen) registerCallbacks(conn *lgConn) {
 			}
 			if offStr := m.GetMetadata(offsetMetadataKey); offStr != "" {
 				if off, err := strconv.ParseUint(offStr, 10, 64); err == nil {
-					g.stats.gaps.Observe(m.GetMetadata(channelMetadataKey), off)
+					g.stats.gaps.Observe(conn.idx, m.GetMetadata(channelMetadataKey), off)
 				}
 			}
 		}
+	})
+	// Presence observation (S1M-21 §2a): every event feeds the counters —
+	// self-event filter, per-channel join/leave balance — with zero cost on
+	// runs whose channels carry no presence (the callback simply never
+	// fires). The wire PresenceEvent carries OccupancyGen but the SDK's
+	// public PresenceEvent type does not expose it, so gen monotonicity is
+	// NOT client-assertable from loadgen (registered deviation; the server
+	// frame rate is asserted via the /metrics face instead).
+	conn.cl.OnPresence(func(ev messageloopgo.PresenceEvent) {
+		own := ""
+		if conn.cl != nil {
+			own = conn.cl.SessionID()
+		}
+		g.stats.presence.Observe(ev, own)
 	})
 	conn.cl.OnError(func(err error) {
 		var dis *messageloopgo.DisconnectError
@@ -924,7 +1190,7 @@ func (g *loadgen) awaitReconnectQuiesce(max time.Duration) {
 
 // buildReport renders the §2.5 report from the run's counters. active is the
 // still-connected count captured before the teardown close.
-func (g *loadgen) buildReport(start time.Time, active uint64) *report {
+func (g *loadgen) buildReport(active uint64) *report {
 	g.stats.codeMu.Lock()
 	codes := make(map[string]uint64, len(g.stats.codes))
 	terminal := uint64(0)
@@ -942,21 +1208,39 @@ func (g *loadgen) buildReport(start time.Time, active uint64) *report {
 	resumeRep := g.stats.resume.snapshot().report()
 	e2eRep := g.stats.e2e.snapshot().report()
 
+	g.checkpointMu.Lock()
+	checkpoints := make([]checkpointLine, len(g.checkpoints))
+	copy(checkpoints, g.checkpoints)
+	g.checkpointMu.Unlock()
+	g.eventMu.Lock()
+	events := make([]loadgenEvent, len(g.events))
+	copy(events, g.events)
+	g.eventMu.Unlock()
+
+	var serverMetrics *metricsReport
+	if g.metrics != nil {
+		rep := g.metrics.report()
+		serverMetrics = &rep
+	}
+
 	return &report{
 		Config: reportConfig{
-			Endpoint:   g.cfg.endpoint,
-			Namespace:  g.cfg.namespace,
-			Conns:      g.cfg.conns,
-			Ramp:       g.cfg.ramp,
-			SubPerConn: g.cfg.subPerConn,
-			PubRate:    g.cfg.pubRate,
-			RoomSize:   g.cfg.roomSize,
-			Churn:      g.cfg.churn,
-			DurationMs: ms(g.cfg.duration),
-			TokenUsed:  g.cfg.token != "",
-			AdminUsed:  g.cfg.adminAddr != "",
+			Endpoint:     g.cfg.endpoint,
+			Endpoints:    g.cfg.endpointList,
+			Namespace:    g.cfg.namespace,
+			Conns:        g.cfg.conns,
+			Ramp:         g.cfg.ramp,
+			SubPerConn:   g.cfg.subPerConn,
+			PubRate:      g.cfg.pubRate,
+			RoomSize:     g.cfg.roomSize,
+			Churn:        g.cfg.churn,
+			DurationMs:   ms(g.cfg.duration),
+			TokenUsed:    g.cfg.token != "",
+			AdminUsed:    g.cfg.adminAddr != "",
+			Metrics:      g.cfg.metricsAddr != "",
+			CheckpointMs: ms(g.cfg.checkpoint),
 		},
-		UptimeMs:            ms(time.Since(start)),
+		UptimeMs:            ms(time.Since(g.start)),
 		Rooms:               g.rooms,
 		ConnsTarget:         g.cfg.conns,
 		ConnsEstablished:    g.stats.established.Load(),
@@ -965,6 +1249,7 @@ func (g *loadgen) buildReport(start time.Time, active uint64) *report {
 		SubscriptionsTotal:  g.stats.subscriptions.Load(),
 		PublishesTotal:      g.stats.publishes.Load(),
 		PublishErrors:       g.stats.publishErrors.Load(),
+		ReceivedTotal:       g.stats.received.Load(),
 		ChurnKicks:          g.stats.churnKicks.Load(),
 		ChurnErrors:         g.stats.churnErrors.Load(),
 		ReconnectAttempts:   g.stats.reconnectAttempts.Load(),
@@ -975,19 +1260,27 @@ func (g *loadgen) buildReport(start time.Time, active uint64) *report {
 		ResumeLatency:       &resumeRep,
 		E2ELatency:          &e2eRep,
 		SeqGaps:             g.stats.gaps.snapshot(),
+		Presence:            g.stats.presence.snapshot(true),
+		ServerMetrics:       serverMetrics,
+		Checkpoints:         checkpoints,
+		Events:              events,
 	}
 }
 
 // renderText renders the human-readable report face.
 func renderText(r *report) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "loadgen report — %s (namespace %s)\n", r.Config.Endpoint, r.Config.Namespace)
+	endpoint := r.Config.Endpoint
+	if len(r.Config.Endpoints) > 1 {
+		endpoint = fmt.Sprintf("%s (+%d more endpoints)", endpoint, len(r.Config.Endpoints)-1)
+	}
+	fmt.Fprintf(&b, "loadgen report — %s (namespace %s)\n", endpoint, r.Config.Namespace)
 	fmt.Fprintf(&b, "uptime %.1fs | rooms %d (room size %d) | sub-per-conn %d\n",
 		r.UptimeMs/1000, r.Rooms, r.Config.RoomSize, r.Config.SubPerConn)
 	fmt.Fprintf(&b, "connections: established %d / target %d, active %d, failed %d\n",
 		r.ConnsEstablished, r.ConnsTarget, r.ConnsActive, r.ConnsFailed)
-	fmt.Fprintf(&b, "subscriptions: %d | publishes: %d (errors %d) | churn kicks: %d (errors %d)\n",
-		r.SubscriptionsTotal, r.PublishesTotal, r.PublishErrors, r.ChurnKicks, r.ChurnErrors)
+	fmt.Fprintf(&b, "subscriptions: %d | publishes: %d (errors %d) | received: %d | churn kicks: %d (errors %d)\n",
+		r.SubscriptionsTotal, r.PublishesTotal, r.PublishErrors, r.ReceivedTotal, r.ChurnKicks, r.ChurnErrors)
 	fmt.Fprintf(&b, "reconnects: %d (attempts %d)\n", r.Reconnects, r.ReconnectAttempts)
 	if len(r.DisconnectCodes) == 0 {
 		b.WriteString("disconnect codes: none\n")
@@ -999,6 +1292,33 @@ func renderText(r *report) string {
 	b.WriteString("e2e latency:    " + renderHistogram(r.E2ELatency) + "\n")
 	fmt.Fprintf(&b, "seq gaps: total %d, channels affected %d, max single channel %d\n",
 		r.SeqGaps.Total, r.SeqGaps.ChannelsAffected, r.SeqGaps.MaxSingleChannel)
+	if r.Presence.Channels > 0 {
+		fmt.Fprintf(&b, "presence: joins %d, leaves %d, self-join %d, self-leave %d, unknown %d, channels %d, join-leave delta non-zero %d\n",
+			r.Presence.Joins, r.Presence.Leaves, r.Presence.SelfJoin, r.Presence.SelfLeave,
+			r.Presence.UnknownAction, r.Presence.Channels, len(r.Presence.JoinLeaveDelta))
+	}
+	if r.ServerMetrics != nil {
+		fmt.Fprintf(&b, "server metrics: scrapes %d (errors %d)", r.ServerMetrics.Scrapes, r.ServerMetrics.Errors)
+		for _, rd := range r.ServerMetrics.Readings {
+			if rd.Last != nil && *rd.Last != 0 {
+				fmt.Fprintf(&b, " | %s=%.4g", rd.Role, *rd.Last)
+				if rd.RatePerS != nil {
+					fmt.Fprintf(&b, "(%.4g/s)", *rd.RatePerS)
+				}
+			}
+		}
+		b.WriteString("\n")
+	}
+	if len(r.Checkpoints) > 0 {
+		fmt.Fprintf(&b, "checkpoints: %d (interval %.0fs)\n", len(r.Checkpoints), r.Config.CheckpointMs/1000)
+	}
+	if len(r.Events) > 0 {
+		fmt.Fprintf(&b, "events: %d", len(r.Events))
+		for _, ev := range r.Events {
+			fmt.Fprintf(&b, " | %.0fs:%s", ev.UptimeMs/1000, ev.Label)
+		}
+		b.WriteString("\n")
+	}
 	return b.String()
 }
 
