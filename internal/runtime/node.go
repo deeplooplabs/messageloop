@@ -54,6 +54,12 @@ type Node struct {
 	// handler calls the hub fan-out directly, byte-identical to the
 	// pre-batching path.
 	batcher *publicationBatcher
+	// presenceBatcher merges a channel's join/leave events into one
+	// presence_batch frame per flush window (server.presence_batching,
+	// S1M-22, design §3.4:354). nil = disabled (the default): every presence
+	// event fans out one frame per event per subscriber, byte-identical to
+	// the pre-S1M-22 path.
+	presenceBatcher *presenceBatcher
 	// authorizer is the single authorization evaluator; it is never nil
 	// (PR-KA-A4). It replaced the ACL engine and the channel policy engine.
 	authorizer *Authorizer
@@ -290,6 +296,24 @@ func NewNode(cfg *config.Server) *Node {
 		}
 	}
 
+	// Presence batching (server.presence_batching, S1M-22, design §3.4:354).
+	// Default OFF — the mirror image of server.broadcast: a nil block keeps
+	// the batcher nil and every presence event fans out one frame per event
+	// per subscriber, exactly the pre-S1M-22 path. A non-nil block
+	// constructs the batcher (the block's presence is the switch — there is
+	// no nested enabled key; a channel policy presence_batching effect
+	// overrides per pattern). Resolve failures cannot normally happen
+	// (config.Validate rejects invalid values before startup), but NewNode
+	// must not fail the server over one — warn and stay disabled, matching
+	// the broadcast fallback discipline.
+	if cfg != nil && cfg.PresenceBatching != nil {
+		if settings, err := cfg.PresenceBatching.Resolve(); err != nil {
+			log.WarnContext(context.Background(), "presence batching disabled: invalid configuration", "error", err)
+		} else {
+			node.presenceBatcher = newPresenceBatcher(node, settings)
+		}
+	}
+
 	// The single authorization table. An empty server.authorizer (or a nil
 	// cfg) compiles to the pre-policy defaults (history on, presence on,
 	// survey off, subscribe/publish open), so an unconfigured server behaves
@@ -417,6 +441,16 @@ func (n *Node) Shutdown() {
 	if n.batcher != nil {
 		if abandoned := n.batcher.Close(); abandoned > 0 {
 			log.WarnContext(ctx, "shutdown: abandoned buffered broadcasts with an in-flight fan-out",
+				"channels", abandoned)
+		}
+	}
+	// Same discipline for the presence batching layer (S1M-22): the final
+	// flush rides the still-open connections ahead of DrainAll, and a flush
+	// that could not finish within the bounded wait is abandoned (its events
+	// recover through the next event or a snapshot after reconnect).
+	if n.presenceBatcher != nil {
+		if abandoned := n.presenceBatcher.Close(); abandoned > 0 {
+			log.WarnContext(ctx, "shutdown: abandoned buffered presence events with an in-flight fan-out",
 				"channels", abandoned)
 		}
 	}
@@ -2144,18 +2178,35 @@ func (n *Node) cleanupDeadSessionPresence(ctx context.Context, ch, sessionID str
 // session never receive the event. The emitted v2 PresenceEvent carries the
 // occupancy generation (B2/§4.4) so clients can order join/leave per channel.
 // Delivery counts no MessagesDelivered.
+//
+// When the presence batcher is configured (server.presence_batching, S1M-22)
+// the event is handed to the channel's accumulator BEFORE any per-event
+// envelope is built — the metadata that travels with the buffered event is
+// exactly (event proto with its generation applied, proto size,
+// excludeSession); the flush re-snapshots the recipients and applies the
+// excludeSession filter per recipient when building the batch frames. With
+// the batcher nil (the default) the pre-S1M-22 per-event fan-out below runs
+// unchanged.
 func (n *Node) deliverPresenceEvent(ch string, evt *clientpb.PresenceEvent, gen uint64, excludeSession string) {
 	if evt == nil {
-		return
-	}
-	recipients := n.hub.PresenceRecipients(ch)
-	if len(recipients) == 0 {
 		return
 	}
 
 	// The occupancy generation travels with the live event: consumers on the
 	// same channel deduplicate join/leave by it (OccupancyGen, not offset).
+	// Applied before the batcher branch so a buffered event already carries
+	// its gen (the flush sorts its frame by it).
 	evt.Gen = gen
+
+	if n.presenceBatcher != nil {
+		n.presenceBatcher.Deliver(ch, evt, excludeSession)
+		return
+	}
+
+	recipients := n.hub.PresenceRecipients(ch)
+	if len(recipients) == 0 {
+		return
+	}
 
 	out := MakeOutboundMessage(nil, func(out *clientpb.OutboundMessage) {
 		out.Envelope = &clientpb.OutboundMessage_PresenceEvent{PresenceEvent: evt}

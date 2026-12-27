@@ -38,6 +38,14 @@ var envConfigKeys = []string{
 	"server.require_auth",
 	"server.namespace",
 	"server.broadcast.enabled",
+	// S1M-22: the presence batching keys are env-bindable so container
+	// deployments can tune (or effectively disable, via a tiny window) the
+	// per-channel batching without a config-file change. Like
+	// server.broadcast the bare keys only exist when the YAML seeds the
+	// block — the block itself stays config-file-only (nil = batching off).
+	"server.presence_batching.max_delay",
+	"server.presence_batching.max_events",
+	"server.presence_batching.max_batch_bytes",
 	"server.shutdown.drain_window",
 	"server.limits.max_connections",
 	"server.limits.max_connections_per_user",

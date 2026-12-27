@@ -349,3 +349,49 @@ func TestMetrics_ProxyServiceRegistered(t *testing.T) {
 	}
 	require.Equal(t, map[string]string{"join": "acme-battle", "leave": "acme-battle"}, events)
 }
+
+// TestMetrics_BatchFamiliesRegistered pins both batching families'
+// registration (found at S1M-22 acceptance): the broadcast batch metrics
+// (d05917c) and the presence batch metrics (S1M-22) were constructed without
+// ever being added to NewMetrics's MustRegister list, so /metrics never
+// exposed them and every Observe/Inc landed in an unregistered collector.
+// The registration lines were added during S1M-22 acceptance; this test
+// keeps them from regressing.
+func TestMetrics_BatchFamiliesRegistered(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	metrics := NewMetrics(reg)
+
+	metrics.BroadcastBatchMessages.WithLabelValues("window").Observe(2)
+	metrics.BroadcastBatchMessages.WithLabelValues("size").Observe(1)
+	metrics.BroadcastBatchFlushSeconds.Observe(0.001)
+	metrics.BroadcastBatchPendingBytes.Add(128)
+	metrics.BroadcastBatchPendingBytes.Sub(64)
+	metrics.BroadcastBatchBackpressureTotal.Inc()
+	metrics.PresenceBatchEventsTotal.Add(3)
+	metrics.PresenceBatchFlushSeconds.WithLabelValues("window").Observe(0.002)
+	metrics.PresenceBatchFlushSeconds.WithLabelValues("shutdown").Observe(0.003)
+
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	byName := make(map[string]*dto.MetricFamily, len(families))
+	for _, family := range families {
+		byName[family.GetName()] = family
+	}
+	for _, name := range []string{
+		"messageloop_broadcast_batch_messages",
+		"messageloop_broadcast_batch_flush_seconds",
+		"messageloop_broadcast_batch_pending_bytes",
+		"messageloop_broadcast_batch_backpressure_total",
+		"messageloop_presence_batch_events_total",
+		"messageloop_presence_batch_flush_seconds",
+	} {
+		require.NotNil(t, byName[name], "%s must be registered", name)
+	}
+
+	// The presence flush vector carries exactly the trigger label dimension.
+	for _, metric := range byName["messageloop_presence_batch_flush_seconds"].GetMetric() {
+		labels := metric.GetLabel()
+		require.Len(t, labels, 1)
+		require.Equal(t, "trigger", labels[0].GetName())
+	}
+}

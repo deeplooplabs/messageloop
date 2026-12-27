@@ -44,6 +44,14 @@ type ChannelPolicy struct {
 	// lives in the global server.broadcast block, which the policy layer
 	// does not see.
 	Batching *bool
+	// PresenceBatching overrides the server.presence_batching switch for
+	// this channel (S1M-22, design §3.4:367/374-376): nil inherits the
+	// global setting, true turns presence batching on even when the global
+	// server.presence_batching block is omitted, false keeps the channel's
+	// presence events unbatched (one frame per event per subscriber) even
+	// when the global block is present. Channels whose Presence is false
+	// never emit join/leave, so no batching ever applies to them.
+	PresenceBatching *bool
 }
 
 // DefaultChannelPolicy returns the pre-policy behavior: history on, presence
@@ -80,6 +88,7 @@ type CompiledPolicySpec struct {
 	legacyPresenceChannel *bool
 	presenceSnapshotLimit *int
 	batching              *bool
+	presenceBatching      *bool
 }
 
 // CompilePolicySpec converts a config spec into the parsed Overlay form.
@@ -98,6 +107,7 @@ func CompilePolicySpec(spec config.ChannelPolicySpec) CompiledPolicySpec {
 		legacyPresenceChannel: spec.LegacyPresenceChannel,
 		presenceSnapshotLimit: spec.PresenceSnapshotLimit,
 		batching:              spec.Batching,
+		presenceBatching:      spec.PresenceBatching,
 	}
 	if spec.HistoryTTL != "" {
 		if d, err := time.ParseDuration(spec.HistoryTTL); err == nil {
@@ -155,6 +165,9 @@ func Overlay(pol ChannelPolicy, spec CompiledPolicySpec) ChannelPolicy {
 	}
 	if spec.batching != nil {
 		pol.Batching = spec.batching
+	}
+	if spec.presenceBatching != nil {
+		pol.PresenceBatching = spec.presenceBatching
 	}
 	return pol
 }

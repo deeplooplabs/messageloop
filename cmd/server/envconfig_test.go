@@ -509,3 +509,38 @@ server:
 	require.NotNil(t, cfg.Server.Broadcast.Enabled, "the enabled switch must bind from env")
 	assert.False(t, *cfg.Server.Broadcast.Enabled, "the env override wins over the file value")
 }
+
+// S1M-22: the presence batching keys are env-bindable (MESSAGELOOP_SERVER_
+// PRESENCE_BATCHING_MAX_DELAY and friends) so container deployments can tune
+// the per-channel batching without a config-file change. The bare keys only
+// exist when the YAML seeds the block — the block itself stays config-file
+// only, and a nil block means batching stays off.
+func TestBindConfigWithEnvPresenceBatching(t *testing.T) {
+	t.Setenv("MESSAGELOOP_SERVER_PRESENCE_BATCHING_MAX_DELAY", "250ms")
+	t.Setenv("MESSAGELOOP_SERVER_PRESENCE_BATCHING_MAX_EVENTS", "16")
+	t.Setenv("MESSAGELOOP_SERVER_PRESENCE_BATCHING_MAX_BATCH_BYTES", "8192")
+
+	source := newTestConfigSource(t, `
+transport:
+  websocket:
+    addr: ":9080"
+    path: "/ws"
+broker:
+  type: memory
+server:
+  presence_batching:
+    max_delay: 100ms
+`)
+	var cfg config.Config
+	require.NoError(t, source.Unmarshal(&cfg))
+	require.NotNil(t, cfg.Server.PresenceBatching, "the presence_batching block must parse")
+	assert.Equal(t, "250ms", cfg.Server.PresenceBatching.MaxDelay, "the env override wins over the file value")
+	assert.Equal(t, 16, cfg.Server.PresenceBatching.MaxEvents)
+	assert.Equal(t, 8192, cfg.Server.PresenceBatching.MaxBatchBytes)
+
+	s, err := cfg.Server.PresenceBatching.Resolve()
+	require.NoError(t, err)
+	assert.Equal(t, 250*time.Millisecond, s.MaxDelay)
+	assert.Equal(t, 16, s.MaxEvents)
+	assert.Equal(t, 8192, s.MaxBatchBytes)
+}

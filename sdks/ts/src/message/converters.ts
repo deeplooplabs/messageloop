@@ -408,7 +408,7 @@ export function messageToReceived(msg: ProtoMessage): ReceivedMessage {
 export function parseOutboundMessage(
   msg: OutboundMessage
 ): {
-  type: "connected" | "error" | "subscribeAck" | "unsubscribeAck" | "publishAck" | "publication" | "rpcReply" | "pong" | "subRefreshAck" | "surveyRequest" | "surveyReply" | "presence" | "presenceEvent" | "ping" | "surveyResult" | "recoverComplete" | "gapNotice";
+  type: "connected" | "error" | "subscribeAck" | "unsubscribeAck" | "publishAck" | "publication" | "rpcReply" | "pong" | "subRefreshAck" | "surveyRequest" | "surveyReply" | "presence" | "presenceEvent" | "presenceBatch" | "ping" | "surveyResult" | "recoverComplete" | "gapNotice";
   data: any;
   id: string;
 } {
@@ -441,6 +441,12 @@ export function parseOutboundMessage(
     return { type: "presence", data: envelope.value, id };
   } else if (envelope.case === "presenceEvent") {
     return { type: "presenceEvent", data: envelope.value, id };
+  } else if (envelope.case === "presenceBatch") {
+    // A batched presence frame (S1M-22): the server merged one channel's
+    // join/leave window into one wire frame. Mapped as first-class data so
+    // it never reaches the "Unknown message type" error path; the client
+    // fans each event through the regular presence handler.
+    return { type: "presenceBatch", data: envelope.value, id };
   } else if (envelope.case === "ping") {
     return { type: "ping", data: envelope.value, id };
   } else if (envelope.case === "surveyResult") {

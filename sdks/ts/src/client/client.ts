@@ -649,6 +649,24 @@ export class MessageLoopClient implements IClient {
         break;
       }
 
+      case "presenceBatch": {
+        // A batched presence frame (server.presence_batching, S1M-22): the
+        // server merged one channel's join/leave window into one wire
+        // frame. Batching is transparent to the application — each event is
+        // fed through the same presence handler as a single-event frame, in
+        // batch order (the server orders a batch by occupancy generation),
+        // so the only visible effect is a lower frame rate. An empty batch
+        // calls nothing.
+        if (this.presenceHandler) {
+          for (const ev of parsed.data.events || []) {
+            if (ev) {
+              this.presenceHandler(presenceEventFromPB(ev));
+            }
+          }
+        }
+        break;
+      }
+
       case "gapNotice": {
         // A catch-up hole notification (C6): informational only — it never
         // enters the message stream and never advances the channel cursor.
@@ -1772,7 +1790,14 @@ export class MessageLoopClient implements IClient {
 
   /**
    * Register the handler for presence events (join/leave). Unknown actions
-   * are still delivered.
+   * are still delivered. When the server has presence batching enabled
+   * (server.presence_batching, S1M-22) several events can arrive merged in
+   * one wire frame; each event is fed through this handler individually in
+   * batch order, so the handler signature and dedup semantics are unchanged
+   * — only the delivery frame rate drops (at most one frame per server
+   * flush window per subscriber, e.g. ≤10 frames/s at the default 100 ms
+   * window). Single-event frames and batch frames can interleave freely on
+   * one connection.
    */
   onPresence(handler: (event: PresenceEvent) => void): void {
     this.presenceHandler = handler;

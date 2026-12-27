@@ -98,6 +98,14 @@ type Metrics struct {
 	BroadcastBatchFlushSeconds      prometheus.Histogram
 	BroadcastBatchPendingBytes      prometheus.Gauge
 	BroadcastBatchBackpressureTotal prometheus.Counter
+	// Presence batching (server.presence_batching, S1M-22, design §3.4:354):
+	// events entering per-channel presence accumulators and the flush fan-out
+	// duration by trigger (window = max_delay expired, size = max_events cap,
+	// bytes = max_batch_bytes cap, shutdown = Close final flush). The counter
+	// counts buffered events, not frames: with batching on, events_total
+	// divided by the flush frame count approximates the achieved compression.
+	PresenceBatchEventsTotal  prometheus.Counter
+	PresenceBatchFlushSeconds *prometheus.HistogramVec
 	// Proxy service discovery (v1.1 design §4.6). All four are labeled by the
 	// registry service name ("service"); the membership counter adds the
 	// event label. They are wired into ServiceProxy through the same
@@ -360,6 +368,17 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name:      "broadcast_batch_backpressure_total",
 			Help:      "Total number of broadcast batching appends that blocked the delivery worker because the channel buffer was full (the bounded-buffer backpressure contract at work).",
 		}),
+		PresenceBatchEventsTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: "messageloop",
+			Name:      "presence_batch_events_total",
+			Help:      "Total number of presence events buffered into presence batching accumulators (S1M-22; channels whose policy or the global switch disabled batching count nothing).",
+		}),
+		PresenceBatchFlushSeconds: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: "messageloop",
+			Name:      "presence_batch_flush_seconds",
+			Help:      "Duration in seconds of one batched presence fan-out (recipient snapshot through the last enqueue), labeled by the flush trigger (window = max_delay expired, size = max_events cap, bytes = max_batch_bytes cap, shutdown = Close final flush).",
+			Buckets:   prometheus.DefBuckets,
+		}, []string{"trigger"}),
 		ProxyServiceInstances: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: "messageloop",
 			Name:      "proxy_service_instances",
@@ -435,6 +454,16 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		m.LiveDropTotal,
 		m.LiveReorderTotal,
 		m.LiveDegradedChannels,
+		// Both batching families (broadcast since d05917c, presence since
+		// S1M-22) were constructed without ever being registered — /metrics
+		// never exposed them, so every Observe/Inc landed in an unregistered
+		// collector. Added to the list at S1M-22 acceptance.
+		m.BroadcastBatchMessages,
+		m.BroadcastBatchFlushSeconds,
+		m.BroadcastBatchPendingBytes,
+		m.BroadcastBatchBackpressureTotal,
+		m.PresenceBatchEventsTotal,
+		m.PresenceBatchFlushSeconds,
 		m.ProxyServiceInstances,
 		m.ProxyServiceNoInstanceTotal,
 		m.ProxyServiceKeyFallbackTotal,

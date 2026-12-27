@@ -202,6 +202,14 @@ type Server struct {
 	// constructed and every publication fans out immediately, one frame per
 	// subscriber.
 	Broadcast *BatchingConfig `yaml:"broadcast" json:"broadcast" mapstructure:"broadcast"`
+	// PresenceBatching configures optional presence (join/leave) batching
+	// (S1M-22, design §3.4:354). Default OFF: a nil block means every
+	// presence event fans out one frame per event per subscriber, exactly as
+	// before the feature existed. A non-nil block turns batching on with the
+	// documented defaults for the keys it omits — there is no nested enabled
+	// key: omitting the whole block is the off switch. A channel policy
+	// (server.authorizer effects presence_batching) overrides per pattern.
+	PresenceBatching *PresenceBatchingConfig `yaml:"presence_batching" json:"presence_batching" mapstructure:"presence_batching"`
 	// Shutdown configures the SIGTERM drain protocol (S1M-15, design §3.3
 	// 排空): readiness 0 → listeners closed → Redirect{DRAIN}+3516 per
 	// session → drain_window wait → DrainAll(3516) fallback → the existing
@@ -319,6 +327,13 @@ type ChannelPolicySpec struct {
 	// keeps the channel unbatched even when server.broadcast is enabled.
 	// nil inherits the global setting.
 	Batching *bool `yaml:"batching" json:"batching" mapstructure:"batching"`
+	// PresenceBatching overrides the server.presence_batching switch for
+	// matching channels (S1M-22, design §3.4:367/374-376): true turns the
+	// channel's presence batching on even when the global block is omitted,
+	// false keeps the channel's presence events unbatched even when the
+	// global block is present. nil inherits the global setting. Channels
+	// with presence: false never emit events, so no batching applies either.
+	PresenceBatching *bool `yaml:"presence_batching" json:"presence_batching" mapstructure:"presence_batching"`
 }
 
 // ACLConfig is the removed server.acl block (PR-KA-A4 / KD-K31: no
@@ -506,6 +521,94 @@ func (b *BatchingConfig) Resolve() (BatchingSettings, error) {
 	}
 	if s.MaxBatchBytes < minBatchMaxBytes {
 		return s, fmt.Errorf("broadcast.batching.max_batch_bytes must be >= %d, got %d", minBatchMaxBytes, s.MaxBatchBytes)
+	}
+	return s, nil
+}
+
+// Presence batching defaults applied by PresenceBatchingConfig.Resolve for
+// zero fields (S1M-22, design §3.4:354). The idle-reap TTL is deliberately
+// NOT a config key (the design's 全局开关三键: max_delay / max_events /
+// max_batch_bytes only) — the 30s reaper rides the settings as a fixed
+// default so the accumulator can read it from the same struct.
+const (
+	// DefaultPresenceBatchMaxDelay: 100 ms → every subscriber's presence
+	// frame rate is capped at the window's reciprocal (≤10 frames/s), the
+	// arithmetic the design's capacity rows assume.
+	DefaultPresenceBatchMaxDelay  = 100 * time.Millisecond
+	DefaultPresenceBatchMaxEvents = 64
+	DefaultPresenceBatchMaxBytes  = 16 * 1024
+	// DefaultPresenceBatchIdleReap mirrors the broadcast batching reaper.
+	DefaultPresenceBatchIdleReap = 30 * time.Second
+	// maxPresenceBatchMaxDelay bounds the added display latency: the design
+	// allows windows up to 1s (larger than broadcast's 500ms because the
+	// 100k-room capacity row recommends ≥700ms windows).
+	maxPresenceBatchMaxDelay = time.Second
+	// minPresenceBatchMaxBytes mirrors the broadcast floor.
+	minPresenceBatchMaxBytes = 1024
+)
+
+// PresenceBatchingConfig is the server.presence_batching block (S1M-22,
+// design §3.4:354). Default OFF: nil = disabled. A non-nil block enables
+// presence batching; zero fields take the documented defaults at Resolve
+// time. Unlike server.broadcast there is no nested enabled key — the block's
+// presence is the switch.
+type PresenceBatchingConfig struct {
+	// MaxDelay is the collection window: a buffered presence event waits at
+	// most this long before its batch is flushed. Duration string; default
+	// 100ms, must be in (0, 1s] (each subscriber's frame rate ≤ the window's
+	// reciprocal).
+	MaxDelay string `yaml:"max_delay" json:"max_delay" mapstructure:"max_delay"`
+	// MaxEvents caps the batch size in presence events; default 64, must be ≥ 2.
+	MaxEvents int `yaml:"max_events" json:"max_events" mapstructure:"max_events"`
+	// MaxBatchBytes caps the accumulated per-event proto bytes per batch;
+	// default 16KiB, must be ≥ 1KiB. A single event larger than the budget
+	// bypasses the buffer (sent unbatched) — it could never fit against the
+	// byte cap and would block the producer forever.
+	MaxBatchBytes int `yaml:"max_batch_bytes" json:"max_batch_bytes" mapstructure:"max_batch_bytes"`
+}
+
+// PresenceBatchingSettings is the resolved form of PresenceBatchingConfig:
+// durations parsed, defaults applied, plus the fixed (non-configurable)
+// idle-reap TTL. Produced by Resolve after config.Validate has rejected
+// invalid values.
+type PresenceBatchingSettings struct {
+	MaxDelay      time.Duration
+	MaxEvents     int
+	MaxBatchBytes int
+	IdleReap      time.Duration
+}
+
+// Resolve parses duration strings and applies defaults. It returns an error
+// for values config.Validate would have rejected; callers before Validate
+// (NewNode) log and stay disabled instead of failing startup.
+func (b *PresenceBatchingConfig) Resolve() (PresenceBatchingSettings, error) {
+	s := PresenceBatchingSettings{
+		MaxDelay:      DefaultPresenceBatchMaxDelay,
+		MaxEvents:     DefaultPresenceBatchMaxEvents,
+		MaxBatchBytes: DefaultPresenceBatchMaxBytes,
+		IdleReap:      DefaultPresenceBatchIdleReap,
+	}
+	if b.MaxDelay != "" {
+		d, err := time.ParseDuration(b.MaxDelay)
+		if err != nil {
+			return s, fmt.Errorf("invalid duration for presence_batching.max_delay: %w", err)
+		}
+		s.MaxDelay = d
+	}
+	if b.MaxEvents > 0 {
+		s.MaxEvents = b.MaxEvents
+	}
+	if b.MaxBatchBytes > 0 {
+		s.MaxBatchBytes = b.MaxBatchBytes
+	}
+	if s.MaxDelay <= 0 || s.MaxDelay > maxPresenceBatchMaxDelay {
+		return s, fmt.Errorf("presence_batching.max_delay must be in (0, %s], got %s", maxPresenceBatchMaxDelay, s.MaxDelay)
+	}
+	if s.MaxEvents < 2 {
+		return s, fmt.Errorf("presence_batching.max_events must be >= 2, got %d", s.MaxEvents)
+	}
+	if s.MaxBatchBytes < minPresenceBatchMaxBytes {
+		return s, fmt.Errorf("presence_batching.max_batch_bytes must be >= %d, got %d", minPresenceBatchMaxBytes, s.MaxBatchBytes)
 	}
 	return s, nil
 }
@@ -1205,6 +1308,25 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	// Validate presence batching (server.presence_batching, S1M-22). The
+	// block is the switch — nil (the default) is off and skips every gate;
+	// non-nil turns batching on, so the bounds and the frame-budget gate
+	// always apply. The gate mirrors the broadcast one: accumulated raw
+	// event bytes inflate on the JSON wire (protojson escaping, envelope
+	// overhead), so the budget times the conservative inflation factor must
+	// fit max_message_size (design §3.4:354: "2× ≤ max_message_size").
+	if c.Server.PresenceBatching != nil {
+		s, err := c.Server.PresenceBatching.Resolve()
+		if err != nil {
+			return err
+		}
+		if budget := batchFrameInflationFactor * s.MaxBatchBytes; budget > c.EffectiveMaxMessageSize() {
+			return fmt.Errorf(
+				"presence_batching.max_batch_bytes (%d) × %d exceeds server.limits.max_message_size (%d effective); lower max_batch_bytes or raise max_message_size",
+				s.MaxBatchBytes, batchFrameInflationFactor, c.EffectiveMaxMessageSize())
+		}
+	}
+
 	// The removed authorization blocks must not reappear (KD-K31: no
 	// compatibility period). The fields stay declared so YAML still parses
 	// and this explicit check can reject them.
@@ -1507,7 +1629,8 @@ func channelPolicySpecSet(spec ChannelPolicySpec) bool {
 		spec.MaxSurveyTimeout != "" ||
 		spec.LegacyPresenceChannel != nil ||
 		spec.PresenceSnapshotLimit != nil ||
-		spec.Batching != nil
+		spec.Batching != nil ||
+		spec.PresenceBatching != nil
 }
 
 // validateChannelPolicySpec validates the scalar constraints shared by the

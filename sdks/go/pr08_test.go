@@ -724,3 +724,108 @@ func TestSDK_ServerPingKeepsAlive(t *testing.T) {
 		t.Fatal("transport closed by pong timeout despite server pings")
 	}
 }
+
+// TestSDK_PresenceBatch verifies S1M-22: a batched presence frame (field 21)
+// feeds each event through the same OnPresence handler in batch order — the
+// batching is transparent to the application, only the frame rate drops.
+// An empty (or nil) batch calls nothing, and a mixed stream of single-event
+// and batch frames is indistinguishable at the handler level.
+func TestSDK_PresenceBatch(t *testing.T) {
+	trans := newFakeTransport()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	c := newClient(ctx, cancel, trans, defaultOptions())
+
+	got := make(chan PresenceEvent, 8)
+	c.OnPresence(func(ev PresenceEvent) { got <- ev })
+
+	batchEvents := func() []*clientpb.PresenceEvent {
+		return []*clientpb.PresenceEvent{
+			{Channel: "room.x", Action: "join", Info: &clientpb.PresenceInfo{SessionId: "s1", UserId: "u1", ClientId: "c1", ConnectedAt: 11}},
+			{Channel: "room.x", Action: "join", Info: &clientpb.PresenceInfo{SessionId: "s2", UserId: "u2"}},
+			{Channel: "room.x", Action: "leave", Info: &clientpb.PresenceInfo{SessionId: "s3"}},
+		}
+	}
+
+	// A two-batch sequence plus a single-event frame in between: the handler
+	// must observe every event in wire order.
+	c.handleMessage(&clientpb.OutboundMessage{
+		Envelope: &clientpb.OutboundMessage_PresenceBatch{PresenceBatch: &clientpb.PresenceBatch{Events: batchEvents()[:2]}},
+	}, 0)
+	c.handleMessage(&clientpb.OutboundMessage{
+		Envelope: &clientpb.OutboundMessage_PresenceEvent{PresenceEvent: batchEvents()[2]},
+	}, 0)
+	c.handleMessage(&clientpb.OutboundMessage{
+		Envelope: &clientpb.OutboundMessage_PresenceBatch{PresenceBatch: &clientpb.PresenceBatch{Events: batchEvents()[:1]}},
+	}, 0)
+
+	want := []struct{ session, action string }{
+		{"s1", "join"},
+		{"s2", "join"},
+		{"s3", "leave"},
+		{"s1", "join"},
+	}
+	var seen []PresenceEvent
+	for i, w := range want {
+		select {
+		case ev := <-got:
+			if ev.Info.SessionID != w.session || ev.Action != w.action {
+				t.Fatalf("callback %d = %s/%s, want %s/%s", i, ev.Info.SessionID, ev.Action, w.session, w.action)
+			}
+			seen = append(seen, ev)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("OnPresence callback %d missing", i)
+		}
+	}
+	// The batched events must survive the full conversion (info fields).
+	if seen[0].Info.UserID != "u1" || seen[0].Info.ClientID != "c1" || seen[0].Info.ConnectedAt != 11 {
+		t.Fatalf("batch event conversion lost info fields: %+v", seen[0].Info)
+	}
+
+	// An empty batch calls nothing: no extra callback arrives.
+	c.handleMessage(&clientpb.OutboundMessage{
+		Envelope: &clientpb.OutboundMessage_PresenceBatch{PresenceBatch: &clientpb.PresenceBatch{Events: nil}},
+	}, 0)
+	select {
+	case ev := <-got:
+		t.Fatalf("empty batch must not call the handler, got %+v", ev)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// TestSDK_PresenceBatchNilSafe verifies nil batch/event entries never panic
+// or call the handler.
+func TestSDK_PresenceBatchNilSafe(t *testing.T) {
+	trans := newFakeTransport()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	c := newClient(ctx, cancel, trans, defaultOptions())
+	calls := make(chan struct{}, 4)
+	c.OnPresence(func(ev PresenceEvent) { calls <- struct{}{} })
+
+	// A nil batch envelope.
+	c.handleMessage(&clientpb.OutboundMessage{
+		Envelope: &clientpb.OutboundMessage_PresenceBatch{},
+	}, 0)
+	// A batch carrying nil entries alongside a real one.
+	c.handleMessage(&clientpb.OutboundMessage{
+		Envelope: &clientpb.OutboundMessage_PresenceBatch{PresenceBatch: &clientpb.PresenceBatch{Events: []*clientpb.PresenceEvent{
+			nil,
+			{Channel: "room.x", Action: "join", Info: &clientpb.PresenceInfo{SessionId: "s9"}},
+			nil,
+		}}},
+	}, 0)
+
+	select {
+	case <-calls:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the real batch event must reach the handler")
+	}
+	select {
+	case <-calls:
+		t.Fatal("nil entries must not call the handler")
+	case <-time.After(100 * time.Millisecond):
+	}
+}

@@ -3,6 +3,7 @@ package runtime_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 
 	"sync"
@@ -1386,4 +1387,111 @@ func requireLeaseOnNode(t *testing.T, ctx context.Context, node *runtime.Node, s
 		lease, err := node.SessionDirectory().GetSessionLease(ctx, sessionID)
 		return err == nil && lease != nil && lease.NodeID == nodeID
 	}, 10*time.Second, 20*time.Millisecond, message)
+}
+
+// integrationPresenceBatchesOf decodes every presence_batch envelope captured
+// by the transport (S1M-22).
+func integrationPresenceBatchesOf(transport *integrationCapturingTransport) []*clientpb.PresenceBatch {
+	transport.mu.Lock()
+	messages := append([][]byte(nil), transport.messages...)
+	transport.mu.Unlock()
+
+	var frames []*clientpb.PresenceBatch
+	for _, data := range messages {
+		var out clientpb.OutboundMessage
+		if err := (runtime.JSONMarshaler{}).Unmarshal(data, &out); err != nil {
+			continue
+		}
+		if batch := out.GetPresenceBatch(); batch != nil {
+			frames = append(frames, batch)
+		}
+	}
+	return frames
+}
+
+// TestPresenceBatching_RedisJoinStorm (S1M-22, design §3.4:354): presence
+// batching over the Redis-backed LiveBus. A controlled join storm on one
+// channel — the observer receives one presence_batch frame per flush window
+// instead of one presence_event frame per join, so its frame count stays at
+// or below the joiner count (the window's reciprocal arithmetic), every join
+// arrives exactly once, and the frames carry strictly increasing occupancy
+// generations. Per-event presence frames must disappear entirely on the
+// batched channel.
+func TestPresenceBatching_RedisJoinStorm(t *testing.T) {
+	redisCfg := requireClusterRedis(t, clusterRedisIntegrationDB)
+	ctx := context.Background()
+
+	node := runtime.NewNode(&config.Server{
+		PresenceBatching: &config.PresenceBatchingConfig{MaxDelay: "150ms"},
+	})
+	node.SetBroker(redisbroker.New(redisCfg))
+	node.SetPresenceStore(redisbroker.NewPresenceStore(redisCfg))
+	nodeCtx, cancel := context.WithCancel(ctx)
+	t.Cleanup(func() { cancel(); node.Shutdown() })
+	require.NoError(t, node.Run(nodeCtx))
+
+	const ch = "storm.batched.ch"
+	connect := func(t *testing.T, clientID string) (*session.Client, *integrationCapturingTransport) {
+		t.Helper()
+		transport := &integrationCapturingTransport{}
+		client, _, err := runtime.NewClient(ctx, node, transport, shared.JSONMarshaler{})
+		require.NoError(t, err)
+		require.NoError(t, client.HandleMessage(ctx, &clientpb.InboundMessage{
+			Id:       "connect-" + clientID,
+			Envelope: &clientpb.InboundMessage_Connect{Connect: &clientpb.Connect{Version: "2.0.0", ClientId: clientID}},
+		}))
+		require.NoError(t, client.HandleMessage(ctx, &clientpb.InboundMessage{
+			Id: "subscribe-" + clientID,
+			Envelope: &clientpb.InboundMessage_Subscribe{
+				Subscribe: &clientpb.Subscribe{Subscriptions: []*clientpb.Subscription{{Channel: ch}}},
+			},
+		}))
+		return client, transport
+	}
+
+	// The observer's own join flushes to a batch whose only recipient is the
+	// subject itself — the rebuilt subset is empty, so nothing arrives; no
+	// wait-and-reset is needed before the storm.
+	_, observerTransport := connect(t, "observer")
+
+	const joiners = 5
+	var joinerSessions []string
+	for i := 0; i < joiners; i++ {
+		client, _ := connect(t, fmt.Sprintf("joiner-%d", i))
+		joinerSessions = append(joinerSessions, client.SessionID())
+	}
+
+	// Every join must arrive exactly once, inside batch frames only.
+	require.Eventually(t, func() bool {
+		frames := integrationPresenceBatchesOf(observerTransport)
+		total := 0
+		for _, frame := range frames {
+			total += len(frame.GetEvents())
+		}
+		return total == joiners
+	}, 5*time.Second, 25*time.Millisecond, "the observer must receive every joiner's join inside batch frames")
+
+	frames := integrationPresenceBatchesOf(observerTransport)
+	total := 0
+	seen := make(map[string]int)
+	lastGenInFrame := func(frame *clientpb.PresenceBatch) {
+		for i, evt := range frame.GetEvents() {
+			if i > 0 {
+				require.Greater(t, evt.GetGen(), frame.GetEvents()[i-1].GetGen(),
+					"batch events must be gen-ordered")
+			}
+			seen[evt.GetInfo().GetSessionId()]++
+			total++
+		}
+	}
+	for _, frame := range frames {
+		lastGenInFrame(frame)
+	}
+	require.LessOrEqual(t, len(frames), joiners,
+		"the join storm must not produce more frames than events (window compression)")
+	for _, sid := range joinerSessions {
+		require.Equal(t, 1, seen[sid], "join of %s must arrive exactly once", sid)
+	}
+	require.Zero(t, len(integrationPresenceEventsOf(observerTransport)),
+		"batched channels must not emit per-event presence frames")
 }

@@ -810,6 +810,16 @@ func (c *client) handleMessage(msg *clientpb.OutboundMessage, gen uint64) {
 	case *clientpb.OutboundMessage_PresenceEvent:
 		c.handlePresenceEvent(env.PresenceEvent)
 
+	case *clientpb.OutboundMessage_PresenceBatch:
+		// A batched presence frame (server.presence_batching, S1M-22): the
+		// server merged one channel's join/leave window into one wire frame.
+		// Batching is transparent to the application — each event is fed
+		// through the same OnPresence path as a single-event frame, in batch
+		// order (the server orders a batch by occupancy generation), so the
+		// only visible effect is a lower frame rate. An empty batch calls
+		// nothing.
+		c.handlePresenceBatch(env.PresenceBatch)
+
 	case *clientpb.OutboundMessage_Presence:
 		// Snapshot reply to our PresenceQuery, matched by the inbound id, or
 		// an unsolicited snapshot pushed after Connected / on a dynamic
@@ -1986,7 +1996,14 @@ func (c *client) OnSurveyRequest(fn func(requestID, channel string, req *Message
 	c.handlerMu.Unlock()
 }
 
-// OnPresence sets the handler for presence events (join/leave).
+// OnPresence sets the handler for presence events (join/leave). When the
+// server has presence batching enabled (server.presence_batching, S1M-22)
+// several events can arrive merged in one wire frame; this SDK feeds each
+// event through the handler individually in batch order, so the handler
+// signature and dedup semantics are unchanged — only the delivery frame
+// rate drops (at most one frame per server flush window per subscriber,
+// e.g. ≤10 frames/s at the default 100 ms window). Single-event frames and
+// batch frames can interleave freely on one connection.
 func (c *client) OnPresence(fn func(PresenceEvent)) {
 	c.handlerMu.Lock()
 	c.presenceHandler = fn
@@ -2034,6 +2051,29 @@ func (c *client) handlePresenceEvent(ev *clientpb.PresenceEvent) {
 	handler := c.presenceHandler
 	c.handlerMu.RUnlock()
 	if handler != nil {
+		handler(presenceEventFromPB(ev))
+	}
+}
+
+// handlePresenceBatch dispatches a batched presence frame (S1M-22) to the
+// OnPresence handler, one callback per event in batch order. A nil or empty
+// batch calls nothing; each event rides the same conversion and handler the
+// single-event frame uses, so mixed single/batch frames on one connection
+// are indistinguishable at the handler level.
+func (c *client) handlePresenceBatch(batch *clientpb.PresenceBatch) {
+	if batch == nil {
+		return
+	}
+	c.handlerMu.RLock()
+	handler := c.presenceHandler
+	c.handlerMu.RUnlock()
+	if handler == nil {
+		return
+	}
+	for _, ev := range batch.GetEvents() {
+		if ev == nil {
+			continue
+		}
 		handler(presenceEventFromPB(ev))
 	}
 }
