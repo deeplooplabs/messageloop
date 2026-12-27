@@ -10,7 +10,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/lynxland/lynx"
 	kcpgo "github.com/xtaci/kcp-go/v5"
 
 	"github.com/deeplooplabs/messageloop/internal/log"
@@ -41,7 +40,8 @@ const DefaultWriteTimeout = 10 * time.Second
 // a messaging session regularly has multiple max-size frames in flight.
 const DefaultWindowSize = 256
 
-// Server is a lynx.Service that accepts TLS-secured KCP client sessions.
+// Server accepts TLS-secured KCP client sessions. Run/Shutdown satisfy the
+// igniti.Unit interface structurally (no framework import needed).
 type Server struct {
 	node    *runtime.Node
 	opts    Options
@@ -81,10 +81,6 @@ func NewServer(opts Options, node *runtime.Node) (*Server, error) {
 	return &Server{node: node, opts: opts, tlsConf: tlsConf, ln: ln}, nil
 }
 
-func (s *Server) Name() string {
-	return "kcp"
-}
-
 func (s *Server) Addr() string {
 	if s == nil {
 		return ""
@@ -97,11 +93,10 @@ func (s *Server) Addr() string {
 	return s.ln.Addr().String()
 }
 
-func (s *Server) Init(lynx.AppContext) error {
-	return nil
-}
-
-func (s *Server) Start(ctx context.Context) error {
+// Run accepts KCP sessions until Close/Shutdown releases the listener (an
+// igniti.Unit-compatible pair with Shutdown — no framework import needed).
+// A stop-induced accept error is normalized to nil.
+func (s *Server) Run(ctx context.Context) error {
 	if s.opts.Insecure && s.opts.TLSCertFile == "" {
 		log.InfoContext(ctx, "starting kcp server with self-signed certificate (insecure)", "addr", s.Addr())
 	} else {
@@ -122,7 +117,9 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 }
 
-func (s *Server) Stop(ctx context.Context) error {
+// Shutdown releases the pre-bound KCP listener. Idempotent: Close clears the
+// listener under the mutex, so a second call returns nil.
+func (s *Server) Shutdown(ctx context.Context) error {
 	log.InfoContext(ctx, "stopping kcp server", "addr", s.Addr())
 	return s.Close()
 }
@@ -139,5 +136,3 @@ func (s *Server) Close() error {
 	s.ln = nil
 	return err
 }
-
-var _ lynx.Service = (*Server)(nil)

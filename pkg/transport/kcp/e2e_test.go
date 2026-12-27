@@ -33,7 +33,7 @@ func startTestKCPServer(t *testing.T, node *runtime.Node, shards ...int) *kcp.Se
 	ctx, cancel := context.WithCancel(t.Context())
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- server.Start(ctx)
+		errCh <- server.Run(ctx)
 	}()
 	t.Cleanup(func() {
 		cancel()

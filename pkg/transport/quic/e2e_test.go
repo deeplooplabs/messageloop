@@ -29,7 +29,7 @@ func startTestQUICServer(t *testing.T, node *runtime.Node) *quic.Server {
 	ctx, cancel := context.WithCancel(t.Context())
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- server.Start(ctx)
+		errCh <- server.Run(ctx)
 	}()
 	t.Cleanup(func() {
 		cancel()

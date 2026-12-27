@@ -4,21 +4,26 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
+	"github.com/deeplooplabs/igniti"
+	ignitihttp "github.com/deeplooplabs/igniti/contrib/builtin/http"
 	"github.com/deeplooplabs/igniti/contrib/registry"
 	registryredis "github.com/deeplooplabs/igniti/contrib/registry-redis"
-	"github.com/lynxland/lynx"
-	"github.com/lynxland/lynx/contrib/zap"
-	lynxhttp "github.com/lynxland/lynx/server/http"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/redis/go-redis/v9"
+	slogzap "github.com/samber/slog-zap/v2"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/deeplooplabs/messageloop/internal/cluster"
 	"github.com/deeplooplabs/messageloop/internal/config"
@@ -36,222 +41,324 @@ import (
 )
 
 func main() {
-	runner := lynx.NewRunner(func(app lynx.App) error {
-		cfg := &config.Config{}
-		if err := app.Config().Unmarshal(cfg); err != nil {
-			return err
-		}
-		if err := cfg.Validate(); err != nil {
-			return fmt.Errorf("invalid config: %w", err)
-		}
-		warnPlaceholderCredentials(cfg)
-		warnCellRoutingConfig(cfg)
+	if err := run(context.Background()); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+}
 
-		// Startup fd preflight (S1M-04, design §3.5): raise the soft
-		// RLIMIT_NOFILE to the hard limit when the configured connection
-		// ceiling needs it, refuse startup when even the hard limit falls
-		// short, and always log the effective limits with a GOMEMLIMIT
-		// sizing hint.
-		if err := preflightFileDescriptors(cfg.Server.Limits.MaxConnections); err != nil {
-			return err
-		}
+func run(ctx context.Context) error {
+	fs := flag.NewFlagSet("messageloop", flag.ContinueOnError)
+	configPath := fs.String("config", "", "config file path")
+	fs.StringVar(configPath, "c", "", "config file path (shorthand)")
+	logLevel := fs.String("log-level", "", "log level, default info")
+	if err := fs.Parse(os.Args[1:]); err != nil {
+		return err
+	}
 
-		node := runtime.NewNode(&cfg.Server)
-		// cluster.resume_window (S1M-10): the detached retention window the
-		// session expiry timers read. NewNode defaults it to 10m; an explicit
-		// value overrides (0 disables the detached retention timer), and an
-		// empty or unparsable value keeps the default (Validate rejects the
-		// latter before startup reaches here).
-		if d, err := time.ParseDuration(cfg.Cluster.ResumeWindow); err == nil {
-			node.SetResumeWindow(d)
-		}
-		// cluster.offset_flush_interval (S1M-13): the periodic offsets-HASH
-		// flush period the node's flush loop ticks at. NewNode defaults it to
-		// 60s; an explicit value overrides, and an explicit 0 disables ONLY
-		// the periodic flush (the detach write stays — it is then the
-		// offsets' only persistence point). Deliberately not
-		// clusterDurationOr: that helper would swallow a configured 0.
-		if d, err := time.ParseDuration(cfg.Cluster.OffsetFlushInterval); err == nil {
-			node.SetOffsetFlushInterval(d)
-		}
-		// cluster.projection_flush_interval (S1M-18): the shared channel
-		// projection batch flush period the node's dirty-set loop ticks at.
-		// NewNode defaults it to 1s; an explicit value overrides, and an
-		// explicit 0 disables the batch flush (per-adjustment round trips —
-		// the direct-mode escape hatch). Same parse rule as the offsets key:
-		// a configured 0 must reach the node.
-		if d, err := time.ParseDuration(cfg.Cluster.ProjectionFlushInterval); err == nil {
-			node.SetProjectionFlushInterval(d)
-		}
-		// S1M-14 resume storm limits (design §3.3 resume): the node-level
-		// resume concurrency ceiling and the shared replay budget. NewNode
-		// already defaults both (2000 / 50000); the cluster keys override,
-		// with 0 applying the runtime default (the leave_rate form — an
-		// operator cannot get a ceiling-less node by spelling 0).
-		node.SetMaxConcurrentResumes(clusterPositiveIntOr(cfg.Cluster.MaxConcurrentResumes, runtime.DefaultMaxConcurrentResumes))
-		node.SetResumeReplayRate(clusterPositiveIntOr(cfg.Cluster.ResumeReplayRate, runtime.DefaultResumeReplayRate))
-		// S1M-19 cell routing (design §3.6): push the resolved cell identity
-		// and the static routing table into the session plane. The connect
-		// and resume checkpoints read this package-level snapshot; it is
-		// installed here — before any listener can accept a Connect — and
-		// never mutated again (hot reload is a non-goal). An empty cluster
-		// .cells table leaves the checkpoints pass-through (the rollback
-		// invariant) while the Connected echo still carries the identity.
-		session.SetCellRouting(session.CellRouting{
-			CellID: cfg.Cluster.ResolveCellID(),
-			Cells:  cfg.Cluster.Cells,
-		})
-		reg := prometheus.NewRegistry()
-		reg.MustRegister(
-			collectors.NewGoCollector(),
-			collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
-		)
-		metricsRegisterer := prometheus.Registerer(reg)
-		if cfg.Cluster.Enabled && cfg.Cluster.NodeID != "" {
-			// Tag every messageloop metric with the configured node_id so
-			// multi-node deployments can be aggregated per node.
-			metricsRegisterer = prometheus.WrapRegistererWith(prometheus.Labels{"node_id": cfg.Cluster.NodeID}, reg)
-		}
-		metrics := mlmetrics.NewMetrics(metricsRegisterer)
-		node.SetMetrics(metrics)
+	cfg, err := config.Load(config.Config{}, config.WithFile(*configPath))
+	if err != nil {
+		return err
+	}
 
-		cluster, err := setupCluster(cfg, node, metrics)
-		if err != nil {
-			return err
-		}
-		node.SetCluster(cluster)
-		if cluster.Enabled() && cluster.Backend() == "redis" {
-			// Presence state lives in Redis; wire the store explicitly at
-			// assembly time so the setupCluster side effect is visible here.
-			node.SetPresenceStore(redisbroker.NewPresenceStore(cfg.Broker.Redis))
-		}
+	// Build the logger before Validate so every startup warning (the
+	// heartbeat sanity check, the placeholder credentials, the cell table
+	// warning, the fd preflight line) lands in the same zap core as the
+	// runtime logs — exactly where the former lynx logger provider put them.
+	logger, syncFn, err := newLogger(*logLevel)
+	if err != nil {
+		return err
+	}
+	// The application's explicit assembly-point assignment (the framework
+	// itself never calls slog.SetDefault): this is the fallback anchor
+	// internal/log reads, so every log.WarnContext/ErrorContext call site
+	// writes to this logger.
+	slog.SetDefault(logger)
+	defer syncFn()
 
-		broker, err := newBroker(cfg)
-		if err != nil {
-			return err
-		}
-		node.SetBroker(broker)
-		// Wire the shared metrics into the broker when it supports them (the
-		// Redis broker counts live-drop seq gaps, D3); the memory broker does
-		// not implement SetMetrics and stays unwired.
-		if metricsAware, ok := broker.(interface{ SetMetrics(*mlmetrics.Metrics) }); ok {
-			metricsAware.SetMetrics(metrics)
-		}
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("invalid config: %w", err)
+	}
+	warnPlaceholderCredentials(&cfg)
+	warnCellRoutingConfig(&cfg)
 
-		// The health endpoint probes Redis connectivity whenever the broker
-		// can ping — including the non-cluster Redis-broker topology (P1-19):
-		// a Redis outage must turn /health 503 instead of serving 200.
-		if pinger, ok := broker.(interface{ Ping(context.Context) error }); ok {
-			node.SetHealthCheck(pinger.Ping)
-		}
+	// Startup fd preflight (S1M-04, design §3.5): raise the soft
+	// RLIMIT_NOFILE to the hard limit when the configured connection
+	// ceiling needs it, refuse startup when even the hard limit falls
+	// short, and always log the effective limits with a GOMEMLIMIT
+	// sizing hint.
+	if err := preflightFileDescriptors(cfg.Server.Limits.MaxConnections); err != nil {
+		return err
+	}
 
-		// Service registry discovery stack (v1.1 PR-A, design §4.7). The
-		// Resolver is held by main and closed on shutdown; the proxies hand
-		// it to ServiceProxy instances via SetupProxy, which reject a
-		// service-type config when it is nil (registry disabled).
-		registryResolver, registryDisc, registryRedisClient, err := newRegistryResolver(cfg)
-		if err != nil {
-			return err
-		}
+	node := runtime.NewNode(&cfg.Server)
+	// cluster.resume_window (S1M-10): the detached retention window the
+	// session expiry timers read. NewNode defaults it to 10m; an explicit
+	// value overrides (0 disables the detached retention timer), and an
+	// empty or unparsable value keeps the default (Validate rejects the
+	// latter before startup reaches here).
+	if d, err := time.ParseDuration(cfg.Cluster.ResumeWindow); err == nil {
+		node.SetResumeWindow(d)
+	}
+	// cluster.offset_flush_interval (S1M-13): the periodic offsets-HASH
+	// flush period the node's flush loop ticks at. NewNode defaults it to
+	// 60s; an explicit value overrides, and an explicit 0 disables ONLY
+	// the periodic flush (the detach write stays — it is then the
+	// offsets' only persistence point). Deliberately not
+	// clusterDurationOr: that helper would swallow a configured 0.
+	if d, err := time.ParseDuration(cfg.Cluster.OffsetFlushInterval); err == nil {
+		node.SetOffsetFlushInterval(d)
+	}
+	// cluster.projection_flush_interval (S1M-18): the shared channel
+	// projection batch flush period the node's dirty-set loop ticks at.
+	// NewNode defaults it to 1s; an explicit value overrides, and an
+	// explicit 0 disables the batch flush (per-adjustment round trips —
+	// the direct-mode escape hatch). Same parse rule as the offsets key:
+	// a configured 0 must reach the node.
+	if d, err := time.ParseDuration(cfg.Cluster.ProjectionFlushInterval); err == nil {
+		node.SetProjectionFlushInterval(d)
+	}
+	// S1M-14 resume storm limits (design §3.3 resume): the node-level
+	// resume concurrency ceiling and the shared replay budget. NewNode
+	// already defaults both (2000 / 50000); the cluster keys override,
+	// with 0 applying the runtime default (the leave_rate form — an
+	// operator cannot get a ceiling-less node by spelling 0).
+	node.SetMaxConcurrentResumes(clusterPositiveIntOr(cfg.Cluster.MaxConcurrentResumes, runtime.DefaultMaxConcurrentResumes))
+	node.SetResumeReplayRate(clusterPositiveIntOr(cfg.Cluster.ResumeReplayRate, runtime.DefaultResumeReplayRate))
+	// S1M-19 cell routing (design §3.6): push the resolved cell identity
+	// and the static routing table into the session plane. The connect
+	// and resume checkpoints read this package-level snapshot; it is
+	// installed here — before any listener can accept a Connect — and
+	// never mutated again (hot reload is a non-goal). An empty cluster
+	// .cells table leaves the checkpoints pass-through (the rollback
+	// invariant) while the Connected echo still carries the identity.
+	session.SetCellRouting(session.CellRouting{
+		CellID: cfg.Cluster.ResolveCellID(),
+		Cells:  cfg.Cluster.Cells,
+	})
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+	)
+	metricsRegisterer := prometheus.Registerer(reg)
+	if cfg.Cluster.Enabled && cfg.Cluster.NodeID != "" {
+		// Tag every messageloop metric with the configured node_id so
+		// multi-node deployments can be aggregated per node.
+		metricsRegisterer = prometheus.WrapRegistererWith(prometheus.Labels{"node_id": cfg.Cluster.NodeID}, reg)
+	}
+	metrics := mlmetrics.NewMetrics(metricsRegisterer)
+	node.SetMetrics(metrics)
 
-		if err = setupProxy(cfg, node, registryResolver); err != nil {
-			return err
-		}
+	cluster, err := setupCluster(&cfg, node, metrics)
+	if err != nil {
+		return err
+	}
+	node.SetCluster(cluster)
+	if cluster.Enabled() && cluster.Backend() == "redis" {
+		// Presence state lives in Redis; wire the store explicitly at
+		// assembly time so the setupCluster side effect is visible here.
+		node.SetPresenceStore(redisbroker.NewPresenceStore(cfg.Broker.Redis))
+	}
 
-		grpcServers, err := prepareGRPCServers(cfg, node, metrics.ServerAPIAuthRequests, metrics.ServerAPIRPCs)
-		if err != nil {
-			return err
-		}
+	broker, err := newBroker(&cfg)
+	if err != nil {
+		return err
+	}
+	node.SetBroker(broker)
+	// Wire the shared metrics into the broker when it supports them (the
+	// Redis broker counts live-drop seq gaps, D3); the memory broker does
+	// not implement SetMetrics and stays unwired.
+	if metricsAware, ok := broker.(interface{ SetMetrics(*mlmetrics.Metrics) }); ok {
+		metricsAware.SetMetrics(metrics)
+	}
 
-		wsServer := newWebSocketServer(cfg, node, app.Logger())
-		adminServer := newAdminServer(cfg, node, reg, registryDisc)
-		quicServer, err := newQUICServer(cfg, node)
-		if err != nil {
-			return err
-		}
-		kcpServer, err := newKCPServer(cfg, node)
-		if err != nil {
-			return err
-		}
+	// The health endpoint probes Redis connectivity whenever the broker
+	// can ping — including the non-cluster Redis-broker topology (P1-19):
+	// a Redis outage must turn /health 503 instead of serving 200.
+	if pinger, ok := broker.(interface{ Ping(context.Context) error }); ok {
+		node.SetHealthCheck(pinger.Ping)
+	}
 
-		app.OnPreStart(node.Run)
-		components := []lynx.Service{wsServer, adminServer}
-		components = append(components, grpcServers.Components()...)
+	// Service registry discovery stack (v1.1 PR-A, design §4.7). The
+	// Resolver is held by main and closed on shutdown; the proxies hand
+	// it to ServiceProxy instances via SetupProxy, which reject a
+	// service-type config when it is nil (registry disabled).
+	registryResolver, registryDisc, registryRedisClient, err := newRegistryResolver(&cfg)
+	if err != nil {
+		return err
+	}
+
+	if err = setupProxy(&cfg, node, registryResolver); err != nil {
+		return err
+	}
+
+	grpcServers, err := prepareGRPCServers(&cfg, node, metrics.ServerAPIAuthRequests, metrics.ServerAPIRPCs)
+	if err != nil {
+		return err
+	}
+
+	wsServer := newWebSocketServer(&cfg, node, logger)
+	adminServer, err := newAdminServer(&cfg, node, reg, registryDisc)
+	if err != nil {
+		return err
+	}
+	quicServer, err := newQUICServer(&cfg, node)
+	if err != nil {
+		return err
+	}
+	kcpServer, err := newKCPServer(&cfg, node)
+	if err != nil {
+		return err
+	}
+
+	// The units. Run/Shutdown satisfy igniti.Unit structurally — the
+	// transport packages import no framework.
+	nodeUnit := igniti.NewUnit(node.Run, func(context.Context) error {
+		// Step 4 of the drain protocol runs here (the lifecycle shutdown
+		// phase, after the drain function): the existing cluster shutdown
+		// flow (cluster teardown, proxy router close, and a final no-op
+		// DrainAll sweep for any session that slipped past step 1). The
+		// node bounds itself at runtime.DefaultShutdownTimeout.
+		node.Shutdown()
+		return nil
+	})
+	units := []igniti.Unit{
+		igniti.Named("node", nodeUnit),
+		// The admin listener stays up through the whole drain (its Shutdown
+		// only runs in the shutdown phase) so the draining state stays
+		// observable via /health 503 and /metrics.
+		igniti.Named("admin-http", adminServer),
+		igniti.Named("websocket", wsServer),
+		igniti.Named("grpc-client", grpcServers.client),
+		igniti.Named("grpc-api", grpcServers.admin),
+	}
+	if quicServer != nil {
+		units = append(units, igniti.Named("quic", quicServer))
+	}
+	if kcpServer != nil {
+		units = append(units, igniti.Named("kcp", kcpServer))
+	}
+
+	// S1M-15 drain protocol (design §3.3:304-313): SIGTERM always drains —
+	// there is no second mode. The fixed four-step order:
+	//  1. readiness 0 (/health 503) + close every client listener so no new
+	//     session can start; the admin HTTP listener stays up (its unit
+	//     Shutdown only runs in the later shutdown phase) so the draining
+	//     state stays observable.
+	//  2. every session gets Redirect{DRAIN, retry_after uniform in
+	//     [0, drain_window)} and is closed with 3516 — Redirect first, then
+	//     the disconnect (the client does the stagger via retry_after).
+	//  3. wait drain_window + close grace, then the DrainAll(3516) fallback.
+	//  4. the existing cluster shutdown flow (node.Shutdown, unchanged —
+	//     it now runs as the node unit's Shutdown, after this function).
+	// Steps 1-3 live in the drain function below; the drain-func budget
+	// (config.ProcessShutdownBudget) covers them, the node unit's Shutdown
+	// (step 4) and the registry closers run afterwards under their own 10s
+	// and 5s budgets — worst case 45s end to end, and the realistic path is
+	// unchanged (Validate keeps drain_window + 10s ≤ 30s).
+	drainWindow := config.DefaultShutdownDrainWindow
+	if d, err := time.ParseDuration(cfg.Server.Shutdown.DrainWindow); err == nil && d > 0 {
+		drainWindow = d
+	}
+	drainFn := func(ctx context.Context) error {
+		// Step 1: flip readiness and stop accepting new connections.
+		node.BeginDrain()
+		// Close the WebSocket listener first (the lifecycle Shutdown would
+		// only run after the drain function; http.Server.Shutdown is
+		// idempotent and hijacked WS connections are unaffected by it).
+		// Then release the pre-bound gRPC / QUIC / KCP listeners.
+		_ = wsServer.Shutdown(ctx)
+		grpcServers.Close()
 		if quicServer != nil {
-			components = append(components, quicServer)
+			_ = quicServer.Close()
 		}
 		if kcpServer != nil {
-			components = append(components, kcpServer)
+			_ = kcpServer.Close()
 		}
-		app.Register(components...)
-		// S1M-15 drain protocol (design §3.3:304-313): SIGTERM always drains —
-		// there is no second mode. The fixed four-step order:
-		//  1. readiness 0 (/health 503) + close every client listener so no new
-		//     session can start; the admin HTTP listener stays up (lynx closes
-		//     it after PreStop) so the draining state stays observable.
-		//  2. every session gets Redirect{DRAIN, retry_after uniform in
-		//     [0, drain_window)} and is closed with 3516 — Redirect first, then
-		//     the disconnect (the client does the stagger via retry_after).
-		//  3. wait drain_window + close grace, then the DrainAll(3516) fallback.
-		//  4. the existing cluster shutdown flow (node.Shutdown, unchanged).
-		// Validate guarantees drain_window + 10s fits the shutdown budget below,
-		// so the sequence can never be cut off by the termination grace period.
-		drainWindow := config.DefaultShutdownDrainWindow
-		if d, err := time.ParseDuration(cfg.Server.Shutdown.DrainWindow); err == nil && d > 0 {
-			drainWindow = d
-		}
-		app.OnPreStop(func(ctx context.Context) error {
-			// Step 1: flip readiness and stop accepting new connections.
-			node.BeginDrain()
-			// Close the WebSocket listener first (the lynx-registered Stop would
-			// only run after this hook; http.Server.Shutdown is idempotent and
-			// hijacked WS connections are unaffected by it). Then release the
-			// pre-bound gRPC / QUIC / KCP listeners as today.
-			_ = wsServer.Stop(ctx)
-			grpcServers.Close()
-			if quicServer != nil {
-				_ = quicServer.Close()
-			}
-			if kcpServer != nil {
-				_ = kcpServer.Close()
-			}
-			// Steps 2+3: Redirect{DRAIN}+3516 per session, wait for the drain
-			// window plus the close grace, then the DrainAll fallback.
-			node.DrainSessions(drainWindow)
-			// Step 4: the existing shutdown flow (cluster teardown, proxy
-			// router close, and a final no-op DrainAll sweep for any session
-			// that slipped past step 1).
-			node.Shutdown()
-			// Stop the registry last: resolver watch goroutines, then the
-			// backend's Pub/Sub watchers, then the dedicated client pool.
-			// registryredis.New received a caller-built client, so its Close
-			// does not close it — each layer is torn down explicitly (design
-			// §4.7).
-			if registryResolver != nil {
-				_ = registryResolver.Close()
-			}
-			if registryDisc != nil {
-				_ = registryDisc.Close()
-			}
-			if registryRedisClient != nil {
-				_ = registryRedisClient.Close()
-			}
-			return nil
-		})
-
+		// Steps 2+3: Redirect{DRAIN}+3516 per session, wait for the drain
+		// window plus the close grace, then the DrainAll fallback.
+		node.DrainSessions(drainWindow)
 		return nil
-	},
-		lynx.WithName("MessageLoop"),
-		lynx.WithBindFlagsFunc(lynx.DefaultBindFlagsFunc),
-		lynx.WithBindConfigFunc(bindConfigWithEnv),
-		// The process termination budget: config.Validate's drain_window rule
-		// (drain_window + 10s ≤ budget) reads the same constant, so the
-		// drain can never exceed the supervisor's grace period.
-		lynx.WithShutdownTimeout(config.ProcessShutdownBudget),
-		lynx.WithLoggerProvider(zap.NewLogger),
-	)
+	}
 
-	runner.Run()
+	// Stop the registry last: the Resolver's watch goroutines, then the
+	// backend's Pub/Sub watchers, then the dedicated client pool — LIFO of
+	// the registration order below. registryredis.New received a
+	// caller-built client, so its Close does not close it — each layer is
+	// torn down explicitly (design §4.7).
+	var registryClosers []igniti.Closer
+	if registryRedisClient != nil {
+		registryClosers = append(registryClosers, igniti.CloseFunc(func(context.Context) error {
+			return registryRedisClient.Close()
+		}))
+	}
+	if registryDisc != nil {
+		registryClosers = append(registryClosers, igniti.CloseFunc(func(context.Context) error {
+			return registryDisc.Close()
+		}))
+	}
+	if registryResolver != nil {
+		registryClosers = append(registryClosers, igniti.CloseFunc(func(context.Context) error {
+			return registryResolver.Close()
+		}))
+	}
+
+	// The termination budgets, in three segments since the igniti migration
+	// (the ProcessShutdownBudget doc comment in internal/config carries the
+	// same story):
+	//  - drain-func budget (30s): the four-step drain's steps 1-3 —
+	//    config.Validate guarantees drain_window + 10s fits inside it.
+	//  - shutdown budget (10s): node.Shutdown bounds itself at
+	//    runtime.DefaultShutdownTimeout (10s); already-stopped listeners
+	//    are immediate.
+	//  - close budget (5s, igniti's default): the registry teardown LIFO.
+	return igniti.Run(ctx, units,
+		igniti.WithLogger(logger),
+		igniti.WithDrainFuncTimeout(config.ProcessShutdownBudget),
+		igniti.WithShutdownTimeout(10*time.Second),
+		igniti.WithDrain(drainFn),
+		igniti.WithClosers(registryClosers...),
+	)
+}
+
+// newLogger builds the process logger: zap production output wrapped by the
+// slog-zap bridge, level from --log-level (empty = info). The zap config
+// mirrors the former lynx contrib/zap provider byte for byte: production
+// encoding with sampling explicitly disabled (no silent error-log drops at
+// high throughput) and ISO8601 timestamps. An unrecognized level is a
+// startup error. The returned sync function flushes the zap buffers.
+func newLogger(level string) (*slog.Logger, func(), error) {
+	var slogLevel slog.Level
+	var zapLevel zapcore.Level
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "", "info":
+		slogLevel, zapLevel = slog.LevelInfo, zapcore.InfoLevel
+	case "debug":
+		slogLevel, zapLevel = slog.LevelDebug, zapcore.DebugLevel
+	case "warn", "warning":
+		slogLevel, zapLevel = slog.LevelWarn, zapcore.WarnLevel
+	case "error":
+		slogLevel, zapLevel = slog.LevelError, zapcore.ErrorLevel
+	default:
+		return nil, nil, fmt.Errorf("unrecognized log level %q (expected debug, info, warn or error)", level)
+	}
+	zapConfig := zap.NewProductionConfig()
+	zapConfig.Level = zap.NewAtomicLevelAt(zapLevel)
+	// Explicitly disable the production-default sampling (first 100 entries
+	// per level, then 1 in 100): high-throughput error logs must not be
+	// silently dropped, and the config never exposed a sampler to tune.
+	zapConfig.Sampling = nil
+	zapConfig.EncoderConfig.EncodeTime = zapcore.ISO8601TimeEncoder
+	zapL, err := zapConfig.Build()
+	if err != nil {
+		return nil, nil, fmt.Errorf("build zap logger: %w", err)
+	}
+	// The level gate rides the slog handler (like the former lynx provider):
+	// a handler-side Info default would drop debug records before they ever
+	// reach a debug-enabled zap core.
+	handler := slogzap.Option{Level: slogLevel, Logger: zapL}.NewZapHandler()
+	return slog.New(handler), func() { _ = zapL.Sync() }, nil
 }
 
 // normalizeClusterOptions validates and normalizes cluster options from the
@@ -624,14 +731,16 @@ func newKCPServer(cfg *config.Config, node *runtime.Node) (*kcp.Server, error) {
 	return kcp.NewServer(opts, node)
 }
 
-// newAdminServer builds the HTTP admin server component (health + metrics,
-// plus the registry directory API when registry discovery is enabled). When
+// newAdminServer builds the HTTP admin server unit (health + metrics, plus
+// the registry directory API when registry discovery is enabled). The
+// listener binds at assembly time, so a port conflict fails startup
+// synchronously like the pre-bound client listeners do. When
 // server.http.auth_token is set, every endpoint except /health requires a
 // matching Bearer token. A non-loopback bind without a token is a
 // config.Validate error (G5 fail-closed startup gate), so no
 // unauthenticated non-loopback bind can reach runtime — the registry
 // mutation endpoints lean on that same guard.
-func newAdminServer(cfg *config.Config, node *runtime.Node, reg *prometheus.Registry, registryDisc *registryredis.Client) *lynxhttp.Server {
+func newAdminServer(cfg *config.Config, node *runtime.Node, reg *prometheus.Registry, registryDisc *registryredis.Client) (*ignitihttp.Unit, error) {
 	adminAddr := cfg.Server.Http.Addr
 	if adminAddr == "" {
 		adminAddr = "127.0.0.1:8080"
@@ -650,7 +759,20 @@ func newAdminServer(cfg *config.Config, node *runtime.Node, reg *prometheus.Regi
 	if token := cfg.Server.Http.AuthToken; token != "" {
 		handler = bearerAuthHandler(token, handler)
 	}
-	return lynxhttp.NewServer(handler, lynxhttp.WithAddr(adminAddr))
+	ln, err := net.Listen("tcp", adminAddr)
+	if err != nil {
+		return nil, fmt.Errorf("listen admin http %s: %w", adminAddr, err)
+	}
+	// ReadHeaderTimeout mitigates slowloris-style header attacks on the
+	// admin listener (the same guard the WebSocket listener carries).
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	// The returned unit serves the pre-bound listener; its Shutdown
+	// (graceful, budget-bounded) runs in the lifecycle shutdown phase —
+	// after the drain function has kept it up for observability.
+	return ignitihttp.New(srv, ln), nil
 }
 
 // warnPlaceholderCredentials logs a startup warning when a shipped

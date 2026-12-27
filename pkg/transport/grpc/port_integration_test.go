@@ -21,10 +21,10 @@ import (
 func startPreparedServer(t *testing.T, server *grpc.Server) {
 	t.Helper()
 	go func() {
-		_ = server.Start(context.Background())
+		_ = server.Run(context.Background())
 	}()
 	t.Cleanup(func() {
-		_ = server.Stop(context.Background())
+		_ = server.Shutdown(context.Background())
 	})
 }
 

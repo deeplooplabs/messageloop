@@ -53,9 +53,9 @@ type Config struct {
 
 // ClusterConfig configures distributed control-plane wiring.
 type ClusterConfig struct {
-	Enabled bool   `yaml:"enabled" json:"enabled" mapstructure:"enabled"`
-	NodeID  string `yaml:"node_id" json:"node_id" mapstructure:"node_id"`
-	Backend string `yaml:"backend" json:"backend" mapstructure:"backend"`
+	Enabled bool   `yaml:"enabled" json:"enabled" mapstructure:"enabled" env:"MESSAGELOOP_CLUSTER_ENABLED"`
+	NodeID  string `yaml:"node_id" json:"node_id" mapstructure:"node_id" env:"MESSAGELOOP_CLUSTER_NODE_ID"`
+	Backend string `yaml:"backend" json:"backend" mapstructure:"backend" env:"MESSAGELOOP_CLUSTER_BACKEND"`
 	// ResumeWindow is the detached retention window (S1M-10, design §3.2
 	// detached 保留期): a session left Detached is deregistered (release + hub
 	// removal) after this long. Duration string; omitted → the runtime default
@@ -64,30 +64,30 @@ type ClusterConfig struct {
 	// nothing else times a detached handover out, which matches today's
 	// semantics where a Detached session is always resolved synchronously by
 	// the local resume (reattach or explicit close).
-	ResumeWindow string `yaml:"resume_window" json:"resume_window" mapstructure:"resume_window"`
+	ResumeWindow string `yaml:"resume_window" json:"resume_window" mapstructure:"resume_window" env:"MESSAGELOOP_CLUSTER_RESUME_WINDOW"`
 	// NodeLeaseTTL is the node lease liveness horizon (S1M-11, design §3.3
 	// 检测): peers judge a silent incarnation departed after this long, and a
 	// directory error must have aged past it before OnLeave cleanup may fire
 	// (the stable window). Duration string; omitted → the runtime default
 	// (20s); explicit values must parse and be positive. The renewal period
 	// derives from it (TTL/4).
-	NodeLeaseTTL string `yaml:"node_lease_ttl" json:"node_lease_ttl" mapstructure:"node_lease_ttl"`
+	NodeLeaseTTL string `yaml:"node_lease_ttl" json:"node_lease_ttl" mapstructure:"node_lease_ttl" env:"MESSAGELOOP_CLUSTER_NODE_LEASE_TTL"`
 	// MembershipInterval is the base period of the node-lease SCAN that
 	// drives the OnLeave detection (S1M-11); each tick is jittered ±20%.
 	// Duration string; omitted → the runtime default (2s); explicit values
 	// must parse and be positive.
-	MembershipInterval string `yaml:"membership_interval" json:"membership_interval" mapstructure:"membership_interval"`
+	MembershipInterval string `yaml:"membership_interval" json:"membership_interval" mapstructure:"membership_interval" env:"MESSAGELOOP_CLUSTER_MEMBERSHIP_INTERVAL"`
 	// ReconcileInterval is the period of the projection republish and the
 	// node self-audit (S1M-11, design §3.2 自审). Duration string; omitted →
 	// the runtime default (30s); explicit values must parse and be positive.
-	ReconcileInterval string `yaml:"reconcile_interval" json:"reconcile_interval" mapstructure:"reconcile_interval"`
+	ReconcileInterval string `yaml:"reconcile_interval" json:"reconcile_interval" mapstructure:"reconcile_interval" env:"MESSAGELOOP_CLUSTER_RECONCILE_INTERVAL"`
 	// PresenceGrace is the phase-2 boundary of the three-phase death cleanup
 	// (S1M-11, design §3.2:207): T0 + presence_grace is when a dead
 	// incarnation's presence is removed and synthetic leaves emitted, so
 	// sessions recovered elsewhere inside the grace never observe a leave.
 	// Duration string; omitted → the runtime default (60s); explicit values
 	// must parse and be positive.
-	PresenceGrace string `yaml:"presence_grace" json:"presence_grace" mapstructure:"presence_grace"`
+	PresenceGrace string `yaml:"presence_grace" json:"presence_grace" mapstructure:"presence_grace" env:"MESSAGELOOP_CLUSTER_PRESENCE_GRACE"`
 	// OffsetFlushInterval is the periodic flush period of the per-session
 	// offsets HASH (S1M-13, design §3.2:243 / §3.7): once per interval the
 	// node pipelines HSET+PEXPIRE for every session whose Max Written
@@ -96,7 +96,7 @@ type ClusterConfig struct {
 	// non-negative. 0 disables ONLY the periodic flush — the detach-time
 	// write stays (a 0 deployment's intent is to shed the periodic Redis
 	// load, not to remove the offsets' only persistence point).
-	OffsetFlushInterval string `yaml:"offset_flush_interval" json:"offset_flush_interval" mapstructure:"offset_flush_interval"`
+	OffsetFlushInterval string `yaml:"offset_flush_interval" json:"offset_flush_interval" mapstructure:"offset_flush_interval" env:"MESSAGELOOP_CLUSTER_OFFSET_FLUSH_INTERVAL"`
 	// ProjectionFlushInterval is the period of the shared channel projection
 	// batch flush (S1M-18, design §3.4:353): per-subscription adjustments
 	// accumulate into a node-local dirty set and are flushed once per
@@ -105,35 +105,35 @@ type ClusterConfig struct {
 	// values must parse and be non-negative. 0 disables the batch flush and
 	// falls back to one round trip per subscription adjustment (the test /
 	// direct-mode escape hatch).
-	ProjectionFlushInterval string `yaml:"projection_flush_interval" json:"projection_flush_interval" mapstructure:"projection_flush_interval"`
+	ProjectionFlushInterval string `yaml:"projection_flush_interval" json:"projection_flush_interval" mapstructure:"projection_flush_interval" env:"MESSAGELOOP_CLUSTER_PROJECTION_FLUSH_INTERVAL"`
 	// LeaveRate caps the synthetic presence leaves of the cleanup phase 2
 	// (S1M-11), per second. Omitted → the runtime default (2000); explicit
 	// values must be non-negative (0 applies the default).
-	LeaveRate int `yaml:"leave_rate" json:"leave_rate" mapstructure:"leave_rate"`
+	LeaveRate int `yaml:"leave_rate" json:"leave_rate" mapstructure:"leave_rate" env:"MESSAGELOOP_CLUSTER_LEAVE_RATE"`
 	// TakeoverTimeout is the command-bus budget of the takeover command
 	// family (S1M-14, design §3.3 resume: cluster.takeover_timeout): a dead
 	// owner's takeover fails in this budget instead of hanging the full
 	// generic command timeout. Duration string; omitted → the bus default
 	// (2s); explicit values must parse and be positive.
-	TakeoverTimeout string `yaml:"takeover_timeout" json:"takeover_timeout" mapstructure:"takeover_timeout"`
+	TakeoverTimeout string `yaml:"takeover_timeout" json:"takeover_timeout" mapstructure:"takeover_timeout" env:"MESSAGELOOP_CLUSTER_TAKEOVER_TIMEOUT"`
 	// MaxConcurrentResumes is the per-node resume concurrency ceiling
 	// (S1M-14, design §3.3 resume: cluster.max_concurrent_resumes): it spans
 	// from the resume lease read to the completion of subscription recovery.
 	// Over-limit resumes are refused with Redirect{SERVER_BUSY} + 3515
 	// before any cluster state is touched. Omitted → the runtime default
 	// (2000); explicit values must be non-negative (0 applies the default).
-	MaxConcurrentResumes int `yaml:"max_concurrent_resumes" json:"max_concurrent_resumes" mapstructure:"max_concurrent_resumes"`
+	MaxConcurrentResumes int `yaml:"max_concurrent_resumes" json:"max_concurrent_resumes" mapstructure:"max_concurrent_resumes" env:"MESSAGELOOP_CLUSTER_MAX_CONCURRENT_RESUMES"`
 	// ResumeReplayRate is the node-level shared rate budget (items/s) of all
 	// history replays (S1M-14, design §3.3 resume: cluster.resume_replay_rate).
 	// Replays that cannot get budget block inside their own resume slot.
 	// Omitted → the runtime default (50000); explicit values must be
 	// non-negative (0 applies the default).
-	ResumeReplayRate int `yaml:"resume_replay_rate" json:"resume_replay_rate" mapstructure:"resume_replay_rate"`
+	ResumeReplayRate int `yaml:"resume_replay_rate" json:"resume_replay_rate" mapstructure:"resume_replay_rate" env:"MESSAGELOOP_CLUSTER_RESUME_REPLAY_RATE"`
 	// CellID is cluster.cell_id (S1M-19, design §3.6:435): this process's
 	// cell identity — echoed to clients on Connected and compared against the
 	// resume echo and the cluster.cells entries. Omitted → DefaultCellID
 	// ("default").
-	CellID string `yaml:"cell_id" json:"cell_id" mapstructure:"cell_id"`
+	CellID string `yaml:"cell_id" json:"cell_id" mapstructure:"cell_id" env:"MESSAGELOOP_CLUSTER_CELL_ID"`
 	// Cells is cluster.cells (S1M-19, design §3.6:436): the deployment's
 	// cell routing table, one entry per cell. Empty (the default) disables
 	// cell routing entirely — both session-plane routing checkpoints pass
@@ -144,10 +144,10 @@ type ClusterConfig struct {
 	// (at least 32 bytes). Exactly one of HMACKey / HMACKeyFile must be set
 	// when the cluster is enabled. The key never enters Redis, logs, or
 	// metrics labels.
-	HMACKey string `yaml:"hmac_key" json:"hmac_key" mapstructure:"hmac_key"`
+	HMACKey string `yaml:"hmac_key" json:"hmac_key" mapstructure:"hmac_key" env:"MESSAGELOOP_CLUSTER_HMAC_KEY"`
 	// HMACKeyFile points to a file holding the HMAC key; a single trailing
 	// newline is trimmed when the file is read at startup.
-	HMACKeyFile string `yaml:"hmac_key_file" json:"hmac_key_file" mapstructure:"hmac_key_file"`
+	HMACKeyFile string `yaml:"hmac_key_file" json:"hmac_key_file" mapstructure:"hmac_key_file" env:"MESSAGELOOP_CLUSTER_HMAC_KEY_FILE"`
 }
 
 // DefaultCellID is the cluster.cell_id default (S1M-19, design §3.6:435):
@@ -395,16 +395,16 @@ type Server struct {
 	Http        HttpServer `yaml:"http" json:"http" mapstructure:"http"`
 	API         ServerAPI  `yaml:"api" json:"api" mapstructure:"api"`
 	Heartbeat   Heartbeat  `yaml:"heartbeat" json:"heartbeat" mapstructure:"heartbeat"`
-	RPCTimeout  string     `yaml:"rpc_timeout" json:"rpc_timeout" mapstructure:"rpc_timeout"` // default: "30s"
+	RPCTimeout  string     `yaml:"rpc_timeout" json:"rpc_timeout" mapstructure:"rpc_timeout" env:"MESSAGELOOP_SERVER_RPC_TIMEOUT"` // default: "30s"
 	Limits      Limits     `yaml:"limits" json:"limits" mapstructure:"limits"`
-	RequireAuth bool       `yaml:"require_auth" json:"require_auth" mapstructure:"require_auth"` // Reject connections with empty token
+	RequireAuth bool       `yaml:"require_auth" json:"require_auth" mapstructure:"require_auth" env:"MESSAGELOOP_SERVER_REQUIRE_AUTH"` // Reject connections with empty token
 	// Namespace is the static namespace fallback for sessions whose auth
 	// proxy does not return one (proxy.UserInfo.namespace). Multi-tenant
 	// isolation is enforced at the session boundary: every client-visible
 	// channel must live under the session's namespace ("ns:topic"). When
 	// require_auth is disabled there is no auth proxy to supply a namespace,
 	// so a non-empty server.namespace is required.
-	Namespace string   `yaml:"namespace" json:"namespace" mapstructure:"namespace"`
+	Namespace string   `yaml:"namespace" json:"namespace" mapstructure:"namespace" env:"MESSAGELOOP_SERVER_NAMESPACE"`
 	Presence  Presence `yaml:"presence" json:"presence" mapstructure:"presence"`
 	// Authorizer is the single authorization table (PR-KA-A4 §6): pattern →
 	// allow lists / deny_all / Effects. It replaces the old server.acl and
@@ -451,12 +451,12 @@ type ShutdownConfig struct {
 	// step 3). Empty means the DefaultShutdownDrainWindow default; Validate
 	// requires drain_window + ShutdownDrainValidationHeadroom to stay within
 	// ProcessShutdownBudget so the drain always fits the termination grace.
-	DrainWindow string `yaml:"drain_window" json:"drain_window" mapstructure:"drain_window"`
+	DrainWindow string `yaml:"drain_window" json:"drain_window" mapstructure:"drain_window" env:"MESSAGELOOP_SERVER_SHUTDOWN_DRAIN_WINDOW"`
 }
 
 // S1M-15 drain constants (design §3.3:304-313, :440, :716). They live in the
-// config package so the Validate rule and cmd/server's lynx shutdown budget
-// read one source and cannot drift.
+// config package so the Validate rule and cmd/server's igniti drain-func
+// budget read one source and cannot drift.
 const (
 	// DefaultShutdownDrainWindow is the server.shutdown.drain_window default:
 	// the retry_after ceiling and the connection-close wait of the drain.
@@ -469,9 +469,14 @@ const (
 	// 的关闭预算"): the 5s close grace plus ~5s for the existing cluster
 	// shutdown that runs after the drain.
 	ShutdownDrainValidationHeadroom = 10 * time.Second
-	// ProcessShutdownBudget is the process termination budget passed to
-	// lynx.WithShutdownTimeout by cmd/server. Validate rejects a
-	// server.shutdown.drain_window whose drain would not fit inside it.
+	// ProcessShutdownBudget is the drain-func budget cmd/server passes to
+	// igniti.WithDrainFuncTimeout: it must cover the drain's steps 1-3
+	// (readiness flip + listener close, Redirect{DRAIN}+3516, drain_window +
+	// close grace + DrainAll fallback). The node shutdown and the registry
+	// closers run afterwards under their own budgets (10s shutdown timeout,
+	// 5s close timeout), so the end-to-end worst case is 30s+10s+5s = 45s.
+	// Validate rejects a server.shutdown.drain_window whose drain would not
+	// fit inside the drain-func budget.
 	ProcessShutdownBudget = 30 * time.Second
 )
 
@@ -575,22 +580,22 @@ type Limits struct {
 	// MaxConnections is the per-node connection ceiling (S1M-04; design
 	// §3.5). 0 = unlimited. S1M-14 wires the reject path: connections beyond
 	// the ceiling are refused with Redirect{SERVER_BUSY} + 3515.
-	MaxConnections            int `yaml:"max_connections" json:"max_connections" mapstructure:"max_connections"`                                        // 0 = unlimited
-	MaxConnectionsPerUser     int `yaml:"max_connections_per_user" json:"max_connections_per_user" mapstructure:"max_connections_per_user"`             // 0 = unlimited
-	MaxSubscriptionsPerClient int `yaml:"max_subscriptions_per_client" json:"max_subscriptions_per_client" mapstructure:"max_subscriptions_per_client"` // 0 = unlimited
-	MaxPublishesPerSecond     int `yaml:"max_publishes_per_second" json:"max_publishes_per_second" mapstructure:"max_publishes_per_second"`             // 0 = unlimited
-	MaxMessageSize            int `yaml:"max_message_size" json:"max_message_size" mapstructure:"max_message_size"`                                     // bytes, 0 = default (64KB), applies uniformly to WebSocket, gRPC, QUIC, and KCP transports
+	MaxConnections            int `yaml:"max_connections" json:"max_connections" mapstructure:"max_connections" env:"MESSAGELOOP_SERVER_LIMITS_MAX_CONNECTIONS"`                                                     // 0 = unlimited
+	MaxConnectionsPerUser     int `yaml:"max_connections_per_user" json:"max_connections_per_user" mapstructure:"max_connections_per_user" env:"MESSAGELOOP_SERVER_LIMITS_MAX_CONNECTIONS_PER_USER"`                 // 0 = unlimited
+	MaxSubscriptionsPerClient int `yaml:"max_subscriptions_per_client" json:"max_subscriptions_per_client" mapstructure:"max_subscriptions_per_client" env:"MESSAGELOOP_SERVER_LIMITS_MAX_SUBSCRIPTIONS_PER_CLIENT"` // 0 = unlimited
+	MaxPublishesPerSecond     int `yaml:"max_publishes_per_second" json:"max_publishes_per_second" mapstructure:"max_publishes_per_second" env:"MESSAGELOOP_SERVER_LIMITS_MAX_PUBLISHES_PER_SECOND"`                 // 0 = unlimited
+	MaxMessageSize            int `yaml:"max_message_size" json:"max_message_size" mapstructure:"max_message_size" env:"MESSAGELOOP_SERVER_LIMITS_MAX_MESSAGE_SIZE"`                                                 // bytes, 0 = default (64KB), applies uniformly to WebSocket, gRPC, QUIC, and KCP transports
 	// MaxPendingConnections is the per-node ceiling on connections that
 	// completed the transport handshake but have not received Connected yet
 	// (S1M-14; design §3.3 准入控制). The field is a pointer so "omitted"
 	// (the active 5000 default) stays distinguishable from an explicit 0
 	// (= unlimited): all three admission keys share the 0 = unlimited
 	// semantics, and the default is deliberately active.
-	MaxPendingConnections *int `yaml:"max_pending_connections" json:"max_pending_connections" mapstructure:"max_pending_connections"`
+	MaxPendingConnections *int `yaml:"max_pending_connections" json:"max_pending_connections" mapstructure:"max_pending_connections" env:"MESSAGELOOP_SERVER_LIMITS_MAX_PENDING_CONNECTIONS"`
 	// MaxConnectsPerSecond is the per-node token-bucket rate for new
 	// connections (S1M-14; design §3.3 准入控制). Pointer for the same
 	// omitted-vs-explicit-0 reason as MaxPendingConnections.
-	MaxConnectsPerSecond *int `yaml:"max_connects_per_second" json:"max_connects_per_second" mapstructure:"max_connects_per_second"`
+	MaxConnectsPerSecond *int `yaml:"max_connects_per_second" json:"max_connects_per_second" mapstructure:"max_connects_per_second" env:"MESSAGELOOP_SERVER_LIMITS_MAX_CONNECTS_PER_SECOND"`
 }
 
 // Admission-control defaults applied when the pointer keys are omitted
@@ -654,7 +659,7 @@ type BatchingConfig struct {
 	// is not constructed; every publication fans out immediately). When
 	// batching is off the remaining keys still parse and validate — they
 	// stand as static documentation of the (inactive) batching parameters.
-	Enabled *bool `yaml:"enabled" json:"enabled" mapstructure:"enabled"`
+	Enabled *bool `yaml:"enabled" json:"enabled" mapstructure:"enabled" env:"MESSAGELOOP_SERVER_BROADCAST_ENABLED"`
 	// MaxDelay is the collection window: a buffered publication waits at
 	// most this long before its batch is flushed. Duration string;
 	// default 8ms, must be in (0, 500ms].
@@ -775,14 +780,14 @@ type PresenceBatchingConfig struct {
 	// most this long before its batch is flushed. Duration string; default
 	// 100ms, must be in (0, 1s] (each subscriber's frame rate ≤ the window's
 	// reciprocal).
-	MaxDelay string `yaml:"max_delay" json:"max_delay" mapstructure:"max_delay"`
+	MaxDelay string `yaml:"max_delay" json:"max_delay" mapstructure:"max_delay" env:"MESSAGELOOP_SERVER_PRESENCE_BATCHING_MAX_DELAY"`
 	// MaxEvents caps the batch size in presence events; default 64, must be ≥ 2.
-	MaxEvents int `yaml:"max_events" json:"max_events" mapstructure:"max_events"`
+	MaxEvents int `yaml:"max_events" json:"max_events" mapstructure:"max_events" env:"MESSAGELOOP_SERVER_PRESENCE_BATCHING_MAX_EVENTS"`
 	// MaxBatchBytes caps the accumulated per-event proto bytes per batch;
 	// default 16KiB, must be ≥ 1KiB. A single event larger than the budget
 	// bypasses the buffer (sent unbatched) — it could never fit against the
 	// byte cap and would block the producer forever.
-	MaxBatchBytes int `yaml:"max_batch_bytes" json:"max_batch_bytes" mapstructure:"max_batch_bytes"`
+	MaxBatchBytes int `yaml:"max_batch_bytes" json:"max_batch_bytes" mapstructure:"max_batch_bytes" env:"MESSAGELOOP_SERVER_PRESENCE_BATCHING_MAX_BATCH_BYTES"`
 }
 
 // PresenceBatchingSettings is the resolved form of PresenceBatchingConfig:
@@ -832,34 +837,34 @@ func (b *PresenceBatchingConfig) Resolve() (PresenceBatchingSettings, error) {
 }
 
 type HttpServer struct {
-	Addr string `yaml:"addr" json:"addr" mapstructure:"addr"`
+	Addr string `yaml:"addr" json:"addr" mapstructure:"addr" env:"MESSAGELOOP_SERVER_HTTP_ADDR"`
 	// AuthToken, when set, requires `Authorization: Bearer <token>` on every
 	// admin HTTP endpoint (/health, /metrics). Without it the server is
 	// unauthenticated — safe only on a loopback or otherwise private
 	// listener; a non-loopback bind without a token logs a startup WARN.
-	AuthToken string `yaml:"auth_token" json:"auth_token" mapstructure:"auth_token"`
+	AuthToken string `yaml:"auth_token" json:"auth_token" mapstructure:"auth_token" env:"MESSAGELOOP_SERVER_HTTP_AUTH_TOKEN"`
 }
 
 // ServerAPI configures the server-side gRPC API listener (Server API, the
 // APIService surface served on server.api.addr).
 type ServerAPI struct {
-	Addr string    `yaml:"addr" json:"addr" mapstructure:"addr"`
+	Addr string    `yaml:"addr" json:"addr" mapstructure:"addr" env:"MESSAGELOOP_SERVER_API_ADDR"`
 	TLS  TLSConfig `yaml:"tls" json:"tls" mapstructure:"tls"`
 	// AuthTokens is the static Server API bearer token list (design D28):
 	// any match grants the superadmin identity. The list form makes rotation
 	// window-free (add new → rolling restart → drop old). Every token must
 	// be at least minAPIAuthTokenChars characters (Validate enforces it).
-	AuthTokens []string `yaml:"auth_tokens" json:"auth_tokens" mapstructure:"auth_tokens"`
+	AuthTokens []string `yaml:"auth_tokens" json:"auth_tokens" mapstructure:"auth_tokens" env:"MESSAGELOOP_SERVER_API_AUTH_TOKENS"`
 	// AuthCacheTTL is the positive cache TTL for Server API keys verified
 	// through the api_auth-assigned proxy (design D15: the revocation
 	// upper bound). Empty → DefaultAuthCacheTTL; Validate rejects
 	// unparsable and non-positive values, and the resolver floors at 1s.
-	AuthCacheTTL string `yaml:"auth_cache_ttl" json:"auth_cache_ttl" mapstructure:"auth_cache_ttl"`
+	AuthCacheTTL string `yaml:"auth_cache_ttl" json:"auth_cache_ttl" mapstructure:"auth_cache_ttl" env:"MESSAGELOOP_SERVER_API_AUTH_CACHE_TTL"`
 	// AllowInsecure explicitly opts out of the mandatory auth_token: the
 	// Server API is served without authentication and a WARN is logged at
 	// startup. Only for controlled environments. On a non-loopback bind it
 	// is a Validate error (G5 fail-closed startup gate).
-	AllowInsecure bool `yaml:"allow_insecure" json:"allow_insecure" mapstructure:"allow_insecure"`
+	AllowInsecure bool `yaml:"allow_insecure" json:"allow_insecure" mapstructure:"allow_insecure" env:"MESSAGELOOP_SERVER_API_ALLOW_INSECURE"`
 	// Capabilities is the Server API capability ceiling (PR-KA-A4 §7).
 	// Omitted (nil) → DefaultCapabilityCeiling (every closed bit except
 	// pattern.global); explicitly empty ([]) → zero bits, locking the Server
@@ -868,9 +873,9 @@ type ServerAPI struct {
 }
 
 type Heartbeat struct {
-	IdleTimeout  string `yaml:"idle_timeout" json:"idle_timeout" mapstructure:"idle_timeout"`    // default: "300s"
-	PingInterval string `yaml:"ping_interval" json:"ping_interval" mapstructure:"ping_interval"` // default: "0s" (no server-initiated ping)
-	PingTimeout  string `yaml:"ping_timeout" json:"ping_timeout" mapstructure:"ping_timeout"`    // default: ping_interval
+	IdleTimeout  string `yaml:"idle_timeout" json:"idle_timeout" mapstructure:"idle_timeout" env:"MESSAGELOOP_SERVER_HEARTBEAT_IDLE_TIMEOUT"`     // default: "300s"
+	PingInterval string `yaml:"ping_interval" json:"ping_interval" mapstructure:"ping_interval" env:"MESSAGELOOP_SERVER_HEARTBEAT_PING_INTERVAL"` // default: "0s" (no server-initiated ping)
+	PingTimeout  string `yaml:"ping_timeout" json:"ping_timeout" mapstructure:"ping_timeout" env:"MESSAGELOOP_SERVER_HEARTBEAT_PING_TIMEOUT"`     // default: ping_interval
 }
 
 type Transport struct {
@@ -880,28 +885,32 @@ type Transport struct {
 	KCP       KCPTransport       `yaml:"kcp" json:"kcp" mapstructure:"kcp"`
 }
 
+// TLSConfig is shared by all five TLS-carrying config paths (server.api and
+// the four transports), so its env tags carry one alias per path — the first
+// variable present in the environment wins. The consistency test in
+// cmd/server pins the alias lists against the derived per-path names.
 type TLSConfig struct {
-	CertFile string `yaml:"cert_file" json:"cert_file" mapstructure:"cert_file"`
-	KeyFile  string `yaml:"key_file" json:"key_file" mapstructure:"key_file"`
+	CertFile string `yaml:"cert_file" json:"cert_file" mapstructure:"cert_file" env:"MESSAGELOOP_SERVER_API_TLS_CERT_FILE,MESSAGELOOP_TRANSPORT_WEBSOCKET_TLS_CERT_FILE,MESSAGELOOP_TRANSPORT_GRPC_TLS_CERT_FILE,MESSAGELOOP_TRANSPORT_QUIC_TLS_CERT_FILE,MESSAGELOOP_TRANSPORT_KCP_TLS_CERT_FILE"`
+	KeyFile  string `yaml:"key_file" json:"key_file" mapstructure:"key_file" env:"MESSAGELOOP_SERVER_API_TLS_KEY_FILE,MESSAGELOOP_TRANSPORT_WEBSOCKET_TLS_KEY_FILE,MESSAGELOOP_TRANSPORT_GRPC_TLS_KEY_FILE,MESSAGELOOP_TRANSPORT_QUIC_TLS_KEY_FILE,MESSAGELOOP_TRANSPORT_KCP_TLS_KEY_FILE"`
 }
 
 type WebSocketTransport struct {
-	Addr            string    `yaml:"addr" json:"addr" mapstructure:"addr"`
-	Path            string    `yaml:"path" json:"path" mapstructure:"path"`
-	ReadTimeout     string    `yaml:"read_timeout" json:"read_timeout" mapstructure:"read_timeout"`                // duration string
-	WriteTimeout    string    `yaml:"write_timeout" json:"write_timeout" mapstructure:"write_timeout"`             // duration string, e.g. "10s"
-	AllowAllOrigins bool      `yaml:"allow_all_origins" json:"allow_all_origins" mapstructure:"allow_all_origins"` // Allow any origin (development only)
-	AllowedOrigins  []string  `yaml:"allowed_origins" json:"allowed_origins" mapstructure:"allowed_origins"`       // Whitelist of allowed origins
+	Addr            string    `yaml:"addr" json:"addr" mapstructure:"addr" env:"MESSAGELOOP_TRANSPORT_WEBSOCKET_ADDR"`
+	Path            string    `yaml:"path" json:"path" mapstructure:"path" env:"MESSAGELOOP_TRANSPORT_WEBSOCKET_PATH"`
+	ReadTimeout     string    `yaml:"read_timeout" json:"read_timeout" mapstructure:"read_timeout" env:"MESSAGELOOP_TRANSPORT_WEBSOCKET_READ_TIMEOUT"`                     // duration string
+	WriteTimeout    string    `yaml:"write_timeout" json:"write_timeout" mapstructure:"write_timeout" env:"MESSAGELOOP_TRANSPORT_WEBSOCKET_WRITE_TIMEOUT"`                 // duration string, e.g. "10s"
+	AllowAllOrigins bool      `yaml:"allow_all_origins" json:"allow_all_origins" mapstructure:"allow_all_origins" env:"MESSAGELOOP_TRANSPORT_WEBSOCKET_ALLOW_ALL_ORIGINS"` // Allow any origin (development only)
+	AllowedOrigins  []string  `yaml:"allowed_origins" json:"allowed_origins" mapstructure:"allowed_origins" env:"MESSAGELOOP_TRANSPORT_WEBSOCKET_ALLOWED_ORIGINS"`         // Whitelist of allowed origins
 	TLS             TLSConfig `yaml:"tls" json:"tls" mapstructure:"tls"`
-	Compression     bool      `yaml:"compression" json:"compression" mapstructure:"compression"` // Enable permessage-deflate
+	Compression     bool      `yaml:"compression" json:"compression" mapstructure:"compression" env:"MESSAGELOOP_TRANSPORT_WEBSOCKET_COMPRESSION"` // Enable permessage-deflate
 
 	// Deprecated: Use AllowAllOrigins instead.
 	CheckOrigin bool `yaml:"check_origin" json:"check_origin" mapstructure:"check_origin"`
 }
 
 type GRPCTransport struct {
-	Addr         string    `yaml:"addr" json:"addr" mapstructure:"addr"`
-	WriteTimeout string    `yaml:"write_timeout" json:"write_timeout" mapstructure:"write_timeout"` // duration string, e.g. "10s"
+	Addr         string    `yaml:"addr" json:"addr" mapstructure:"addr" env:"MESSAGELOOP_TRANSPORT_GRPC_ADDR"`
+	WriteTimeout string    `yaml:"write_timeout" json:"write_timeout" mapstructure:"write_timeout" env:"MESSAGELOOP_TRANSPORT_GRPC_WRITE_TIMEOUT"` // duration string, e.g. "10s"
 	TLS          TLSConfig `yaml:"tls" json:"tls" mapstructure:"tls"`
 }
 
@@ -909,10 +918,10 @@ type GRPCTransport struct {
 // disables the listener. QUIC always requires TLS 1.3: provide cert/key or
 // set Insecure to generate an ephemeral self-signed certificate (dev only).
 type QUICTransport struct {
-	Addr         string    `yaml:"addr" json:"addr" mapstructure:"addr"`
-	WriteTimeout string    `yaml:"write_timeout" json:"write_timeout" mapstructure:"write_timeout"`
-	ReadTimeout  string    `yaml:"read_timeout" json:"read_timeout" mapstructure:"read_timeout"`
-	Insecure     bool      `yaml:"insecure" json:"insecure" mapstructure:"insecure"`
+	Addr         string    `yaml:"addr" json:"addr" mapstructure:"addr" env:"MESSAGELOOP_TRANSPORT_QUIC_ADDR"`
+	WriteTimeout string    `yaml:"write_timeout" json:"write_timeout" mapstructure:"write_timeout" env:"MESSAGELOOP_TRANSPORT_QUIC_WRITE_TIMEOUT"`
+	ReadTimeout  string    `yaml:"read_timeout" json:"read_timeout" mapstructure:"read_timeout" env:"MESSAGELOOP_TRANSPORT_QUIC_READ_TIMEOUT"`
+	Insecure     bool      `yaml:"insecure" json:"insecure" mapstructure:"insecure" env:"MESSAGELOOP_TRANSPORT_QUIC_INSECURE"`
 	TLS          TLSConfig `yaml:"tls" json:"tls" mapstructure:"tls"`
 }
 
@@ -922,15 +931,15 @@ type QUICTransport struct {
 // own, so TLS is mandatory: provide cert/key or set Insecure to generate an
 // ephemeral self-signed certificate (dev only).
 type KCPTransport struct {
-	Addr         string `yaml:"addr" json:"addr" mapstructure:"addr"`
-	WriteTimeout string `yaml:"write_timeout" json:"write_timeout" mapstructure:"write_timeout"`
-	ReadTimeout  string `yaml:"read_timeout" json:"read_timeout" mapstructure:"read_timeout"`
+	Addr         string `yaml:"addr" json:"addr" mapstructure:"addr" env:"MESSAGELOOP_TRANSPORT_KCP_ADDR"`
+	WriteTimeout string `yaml:"write_timeout" json:"write_timeout" mapstructure:"write_timeout" env:"MESSAGELOOP_TRANSPORT_KCP_WRITE_TIMEOUT"`
+	ReadTimeout  string `yaml:"read_timeout" json:"read_timeout" mapstructure:"read_timeout" env:"MESSAGELOOP_TRANSPORT_KCP_READ_TIMEOUT"`
 	// DataShards / ParityShards configure forward error correction (Reed
 	// Solomon). 0/0 (the default) disables FEC. Clients must dial with the
 	// same shard counts.
-	DataShards   int       `yaml:"data_shards" json:"data_shards" mapstructure:"data_shards"`
-	ParityShards int       `yaml:"parity_shards" json:"parity_shards" mapstructure:"parity_shards"`
-	Insecure     bool      `yaml:"insecure" json:"insecure" mapstructure:"insecure"`
+	DataShards   int       `yaml:"data_shards" json:"data_shards" mapstructure:"data_shards" env:"MESSAGELOOP_TRANSPORT_KCP_DATA_SHARDS"`
+	ParityShards int       `yaml:"parity_shards" json:"parity_shards" mapstructure:"parity_shards" env:"MESSAGELOOP_TRANSPORT_KCP_PARITY_SHARDS"`
+	Insecure     bool      `yaml:"insecure" json:"insecure" mapstructure:"insecure" env:"MESSAGELOOP_TRANSPORT_KCP_INSECURE"`
 	TLS          TLSConfig `yaml:"tls" json:"tls" mapstructure:"tls"`
 }
 
@@ -967,20 +976,20 @@ type ProxyConfig struct {
 }
 
 // envProxyAuthTimeout is the MESSAGELOOP_-prefixed environment override for
-// proxy[].auth_timeout (S1M-03), named exactly as cmd/server/envconfig.go's
-// BindEnv entry ("proxy.auth_timeout" under the MESSAGELOOP prefix and the
-// dots-to-underscores replacer) renders it. The proxy section is a list of
-// structs and the env layer cannot merge a value into list ELEMENTS (lynx
-// decodes the whole list from the file's raw tree), so config resolution
-// consumes the value here directly: one knob that overrides every entry's
-// auth_timeout, environment values winning over the file as usual.
+// proxy[].auth_timeout (S1M-03), named exactly as the "proxy.auth_timeout"
+// entry of EnvConfigKeys (load.go) spells it. The proxy section is a list of
+// structs and the env layer cannot merge a value into list ELEMENTS, so
+// config resolution consumes the value here directly: one knob that
+// overrides every entry's auth_timeout, environment values winning over the
+// file as usual.
 const envProxyAuthTimeout = "MESSAGELOOP_PROXY_AUTH_TIMEOUT"
 
 // envProxyAuthCacheTTL is the MESSAGELOOP_-prefixed environment override for
-// proxy[].auth_cache_ttl (S1M-15), named exactly as cmd/server/envconfig.go's
-// BindEnv entry renders it. Same list-element constraint as auth_timeout: the
-// env layer cannot merge into list elements, so config resolution consumes
-// the value directly and it overrides every entry's auth_cache_ttl.
+// proxy[].auth_cache_ttl (S1M-15), named exactly as the
+// "proxy.auth_cache_ttl" entry of EnvConfigKeys spells it. Same
+// list-element constraint as auth_timeout: the env layer cannot merge into
+// list elements, so config resolution consumes the value directly and it
+// overrides every entry's auth_cache_ttl.
 const envProxyAuthCacheTTL = "MESSAGELOOP_PROXY_AUTH_CACHE_TTL"
 
 // ToProxyConfig converts the config YAML struct to proxy.ProxyConfig.
@@ -1038,7 +1047,7 @@ func (c *ProxyConfig) ToProxyConfig() (*proxy.ProxyConfig, error) {
 }
 
 type BrokerConfig struct {
-	Type  string      `yaml:"type" json:"type" mapstructure:"type"` // "memory" or "redis"
+	Type  string      `yaml:"type" json:"type" mapstructure:"type" env:"MESSAGELOOP_BROKER_TYPE"` // "memory" or "redis"
 	Redis RedisConfig `yaml:"redis" json:"redis" mapstructure:"redis"`
 }
 
@@ -1046,27 +1055,27 @@ type RedisConfig struct {
 	// Cluster enables Redis Cluster mode. Addrs also implies cluster mode;
 	// Addr remains the standalone address and may contain a comma-separated
 	// seed list only when Cluster is explicitly enabled.
-	Cluster  bool     `yaml:"cluster" json:"cluster" mapstructure:"cluster"`
-	Addrs    []string `yaml:"addrs" json:"addrs" mapstructure:"addrs"`
-	Addr     string   `yaml:"addr" json:"addr" mapstructure:"addr"`
-	Password string   `yaml:"password" json:"password" mapstructure:"password"`
-	DB       int      `yaml:"db" json:"db" mapstructure:"db"`
+	Cluster  bool     `yaml:"cluster" json:"cluster" mapstructure:"cluster" env:"MESSAGELOOP_BROKER_REDIS_CLUSTER"`
+	Addrs    []string `yaml:"addrs" json:"addrs" mapstructure:"addrs" env:"MESSAGELOOP_BROKER_REDIS_ADDRS"`
+	Addr     string   `yaml:"addr" json:"addr" mapstructure:"addr" env:"MESSAGELOOP_BROKER_REDIS_ADDR"`
+	Password string   `yaml:"password" json:"password" mapstructure:"password" env:"MESSAGELOOP_BROKER_REDIS_PASSWORD"`
+	DB       int      `yaml:"db" json:"db" mapstructure:"db" env:"MESSAGELOOP_BROKER_REDIS_DB"`
 	// PoolSize is the general-purpose Redis connection pool size (0 selects
 	// the broker default).
-	PoolSize int `yaml:"pool_size" json:"pool_size" mapstructure:"pool_size"`
+	PoolSize int `yaml:"pool_size" json:"pool_size" mapstructure:"pool_size" env:"MESSAGELOOP_BROKER_REDIS_POOL_SIZE"`
 	// LiveConnections is the number of parallel live-bus pub/sub
 	// connections (S1M-16): channels are assigned to connections by a
 	// stable hash, so subscriptions never drift across reconnects. 0
 	// selects the broker default (4); explicit values must be 1-64.
-	LiveConnections   int    `yaml:"live_connections" json:"live_connections" mapstructure:"live_connections"`
-	MinIdleConns      int    `yaml:"min_idle_conns" json:"min_idle_conns" mapstructure:"min_idle_conns"`
-	MaxRetries        int    `yaml:"max_retries" json:"max_retries" mapstructure:"max_retries"`
-	DialTimeout       string `yaml:"dial_timeout" json:"dial_timeout" mapstructure:"dial_timeout"`
-	ReadTimeout       string `yaml:"read_timeout" json:"read_timeout" mapstructure:"read_timeout"`
-	WriteTimeout      string `yaml:"write_timeout" json:"write_timeout" mapstructure:"write_timeout"`
-	StreamMaxLength   int64  `yaml:"stream_max_length" json:"stream_max_length" mapstructure:"stream_max_length"`
-	StreamApproximate bool   `yaml:"stream_approximate" json:"stream_approximate" mapstructure:"stream_approximate"`
-	HistoryTTL        string `yaml:"history_ttl" json:"history_ttl" mapstructure:"history_ttl"`
+	LiveConnections   int    `yaml:"live_connections" json:"live_connections" mapstructure:"live_connections" env:"MESSAGELOOP_BROKER_REDIS_LIVE_CONNECTIONS"`
+	MinIdleConns      int    `yaml:"min_idle_conns" json:"min_idle_conns" mapstructure:"min_idle_conns" env:"MESSAGELOOP_BROKER_REDIS_MIN_IDLE_CONNS"`
+	MaxRetries        int    `yaml:"max_retries" json:"max_retries" mapstructure:"max_retries" env:"MESSAGELOOP_BROKER_REDIS_MAX_RETRIES"`
+	DialTimeout       string `yaml:"dial_timeout" json:"dial_timeout" mapstructure:"dial_timeout" env:"MESSAGELOOP_BROKER_REDIS_DIAL_TIMEOUT"`
+	ReadTimeout       string `yaml:"read_timeout" json:"read_timeout" mapstructure:"read_timeout" env:"MESSAGELOOP_BROKER_REDIS_READ_TIMEOUT"`
+	WriteTimeout      string `yaml:"write_timeout" json:"write_timeout" mapstructure:"write_timeout" env:"MESSAGELOOP_BROKER_REDIS_WRITE_TIMEOUT"`
+	StreamMaxLength   int64  `yaml:"stream_max_length" json:"stream_max_length" mapstructure:"stream_max_length" env:"MESSAGELOOP_BROKER_REDIS_STREAM_MAX_LENGTH"`
+	StreamApproximate bool   `yaml:"stream_approximate" json:"stream_approximate" mapstructure:"stream_approximate" env:"MESSAGELOOP_BROKER_REDIS_STREAM_APPROXIMATE"`
+	HistoryTTL        string `yaml:"history_ttl" json:"history_ttl" mapstructure:"history_ttl" env:"MESSAGELOOP_BROKER_REDIS_HISTORY_TTL"`
 	ConsumerGroup     string `yaml:"consumer_group" json:"consumer_group" mapstructure:"consumer_group"`
 }
 
@@ -1307,7 +1316,10 @@ func (c *Config) Validate() error {
 	// no drain protocol at all (design :716), so Validate refuses the
 	// configuration up front instead of truncating the sequence at runtime.
 	// The budget is ProcessShutdownBudget, the same value cmd/server passes
-	// to lynx.WithShutdownTimeout.
+	// to igniti.WithDrainFuncTimeout: it covers the drain's steps 1-3, while
+	// the node shutdown and the registry closers run afterwards under their
+	// own 10s / 5s budgets (end-to-end worst case 30s+10s+5s = 45s; the
+	// realistic path stays within the drain-func budget).
 	drainWindow := DefaultShutdownDrainWindow
 	if raw := c.Server.Shutdown.DrainWindow; raw != "" {
 		d, err := time.ParseDuration(raw)

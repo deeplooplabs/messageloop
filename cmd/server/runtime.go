@@ -6,9 +6,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/deeplooplabs/igniti"
 	"github.com/prometheus/client_golang/prometheus"
-
-	"github.com/lynxland/lynx"
 
 	"github.com/deeplooplabs/messageloop/internal/config"
 	"github.com/deeplooplabs/messageloop/internal/log"
@@ -23,16 +22,19 @@ type preparedGRPCServers struct {
 	admin  *grpc.Server
 }
 
-func (s *preparedGRPCServers) Components() []lynx.Service {
+// Units exposes both gRPC servers as igniti units. The grpc.Server's
+// Run/Shutdown pair satisfies igniti.Unit structurally (the transport
+// package itself imports no framework).
+func (s *preparedGRPCServers) Units() []igniti.Unit {
 	if s == nil {
 		return nil
 	}
-	return []lynx.Service{s.client, s.admin}
+	return []igniti.Unit{s.client, s.admin}
 }
 
-// Close releases both pre-bound gRPC listeners. It is invoked from the
-// runner's OnPreStop hook as a defensive measure so listeners cannot leak even
-// if a component fails to start after prepareGRPCServers.
+// Close releases both pre-bound gRPC listeners. It is invoked from the drain
+// function (step 1) as a defensive measure so listeners cannot leak even if
+// a unit fails to start after prepareGRPCServers.
 func (s *preparedGRPCServers) Close() {
 	if s == nil {
 		return

@@ -8,7 +8,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/lynxland/lynx"
 	"github.com/quic-go/quic-go"
 
 	"github.com/deeplooplabs/messageloop/internal/log"
@@ -40,7 +39,8 @@ const DefaultMaxIdleTimeout = 5 * time.Minute
 // PINGs to keep NATs and the peer idle timeout from firing.
 const DefaultKeepAlivePeriod = 15 * time.Second
 
-// Server is a lynx.Service that accepts QUIC client connections.
+// Server accepts QUIC client connections. Run/Shutdown satisfy the
+// igniti.Unit interface structurally (no framework import needed).
 type Server struct {
 	node *runtime.Node
 	opts Options
@@ -86,10 +86,6 @@ func NewServer(opts Options, node *runtime.Node) (*Server, error) {
 	return &Server{node: node, opts: opts, ln: ln}, nil
 }
 
-func (s *Server) Name() string {
-	return "quic"
-}
-
 func (s *Server) Addr() string {
 	if s == nil {
 		return ""
@@ -102,11 +98,10 @@ func (s *Server) Addr() string {
 	return s.ln.Addr().String()
 }
 
-func (s *Server) Init(lynx.AppContext) error {
-	return nil
-}
-
-func (s *Server) Start(ctx context.Context) error {
+// Run accepts QUIC connections until Close/Shutdown releases the listener
+// (an igniti.Unit-compatible pair with Shutdown — no framework import
+// needed). A stop-induced accept error is normalized to nil.
+func (s *Server) Run(ctx context.Context) error {
 	if s.opts.Insecure && s.opts.TLSCertFile == "" {
 		log.InfoContext(ctx, "starting quic server with self-signed certificate (insecure)", "addr", s.Addr())
 	} else {
@@ -127,7 +122,9 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 }
 
-func (s *Server) Stop(ctx context.Context) error {
+// Shutdown releases the pre-bound QUIC listener. Idempotent: Close clears
+// the listener under the mutex, so a second call returns nil.
+func (s *Server) Shutdown(ctx context.Context) error {
 	log.InfoContext(ctx, "stopping quic server", "addr", s.Addr())
 	return s.Close()
 }
@@ -144,5 +141,3 @@ func (s *Server) Close() error {
 	s.ln = nil
 	return err
 }
-
-var _ lynx.Service = (*Server)(nil)

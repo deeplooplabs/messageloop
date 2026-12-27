@@ -120,8 +120,8 @@ func startMatrixServer(t *testing.T, cfg *config.Server, extraIdentities map[str
 		APIFindProxy: func() proxy.Proxy { return p },
 	}, node, nil, nil)
 	require.NoError(t, err)
-	go func() { _ = server.Start(ctx) }()
-	t.Cleanup(func() { _ = server.Stop(context.Background()) })
+	go func() { _ = server.Run(ctx) }()
+	t.Cleanup(func() { _ = server.Shutdown(context.Background()) })
 
 	conn, err := googlegrpc.NewClient(server.Addr(), googlegrpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)

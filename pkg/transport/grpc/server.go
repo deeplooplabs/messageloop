@@ -8,7 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lynxland/lynx"
 	googlegrpc "google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	_ "google.golang.org/grpc/encoding/gzip"
@@ -108,10 +107,6 @@ type Server struct {
 	closeErr  error
 }
 
-func (s *Server) Name() string {
-	return s.name
-}
-
 func (s *Server) Addr() string {
 	if s == nil {
 		return ""
@@ -125,20 +120,30 @@ func (s *Server) Addr() string {
 	return ""
 }
 
-func (s *Server) Init(lynx.AppContext) error {
+// Run serves the pre-bound listener until Stop or GracefulStop is called (an
+// igniti.Unit-compatible pair with Shutdown — no framework import needed).
+// grpc.ErrServerStopped — the exit of a Serve that raced a stop, or of a
+// Serve on an already-stopped server — is normalized to nil: a graceful
+// shutdown is not a failure.
+func (s *Server) Run(ctx context.Context) error {
+	log.InfoContext(ctx, "starting gRPC server", "name", s.name, "addr", s.Addr())
+	if err := s.grpc.Serve(s.conn); err != nil && !errors.Is(err, googlegrpc.ErrServerStopped) {
+		return err
+	}
 	return nil
 }
 
-func (s *Server) Start(ctx context.Context) error {
-	log.InfoContext(ctx, "starting gRPC server", "name", s.name, "addr", s.Addr())
-	return s.grpc.Serve(s.conn)
-}
-
-func (s *Server) Stop(ctx context.Context) error {
+// Shutdown drains the server gracefully: no new RPCs, in-flight RPCs get
+// their budget, then the pre-bound listener is released. It is idempotent —
+// close is guarded by a sync.Once, so whichever of Shutdown/Close runs first
+// wins and the second call returns the first call's outcome.
+func (s *Server) Shutdown(ctx context.Context) error {
 	log.InfoContext(ctx, "stopping gRPC server", "name", s.name, "addr", s.Addr())
 	return s.close(true)
 }
 
+// Close releases the pre-bound listener immediately (hard stop). Idempotent
+// via the same sync.Once as Shutdown.
 func (s *Server) Close() error {
 	return s.close(false)
 }
@@ -158,5 +163,3 @@ func (s *Server) close(graceful bool) error {
 	})
 	return s.closeErr
 }
-
-var _ lynx.Service = new(Server)
