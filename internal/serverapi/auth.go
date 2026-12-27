@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lynxland/x/log"
 	"github.com/prometheus/client_golang/prometheus"
 	googlegrpc "google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -21,6 +20,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/deeplooplabs/messageloop/internal/authz"
+	"github.com/deeplooplabs/messageloop/internal/log"
 	"github.com/deeplooplabs/messageloop/internal/proxy"
 	"github.com/deeplooplabs/messageloop/pkg/topics"
 )

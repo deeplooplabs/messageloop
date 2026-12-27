@@ -10,8 +10,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 
-	"github.com/lynxland/x/log"
-
+	"github.com/deeplooplabs/messageloop/internal/log"
 	proxypb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/proxy/v2"
 )
 

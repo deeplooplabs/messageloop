@@ -9,8 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lynxland/x/log"
-
+	"github.com/deeplooplabs/messageloop/internal/log"
 	"github.com/deeplooplabs/messageloop/internal/proxy"
 	"github.com/deeplooplabs/messageloop/pkg/topics"
 )

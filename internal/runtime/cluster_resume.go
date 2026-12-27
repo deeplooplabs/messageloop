@@ -6,9 +6,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/lynxland/x/log"
 
 	"github.com/deeplooplabs/messageloop/internal/cluster"
+	"github.com/deeplooplabs/messageloop/internal/log"
 	"github.com/deeplooplabs/messageloop/internal/session"
 	"github.com/deeplooplabs/messageloop/pkg/topics"
 )

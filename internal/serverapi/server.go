@@ -7,11 +7,11 @@ package serverapi
 import (
 	"context"
 
-	"github.com/lynxland/x/log"
 	"github.com/prometheus/client_golang/prometheus"
 	googlegrpc "google.golang.org/grpc"
 
 	"github.com/deeplooplabs/messageloop/internal/authz"
+	"github.com/deeplooplabs/messageloop/internal/log"
 	"github.com/deeplooplabs/messageloop/internal/runtime"
 	"github.com/deeplooplabs/messageloop/pkg/transport/grpc"
 	serverv2 "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/server/v2"

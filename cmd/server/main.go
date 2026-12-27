@@ -15,7 +15,6 @@ import (
 	"github.com/lynxland/lynx/contrib/registry-redis"
 	"github.com/lynxland/lynx/contrib/zap"
 	lynxhttp "github.com/lynxland/lynx/server/http"
-	"github.com/lynxland/x/log"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -23,6 +22,7 @@ import (
 
 	"github.com/deeplooplabs/messageloop/internal/cluster"
 	"github.com/deeplooplabs/messageloop/internal/config"
+	"github.com/deeplooplabs/messageloop/internal/log"
 	mlmetrics "github.com/deeplooplabs/messageloop/internal/metrics"
 	proxyproxy "github.com/deeplooplabs/messageloop/internal/proxy"
 	"github.com/deeplooplabs/messageloop/internal/registryhttp"

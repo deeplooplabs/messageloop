@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/lynxland/lynx"
-	"github.com/lynxland/x/log"
 
+	"github.com/deeplooplabs/messageloop/internal/log"
 	"github.com/deeplooplabs/messageloop/internal/runtime"
 )
 

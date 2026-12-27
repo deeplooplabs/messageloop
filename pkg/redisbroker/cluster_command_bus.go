@@ -34,12 +34,12 @@ import (
 	"sync/atomic"
 
 	"github.com/google/uuid"
-	"github.com/lynxland/x/log"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/deeplooplabs/messageloop/internal/cluster"
 	clusterhmac "github.com/deeplooplabs/messageloop/internal/cluster/hmac"
 	"github.com/deeplooplabs/messageloop/internal/config"
+	"github.com/deeplooplabs/messageloop/internal/log"
 	"github.com/deeplooplabs/messageloop/internal/metrics"
 )
 

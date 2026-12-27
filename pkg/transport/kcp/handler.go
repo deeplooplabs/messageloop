@@ -9,9 +9,9 @@ import (
 	"net"
 	"time"
 
-	"github.com/lynxland/x/log"
 	kcpgo "github.com/xtaci/kcp-go/v5"
 
+	"github.com/deeplooplabs/messageloop/internal/log"
 	"github.com/deeplooplabs/messageloop/internal/runtime"
 	"github.com/deeplooplabs/messageloop/internal/session"
 	"github.com/deeplooplabs/messageloop/internal/wire"

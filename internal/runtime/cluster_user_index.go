@@ -4,9 +4,8 @@ import (
 	"context"
 	"sort"
 
-	"github.com/lynxland/x/log"
-
 	"github.com/deeplooplabs/messageloop/internal/cluster"
+	"github.com/deeplooplabs/messageloop/internal/log"
 	"github.com/deeplooplabs/messageloop/internal/occupancy"
 )
 

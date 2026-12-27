@@ -8,9 +8,9 @@ import (
 	"net"
 	"time"
 
-	"github.com/lynxland/x/log"
 	"github.com/quic-go/quic-go"
 
+	"github.com/deeplooplabs/messageloop/internal/log"
 	"github.com/deeplooplabs/messageloop/internal/runtime"
 	"github.com/deeplooplabs/messageloop/internal/session"
 	"github.com/deeplooplabs/messageloop/internal/wire"

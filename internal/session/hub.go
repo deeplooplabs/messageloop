@@ -9,9 +9,9 @@ import (
 	"sync"
 
 	"github.com/google/uuid"
-	"github.com/lynxland/x/log"
 	"google.golang.org/protobuf/types/known/structpb"
 
+	"github.com/deeplooplabs/messageloop/internal/log"
 	"github.com/deeplooplabs/messageloop/pkg/topics"
 	"github.com/deeplooplabs/messageloop/protocol"
 	clientpb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2"

@@ -9,11 +9,11 @@ import (
 	"time"
 
 	"github.com/lynxland/lynx"
-	"github.com/lynxland/x/log"
 	googlegrpc "google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	_ "google.golang.org/grpc/encoding/gzip"
 
+	"github.com/deeplooplabs/messageloop/internal/log"
 	"github.com/deeplooplabs/messageloop/internal/proxy"
 )
 

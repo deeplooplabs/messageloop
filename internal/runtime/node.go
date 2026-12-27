@@ -14,12 +14,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/lynxland/lynx/contrib/registry"
-	"github.com/lynxland/x/log"
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/deeplooplabs/messageloop/internal/config"
+	"github.com/deeplooplabs/messageloop/internal/log"
 	"github.com/deeplooplabs/messageloop/internal/occupancy"
 	"github.com/deeplooplabs/messageloop/internal/proxy"
 	"github.com/deeplooplabs/messageloop/internal/session"

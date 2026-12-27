@@ -6,12 +6,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/lynxland/x/log"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/lynxland/lynx"
 
 	"github.com/deeplooplabs/messageloop/internal/config"
+	"github.com/deeplooplabs/messageloop/internal/log"
 	proxyproxy "github.com/deeplooplabs/messageloop/internal/proxy"
 	"github.com/deeplooplabs/messageloop/internal/runtime"
 	"github.com/deeplooplabs/messageloop/internal/serverapi"

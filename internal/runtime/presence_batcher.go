@@ -28,8 +28,8 @@ import (
 	"time"
 
 	"github.com/deeplooplabs/messageloop/internal/config"
+	"github.com/deeplooplabs/messageloop/internal/log"
 	clientpb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2"
-	"github.com/lynxland/x/log"
 	"google.golang.org/protobuf/proto"
 )
 

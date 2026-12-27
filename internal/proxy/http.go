@@ -10,10 +10,10 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/lynxland/x/log"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/deeplooplabs/messageloop/internal/log"
 	proxypb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/proxy/v2"
 	sharedv2 "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/shared/v2"
 )

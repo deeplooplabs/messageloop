@@ -5,11 +5,11 @@ import (
 	"errors"
 	"sort"
 
-	"github.com/lynxland/x/log"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/deeplooplabs/messageloop/internal/authz"
+	"github.com/deeplooplabs/messageloop/internal/log"
 	"github.com/deeplooplabs/messageloop/internal/runtime"
 	"github.com/deeplooplabs/messageloop/internal/stream"
 	"github.com/deeplooplabs/messageloop/internal/survey"

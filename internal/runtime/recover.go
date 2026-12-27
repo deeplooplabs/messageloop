@@ -5,8 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/lynxland/x/log"
-
+	"github.com/deeplooplabs/messageloop/internal/log"
 	"github.com/deeplooplabs/messageloop/pkg/topics"
 	"github.com/deeplooplabs/messageloop/protocol"
 	clientpb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/client/v2"

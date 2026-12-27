@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/lynxland/x/log"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/deeplooplabs/messageloop/internal/cluster"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/deeplooplabs/messageloop/internal/channel"
 	"github.com/deeplooplabs/messageloop/internal/config"
+	"github.com/deeplooplabs/messageloop/internal/log"
 	"github.com/deeplooplabs/messageloop/internal/occupancy"
 	"github.com/deeplooplabs/messageloop/internal/stream"
 	"github.com/deeplooplabs/messageloop/pkg/topics"

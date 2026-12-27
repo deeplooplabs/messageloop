@@ -24,7 +24,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/lynxland/x/log"
+	"github.com/deeplooplabs/messageloop/internal/log"
 )
 
 // DefaultProjectionFlushInterval is the dirty-set flush period

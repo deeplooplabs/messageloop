@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/lynxland/lynx/contrib/registry"
-	"github.com/lynxland/x/log"
 	"google.golang.org/grpc"
 
+	"github.com/deeplooplabs/messageloop/internal/log"
 	mlmetrics "github.com/deeplooplabs/messageloop/internal/metrics"
 	proxypb "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/proxy/v2"
 )
