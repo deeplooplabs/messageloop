@@ -87,6 +87,41 @@ func SendDrainRedirect(send func(*clientpb.OutboundMessage) error, replyID strin
 	return send(DrainRedirect(replyID, retryAfter))
 }
 
+// WrongCellRedirect builds the Redirect{WRONG_CELL} envelope of the S1M-19
+// cell routing rejects (design §3.6:393-394): unlike SERVER_BUSY/DRAIN —
+// which steer the client's reconnect timing — WRONG_CELL steers its
+// DESTINATION, so the envelope carries the owning cell's endpoint address
+// for the connection's transport (Redirect.endpoint is non-empty when the
+// cell entry configures that transport; an empty endpoint means "wrong
+// place, retry your entry point"). There is no retry_after guidance: the
+// client dials the endpoint at once. replyID echoes the triggering inbound
+// message id so the client can correlate; an empty replyID gets a fresh
+// server-generated id. The caller closes the sequence with 3516 — the same
+// Redirect-first-then-disconnect discipline as the S1M-14/15 sequences.
+func WrongCellRedirect(replyID, endpoint string) *clientpb.OutboundMessage {
+	return newWireMessage(replyID, func(out *clientpb.OutboundMessage) {
+		out.Envelope = &clientpb.OutboundMessage_Redirect{
+			Redirect: &clientpb.Redirect{
+				Endpoint: endpoint,
+				Reason:   clientpb.RedirectReason_REDIRECT_REASON_WRONG_CELL,
+			},
+		}
+	})
+}
+
+// SendWrongCellRedirect sends the Redirect{WRONG_CELL} envelope through
+// send. It is the first leg of the wrong-cell reject: the caller closes the
+// sequence by disconnecting the client with DisconnectServerDraining (3516)
+// — rendered as the coded Error envelope or a 3516 close frame, always
+// AFTER the Redirect this helper wrote. The send error is returned for
+// logging; a client that cannot receive the guidance is closed regardless.
+func SendWrongCellRedirect(send func(*clientpb.OutboundMessage) error, replyID, endpoint string) error {
+	if send == nil {
+		return nil
+	}
+	return send(WrongCellRedirect(replyID, endpoint))
+}
+
 // newWireMessage builds an outbound envelope with the reply id (or a fresh
 // UUID for server-initiated pushes), mirroring session.MakeOutboundMessage
 // without importing the session package (framing already imports this

@@ -120,6 +120,12 @@ var envConfigKeys = []string{
 	"cluster.takeover_timeout",
 	"cluster.max_concurrent_resumes",
 	"cluster.resume_replay_rate",
+	// S1M-19: cluster.cell_id is a scalar identity and env-bindable.
+	// cluster.cells (the routing table, a list of structs) is deliberately
+	// absent like the authorizer rules and proxy backends: a struct list
+	// cannot be expressed under the BindEnv table, so it stays config-file
+	// only.
+	"cluster.cell_id",
 	"cluster.hmac_key",
 	"cluster.hmac_key_file",
 }

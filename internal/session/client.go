@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,6 +18,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 
+	"github.com/deeplooplabs/messageloop/internal/config"
 	"github.com/deeplooplabs/messageloop/internal/proxy"
 	"github.com/deeplooplabs/messageloop/internal/survey"
 	"github.com/deeplooplabs/messageloop/internal/wire"
@@ -369,6 +372,96 @@ const (
 	SystemMethodAuthenticate = "$authenticate"
 )
 
+// --- S1M-19 cell routing (design §3.6) ---
+
+// CellRouting is the session plane's cell routing snapshot (S1M-19): this
+// process's cell identity plus the deployment's cell table. The entries are
+// config.CellConfig verbatim — the shape config.Validate already checked —
+// so cmd/server installs the config values without re-mapping.
+//
+// The snapshot is process-static (hot reload is a non-goal, design §3.6):
+// cmd/server calls SetCellRouting once at startup, before any listener can
+// accept a Connect, and it is never mutated afterwards. The session plane
+// reads it through an atomic pointer, so the two routing checkpoints in
+// handleConnect and the Connected echo see an immutable view without locks.
+type CellRouting struct {
+	// CellID is this process's cell identity (cluster.cell_id). Empty
+	// installs config.DefaultCellID ("default").
+	CellID string
+	// Cells is cluster.cells. Empty (the zero form, or never installed)
+	// disables cell routing entirely: both routing checkpoints pass through
+	// and behavior matches the pre-S1M-19 server (the rollback invariant,
+	// design §3.6:696).
+	Cells []config.CellConfig
+}
+
+// cellRoutingState is the installed snapshot: the resolved identity plus the
+// entries. Built once by SetCellRouting and never mutated.
+type cellRoutingState struct {
+	cellID string
+	cells  []config.CellConfig
+}
+
+// cellRouting holds the process-static routing snapshot. nil (never
+// installed) routes nothing; the Connected echo then carries the
+// config.DefaultCellID identity.
+var cellRouting atomic.Pointer[cellRoutingState]
+
+// SetCellRouting installs the cell routing snapshot (S1M-19). Called once at
+// startup, before any transport listener opens. An empty Cells table keeps
+// the identity for the Connected echo but leaves both routing checkpoints
+// pass-through — the documented rollback invariant.
+func SetCellRouting(r CellRouting) {
+	cellID := r.CellID
+	if strings.TrimSpace(cellID) == "" {
+		cellID = config.DefaultCellID
+	}
+	st := &cellRoutingState{cellID: cellID, cells: make([]config.CellConfig, len(r.Cells))}
+	// Copy the entry structs so a later caller-side append/re-slice cannot
+	// change routing under a live server; the entries' Namespaces slices are
+	// process-static config by contract (installed once, never mutated).
+	copy(st.cells, r.Cells)
+	cellRouting.Store(st)
+}
+
+// routingCellID returns this process's cell identity for the Connected echo
+// (S1M-19): the installed snapshot's id, config.DefaultCellID when no
+// snapshot was installed (session-plane tests and runtimes without cmd
+// wiring).
+func routingCellID() string {
+	if cr := cellRouting.Load(); cr != nil {
+		return cr.cellID
+	}
+	return config.DefaultCellID
+}
+
+// cellForNamespace returns the table entry owning the namespace ns: the
+// first entry with a glob matching ns (config.Validate keeps cross-cell
+// glob sets disjoint, so the first match is the only one). A namespace no
+// entry claims matches nothing — the connect checkpoint then falls through
+// to the existing namespace rejection path (design §3.6:393).
+func (st *cellRoutingState) cellForNamespace(ns string) (config.CellConfig, bool) {
+	for _, entry := range st.cells {
+		for _, glob := range entry.Namespaces {
+			if config.MatchNamespaceGlob(glob, ns) {
+				return entry, true
+			}
+		}
+	}
+	return config.CellConfig{}, false
+}
+
+// cellByID returns the table entry with the given cell id (S1M-19 resume
+// routing, design §3.6:394).
+func (st *cellRoutingState) cellByID(id string) (config.CellConfig, bool) {
+	for _, entry := range st.cells {
+		if entry.CellID == id {
+			return entry, true
+		}
+	}
+	return config.CellConfig{}, false
+}
+
 func (c *Session) handleConnect(ctx context.Context, in *clientpb.InboundMessage, connect *clientpb.Connect) error {
 	c.mu.RLock()
 	authenticated := c.authenticated
@@ -517,6 +610,23 @@ func (c *Session) handleConnect(ctx context.Context, in *clientpb.InboundMessage
 		}))
 		return DisconnectInvalidToken
 	}
+
+	// S1M-19 connect routing (design §3.6:393): with cluster.cells
+	// configured, a namespace another cell owns gets Redirect{WRONG_CELL,
+	// endpoint} and the 3516 close. The resolved namespace (proxy response or
+	// the static server.namespace fallback) is the match key — not a full
+	// channel. An unconfigured table, a namespace no entry claims, or a match
+	// for this cell falls through to today's path unchanged: the rollback
+	// invariant (§3.6:696) for the first two, and the design's "no entry
+	// matches → the existing namespace rejection path" (§3.6:393 — today's
+	// connect face has no namespace allow-list, so the per-channel session
+	// boundary guards stay the rejection path).
+	if cr := cellRouting.Load(); cr != nil && len(cr.cells) > 0 && authNamespace != "" {
+		if entry, owned := cr.cellForNamespace(authNamespace); owned && entry.CellID != cr.cellID {
+			return c.rejectWrongCell(ctx, in, entry, authNamespace)
+		}
+	}
+
 	// Bind the resolved namespace before the resume paths: the local takeover
 	// check and the remote resume both compare it against the session being
 	// resumed, and the connection object is discarded on failure anyway.
@@ -546,6 +656,21 @@ func (c *Session) handleConnect(ctx context.Context, in *clientpb.InboundMessage
 	resumedLocal := false
 	var resumeSnapshot *ClusterSessionSnapshot
 	if connect.SessionId != "" && resumeAllowed {
+		// S1M-19 resume routing (design §3.6:394), at the top of the resume
+		// determination — before any hub lookup or takeover traffic: a
+		// resuming client echoes the resumed session's Connected.cell_id in
+		// connect.CellId (fresh connects leave it empty). A non-empty echo
+		// naming a foreign cell the table knows redirects home. An empty
+		// echo, the own cell id, or an id the table does not list falls
+		// through to the normal resume flow — the local/remote branches below
+		// are untouched, and an unconfigured table passes everything (the
+		// rollback invariant).
+		if cr := cellRouting.Load(); cr != nil && len(cr.cells) > 0 && connect.CellId != "" && connect.CellId != cr.cellID {
+			if entry, known := cr.cellByID(connect.CellId); known {
+				return c.rejectWrongCell(ctx, in, entry, authNamespace)
+			}
+		}
+
 		// Try to find the old session
 		existing := c.rt.Hub().LookupSession(connect.SessionId)
 		if existing != nil {
@@ -846,6 +971,10 @@ func (c *Session) finishConnect(ctx context.Context, in *clientpb.InboundMessage
 				StreamEpoch:   currentEpoch,
 				Subscriptions: c.subscriptionList(),
 				AcceptedCaps:  connect.Caps,
+				// S1M-19 (design §3.6:399): echo this process's cell identity
+				// so the client can carry it back on resume Connects for the
+				// cross-cell routing decision. "default" when unconfigured.
+				CellId: routingCellID(),
 			},
 		}
 	})); err != nil {
@@ -947,6 +1076,35 @@ func (c *Session) rejectServerBusy(ctx context.Context, in *clientpb.InboundMess
 		out.Envelope = protocol.ServerBusyRedirect("", retryAfter).Envelope
 	}))
 	return DisconnectServerBusy
+}
+
+// rejectWrongCell renders the S1M-19 wrong-cell reject (design §3.6:393-394
+// — the envelopes' order is fixed, same discipline as the S1M-14/15
+// sequences): the Redirect{WRONG_CELL} envelope first, carrying the owning
+// cell's endpoint address for THIS connection's transport (empty when the
+// entry configures none — the client then retries its own entry point), then
+// the caller returns DisconnectServerDraining so HandleMessage closes the
+// connection with the coded 3516 close. Counts
+// redirects_sent_total{reason="wrong_cell"} like the drain/server_busy
+// family. Used by the connect-routing and resume-routing checkpoints.
+func (c *Session) rejectWrongCell(ctx context.Context, in *clientpb.InboundMessage, entry config.CellConfig, namespace string) error {
+	// The protocol label is immutable between construction and Attach (the
+	// checkpoint only runs before either), but it is session state — read it
+	// under the same lock TransportLabel uses.
+	c.mu.RLock()
+	protocolLabel := c.protocol
+	c.mu.RUnlock()
+	endpoint := entry.Endpoints.EndpointForProtocol(protocolLabel)
+	log.WarnContext(ctx, "connect rejected: namespace belongs to another cell",
+		"session", c.SessionID(), "namespace", namespace,
+		"owner_cell", entry.CellID, "protocol", protocolLabel, "endpoint", endpoint)
+	if m := c.rt.Metrics(); m != nil {
+		m.RedirectsSent.WithLabelValues("wrong_cell").Inc()
+	}
+	_ = c.Send(ctx, MakeOutboundMessage(in, func(out *clientpb.OutboundMessage) {
+		out.Envelope = protocol.WrongCellRedirect("", endpoint).Envelope
+	}))
+	return protocol.DisconnectServerDraining
 }
 
 // takeAdmissionTicket removes and returns the connection's admission

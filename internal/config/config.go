@@ -130,6 +130,17 @@ type ClusterConfig struct {
 	// Omitted → the runtime default (50000); explicit values must be
 	// non-negative (0 applies the default).
 	ResumeReplayRate int `yaml:"resume_replay_rate" json:"resume_replay_rate" mapstructure:"resume_replay_rate"`
+	// CellID is cluster.cell_id (S1M-19, design §3.6:435): this process's
+	// cell identity — echoed to clients on Connected and compared against the
+	// resume echo and the cluster.cells entries. Omitted → DefaultCellID
+	// ("default").
+	CellID string `yaml:"cell_id" json:"cell_id" mapstructure:"cell_id"`
+	// Cells is cluster.cells (S1M-19, design §3.6:436): the deployment's
+	// cell routing table, one entry per cell. Empty (the default) disables
+	// cell routing entirely — both session-plane routing checkpoints pass
+	// through and behavior matches the pre-S1M-19 server (the rollback
+	// invariant, design §3.6:696).
+	Cells []CellConfig `yaml:"cells" json:"cells" mapstructure:"cells"`
 	// HMACKey is the inline HMAC-SHA256 key for the cluster command bus
 	// (at least 32 bytes). Exactly one of HMACKey / HMACKeyFile must be set
 	// when the cluster is enabled. The key never enters Redis, logs, or
@@ -138,6 +149,214 @@ type ClusterConfig struct {
 	// HMACKeyFile points to a file holding the HMAC key; a single trailing
 	// newline is trimmed when the file is read at startup.
 	HMACKeyFile string `yaml:"hmac_key_file" json:"hmac_key_file" mapstructure:"hmac_key_file"`
+}
+
+// DefaultCellID is the cluster.cell_id default (S1M-19, design §3.6:435):
+// deployments that do not name their cell serve the identity "default", and
+// clients resuming a session from such a deployment echo "default".
+const DefaultCellID = "default"
+
+// CellConfig is one cluster.cells entry (S1M-19, design §3.6:436): one cell
+// of the deployment, the namespaces it owns, and its per-transport client
+// listener addresses. The namespace globs use the ns-glob dialect of
+// MatchNamespaceGlob (see there) — namespaces are flat identifiers
+// (topics.ValidateNamespace), not hierarchical channels, so the topic
+// matcher's segment wildcards do not apply.
+type CellConfig struct {
+	// CellID is the cell's identity. Required and unique within the table.
+	CellID string `yaml:"cell_id" json:"cell_id" mapstructure:"cell_id"`
+	// Namespaces lists the namespace globs this cell owns. At least one.
+	Namespaces []string `yaml:"namespaces" json:"namespaces" mapstructure:"namespaces"`
+	// Endpoints carries the cell's client listener addresses by transport.
+	// Sub-keys may be omitted: a Redirect for a transport without a
+	// configured address carries no endpoint (the client retries its own
+	// entry point).
+	Endpoints CellEndpointsConfig `yaml:"endpoints" json:"endpoints" mapstructure:"endpoints"`
+}
+
+// CellEndpointsConfig is one cell entry's per-transport client addresses
+// (cluster.cells[].endpoints, S1M-19). The keys mirror the transport.* block
+// (websocket, grpc, quic, kcp); EndpointForProtocol maps the session plane's
+// protocol labels onto them.
+type CellEndpointsConfig struct {
+	WebSocket string `yaml:"websocket" json:"websocket" mapstructure:"websocket"`
+	GRPC      string `yaml:"grpc" json:"grpc" mapstructure:"grpc"`
+	QUIC      string `yaml:"quic" json:"quic" mapstructure:"quic"`
+	KCP       string `yaml:"kcp" json:"kcp" mapstructure:"kcp"`
+}
+
+// ResolveCellID returns the configured cell identity, DefaultCellID when the
+// key is omitted or blank (S1M-19, design §3.6:435).
+func (c ClusterConfig) ResolveCellID() string {
+	if strings.TrimSpace(c.CellID) == "" {
+		return DefaultCellID
+	}
+	return c.CellID
+}
+
+// EndpointForProtocol returns the entry's client address for the connection's
+// transport protocol label ("ws", "grpc", "quic", or "kcp" — the labels the
+// transport packages pass to session.WithProtocol). Unknown labels fall back
+// to the WebSocket endpoint, mirroring metrics.MetricsTransportLabel; an
+// empty address means the entry configures no endpoint for that transport.
+func (e CellEndpointsConfig) EndpointForProtocol(protocol string) string {
+	switch protocol {
+	case "grpc":
+		return e.GRPC
+	case "quic":
+		return e.QUIC
+	case "kcp":
+		return e.KCP
+	default:
+		return e.WebSocket
+	}
+}
+
+// MatchNamespaceGlob reports whether the cluster.cells namespace glob matches
+// the namespace identifier ns (S1M-19). The dialect is the one design §3.6
+// needs over flat namespace identifiers ([a-z0-9-], topics.ValidateNamespace)
+// and deliberately NOT the pkg/topics segment matcher — a namespace is a
+// single segment, so "*" as a whole glob is the only wildcard that matcher
+// could express and prefix forms like "team-*" would be literal. The dialect:
+//
+//   - "*" matches every namespace;
+//   - "prefix*" matches every namespace with that literal prefix (the prefix
+//     itself may end with "-", e.g. "team-*" matches "team-alpha");
+//   - anything else is an exact match against the identifier.
+func MatchNamespaceGlob(glob, ns string) bool {
+	if glob == "*" {
+		return true
+	}
+	if prefix, star := strings.CutSuffix(glob, "*"); star {
+		return strings.HasPrefix(ns, prefix)
+	}
+	return glob == ns
+}
+
+// NamespaceGlobsOverlap reports whether two namespace globs' matched sets
+// intersect (S1M-19). It is the pairwise invariant check behind
+// validateCells: the exact/prefix cases test set containment through the
+// prefix relation, and two prefix globs intersect exactly when one prefix
+// extends the other.
+func NamespaceGlobsOverlap(a, b string) bool {
+	if a == "*" || b == "*" {
+		return true
+	}
+	pa, aStar := strings.CutSuffix(a, "*")
+	pb, bStar := strings.CutSuffix(b, "*")
+	switch {
+	case aStar && bStar:
+		return strings.HasPrefix(pa, pb) || strings.HasPrefix(pb, pa)
+	case aStar:
+		return strings.HasPrefix(b, pa)
+	case bStar:
+		return strings.HasPrefix(a, pb)
+	default:
+		return a == b
+	}
+}
+
+// validateNamespaceGlob checks one cluster.cells namespaces entry against the
+// MatchNamespaceGlob dialect: a bare "*" (match-all), a namespace identifier
+// (exact), or a namespace-identifier prefix followed by one trailing "*".
+// Anything else — including "**" and embedded stars like "a*b" — can never
+// match a valid namespace identifier and is rejected so the operator sees the
+// mistake at startup instead of silent no-matches.
+func validateNamespaceGlob(glob string) error {
+	if glob == "" {
+		return fmt.Errorf("empty glob")
+	}
+	if glob == "*" {
+		return nil
+	}
+	if prefix, star := strings.CutSuffix(glob, "*"); star {
+		if prefix == "" {
+			return fmt.Errorf(`bare "**" is not a namespace glob (use "*")`)
+		}
+		if prefix[0] == '-' {
+			return fmt.Errorf("prefix %q must not start with '-'", prefix)
+		}
+		for i := 0; i < len(prefix); i++ {
+			c := prefix[i]
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+				return fmt.Errorf("prefix %q contains %q outside [a-z0-9-]", prefix, string(c))
+			}
+		}
+		return nil
+	}
+	if err := topics.ValidateNamespace(glob); err != nil {
+		return fmt.Errorf("neither a namespace identifier nor a prefix glob: %w", err)
+	}
+	return nil
+}
+
+// validateCells checks the cluster.cells table (S1M-19, design §3.6:399):
+// the per-entry shape (cell_id present and unique, at least one namespace
+// glob in dialect, endpoint addresses host:port) plus the invariant that one
+// namespace belongs to exactly one cell — cross-cell glob overlap would split
+// a namespace's sessions and resumes across cells, so it is rejected. Globs
+// within one entry overlap freely (redundant but harmless). The one case the
+// invariant cannot verify — this process's own cell id being absent from the
+// table — is a startup WARNING, not a rejection (cross-process consistency is
+// unverifiable; the cmd/server warning covers it).
+func (c ClusterConfig) validateCells() error {
+	if len(c.Cells) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(c.Cells))
+	for i, entry := range c.Cells {
+		prefix := fmt.Sprintf("cluster.cells[%d]", i)
+		if strings.TrimSpace(entry.CellID) == "" {
+			return fmt.Errorf("%s.cell_id is required", prefix)
+		}
+		if _, dup := seen[entry.CellID]; dup {
+			return fmt.Errorf("%s: duplicate cell_id %q", prefix, entry.CellID)
+		}
+		seen[entry.CellID] = struct{}{}
+		if len(entry.Namespaces) == 0 {
+			return fmt.Errorf("%s.namespaces must list at least one glob", prefix)
+		}
+		for j, glob := range entry.Namespaces {
+			if err := validateNamespaceGlob(glob); err != nil {
+				return fmt.Errorf("%s.namespaces[%d]: %w", prefix, j, err)
+			}
+		}
+		for key, addr := range map[string]string{
+			"endpoints.websocket": entry.Endpoints.WebSocket,
+			"endpoints.grpc":      entry.Endpoints.GRPC,
+			"endpoints.quic":      entry.Endpoints.QUIC,
+			"endpoints.kcp":       entry.Endpoints.KCP,
+		} {
+			if addr == "" {
+				continue
+			}
+			if _, _, err := net.SplitHostPort(addr); err != nil {
+				return fmt.Errorf("%s.%s %q must be host:port: %w", prefix, key, addr, err)
+			}
+		}
+	}
+	// The invariant: a namespace must belong to exactly one cell. Globs are
+	// already in dialect (above), so the pairwise set-intersection test is
+	// NamespaceGlobsOverlap. Same-entry pairs are skipped — one cell claiming
+	// a namespace two ways is redundant, not a split.
+	for i := 0; i < len(c.Cells); i++ {
+		for j := i + 1; j < len(c.Cells); j++ {
+			a, b := c.Cells[i], c.Cells[j]
+			if a.CellID == b.CellID {
+				continue // duplicates are rejected above; defensive
+			}
+			for _, ga := range a.Namespaces {
+				for _, gb := range b.Namespaces {
+					if NamespaceGlobsOverlap(ga, gb) {
+						return fmt.Errorf(
+							"cluster.cells: cell %q (glob %q) and cell %q (glob %q) overlap: a namespace must belong to exactly one cell (design §3.6:399)",
+							a.CellID, ga, b.CellID, gb)
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // minClusterHMACKeyBytes is the minimum accepted length of the cluster
@@ -1278,6 +1497,13 @@ func (c *Config) Validate() error {
 	}
 	if c.Cluster.ResumeReplayRate < 0 {
 		return fmt.Errorf("cluster.resume_replay_rate must be >= 0 (0 applies the default), got %d", c.Cluster.ResumeReplayRate)
+	}
+
+	// cluster.cells (S1M-19, design §3.6:399): entry shape plus the
+	// one-namespace-one-cell invariant. An empty table is the rollback form —
+	// every routing checkpoint passes through.
+	if err := c.Cluster.validateCells(); err != nil {
+		return err
 	}
 
 	// Validate the Server API capability names: the set is closed, unknown

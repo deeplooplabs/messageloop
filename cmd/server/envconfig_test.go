@@ -544,3 +544,54 @@ server:
 	assert.Equal(t, 16, s.MaxEvents)
 	assert.Equal(t, 8192, s.MaxBatchBytes)
 }
+
+// S1M-19: cluster.cell_id is env-bindable (MESSAGELOOP_CLUSTER_CELL_ID) and
+// its YAML key parses into the ClusterConfig field. cluster.cells (the
+// routing table — a list of structs) is deliberately NOT env-bindable, like
+// the authorizer rules and proxy backends: it stays config-file only.
+func TestBindConfigWithEnvClusterCellID(t *testing.T) {
+	t.Setenv("MESSAGELOOP_CLUSTER_CELL_ID", "cell-42")
+
+	source := newTestConfigSource(t, `
+transport:
+  websocket:
+    addr: ":9080"
+    path: "/ws"
+broker:
+  type: memory
+cluster:
+  cell_id: cell-from-file
+`)
+	var cfg config.Config
+	require.NoError(t, source.Unmarshal(&cfg))
+	assert.Equal(t, "cell-42", cfg.Cluster.CellID, "the env override wins over the file value")
+	assert.Equal(t, "cell-42", cfg.Cluster.ResolveCellID())
+}
+
+func TestClusterCellYAMLKeysParse(t *testing.T) {
+	source := newTestConfigSource(t, `
+transport:
+  websocket:
+    addr: ":9080"
+    path: "/ws"
+broker:
+  type: memory
+cluster:
+  cell_id: cell-a
+  cells:
+    - cell_id: cell-a
+      namespaces: ["alpha", "shared-*"]
+      endpoints:
+        websocket: "cell-a-ws:8080"
+    - cell_id: cell-b
+      namespaces: ["beta"]
+      endpoints:
+        websocket: "cell-b-ws:9080"
+`)
+	var cfg config.Config
+	require.NoError(t, source.Unmarshal(&cfg))
+	assert.Equal(t, "cell-a", cfg.Cluster.CellID)
+	require.Len(t, cfg.Cluster.Cells, 2)
+	assert.Equal(t, "cell-b", cfg.Cluster.Cells[1].CellID)
+	assert.Equal(t, "cell-b-ws:9080", cfg.Cluster.Cells[1].Endpoints.WebSocket)
+}

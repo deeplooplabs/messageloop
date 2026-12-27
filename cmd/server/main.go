@@ -27,6 +27,7 @@ import (
 	proxyproxy "github.com/deeplooplabs/messageloop/internal/proxy"
 	"github.com/deeplooplabs/messageloop/internal/registryhttp"
 	"github.com/deeplooplabs/messageloop/internal/runtime"
+	"github.com/deeplooplabs/messageloop/internal/session"
 	"github.com/deeplooplabs/messageloop/internal/stream"
 	"github.com/deeplooplabs/messageloop/pkg/redisbroker"
 	"github.com/deeplooplabs/messageloop/pkg/transport/kcp"
@@ -44,6 +45,7 @@ func main() {
 			return fmt.Errorf("invalid config: %w", err)
 		}
 		warnPlaceholderCredentials(cfg)
+		warnCellRoutingConfig(cfg)
 
 		// Startup fd preflight (S1M-04, design §3.5): raise the soft
 		// RLIMIT_NOFILE to the hard limit when the configured connection
@@ -88,6 +90,17 @@ func main() {
 		// operator cannot get a ceiling-less node by spelling 0).
 		node.SetMaxConcurrentResumes(clusterPositiveIntOr(cfg.Cluster.MaxConcurrentResumes, runtime.DefaultMaxConcurrentResumes))
 		node.SetResumeReplayRate(clusterPositiveIntOr(cfg.Cluster.ResumeReplayRate, runtime.DefaultResumeReplayRate))
+		// S1M-19 cell routing (design §3.6): push the resolved cell identity
+		// and the static routing table into the session plane. The connect
+		// and resume checkpoints read this package-level snapshot; it is
+		// installed here — before any listener can accept a Connect — and
+		// never mutated again (hot reload is a non-goal). An empty cluster
+		// .cells table leaves the checkpoints pass-through (the rollback
+		// invariant) while the Connected echo still carries the identity.
+		session.SetCellRouting(session.CellRouting{
+			CellID: cfg.Cluster.ResolveCellID(),
+			Cells:  cfg.Cluster.Cells,
+		})
 		reg := prometheus.NewRegistry()
 		reg.MustRegister(
 			collectors.NewGoCollector(),
@@ -650,6 +663,33 @@ func warnPlaceholderCredentials(cfg *config.Config) {
 		log.WarnContext(context.Background(),
 			"server.http.auth_token is the repository placeholder: anyone who can reach the admin HTTP listener can read metrics and mutate the registry — override it (MESSAGELOOP_SERVER_HTTP_AUTH_TOKEN)")
 	}
+}
+
+// warnCellRoutingConfig logs the S1M-19 startup warning for a cell table
+// that does not contain this process's own cell id (design §3.6:399): the
+// one-namespace-one-cell invariant is only enforceable against THIS
+// process's config — whether the other cells' tables agree cannot be
+// verified across processes — so a missing own entry is a warning, not a
+// startup refusal. Without the own entry, no connect routing decision can
+// ever match this cell as an owner and no resume can be redirected TO this
+// cell. A table-less deployment (the rollback form) warns nothing.
+func warnCellRoutingConfig(cfg *config.Config) {
+	if len(cfg.Cluster.Cells) == 0 {
+		return
+	}
+	cellID := cfg.Cluster.ResolveCellID()
+	for _, entry := range cfg.Cluster.Cells {
+		if entry.CellID == cellID {
+			return
+		}
+	}
+	ids := make([]string, 0, len(cfg.Cluster.Cells))
+	for _, entry := range cfg.Cluster.Cells {
+		ids = append(ids, entry.CellID)
+	}
+	log.WarnContext(context.Background(),
+		"cluster.cells does not contain this cell's id: no routing decision can name this cell an owner — namespaces it serves match no entry and foreign-cell resumes are never redirected here (design §3.6:399 startup warning; cross-process consistency is unverifiable)",
+		"cell_id", cellID, "configured_cells", strings.Join(ids, ","))
 }
 
 // bearerAuthHandler rejects requests without the exact Bearer token with
