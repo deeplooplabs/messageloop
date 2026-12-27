@@ -19,6 +19,7 @@ messageloop 根模块依赖 5 个 lynxland 模块（`go.mod:15-19`：`lynx`、`l
 | D2 | 日志迁移 | **先留内部 shim**（§3.1）：`internal/log` 原样复刻 `x/log`，36 文件仅换 import，零结构改动；zap 后端保留（slog-zap 直接构建），日志格式不变。构造期注入 + ignitilog attrs 是记录在案的后续技术债（§6.1） |
 | D3 | 缺口归属 | **缺口在 igniti 仓库补齐**（§2），不在 messageloop 绕 |
 | D4 | 实施流程 | 本文档逐行评审 → 批准后子代理按 PR 实施（不相交文件集可并行） |
+| D5 | igniti 模块命名 | igniti `contrib/basics` 更名 `contrib/builtin`（PR-I3，2026-12-27 补充拍板；与 I1/I2 串行——共享 go.work 与文档面；首版 tag 直接落 builtin，无历史包名负担） |
 
 盘点口径（迁移面，行号基于 2026-12-27 工作树基线 `907daba`——已含 S1M-19/20/22；S1M-21 loadgen 在途未计入，实施时 grep 重锚）：
 
@@ -40,7 +41,7 @@ igniti 推 main 后打 tag（子目录模块按 Go 惯例 `<dir>/<version>`，�
 | 模块 | tag | 说明 |
 | --- | --- | --- |
 | `github.com/deeplooplabs/igniti`（root） | `v0.2.0` | 核心不变；版本推进表达「首个外部消费者」 |
-| `contrib/basics` | `contrib/basics/v0.1.0` | log/http/health/ordered/debug/wire，本次不改 |
+| `contrib/builtin` | `contrib/builtin/v0.1.0` | log/http/health/ordered/debug/wire；模块由 `contrib/basics` 更名而来（PR-I3，D5——代码零改动，路径/module path/引用方/docs 同步） |
 | `contrib/config` | `contrib/config/v0.1.0` | 不改 |
 | `contrib/registry` | `contrib/registry/v0.2.0` | PR-I1 扩展（endpoint 模型 + Resolver + Picker） |
 | `contrib/registry-redis` | `contrib/registry-redis/v0.1.0` | PR-I2 新模块 |
@@ -50,7 +51,7 @@ igniti 推 main 后打 tag（子目录模块按 Go 惯例 `<dir>/<version>`，�
 ### 1.2 messageloop go.mod 变更
 
 - 删除：5 个 lynxland require + 对应 go.sum 条目。
-- 新增：`github.com/deeplooplabs/igniti v0.2.0`、`contrib/basics v0.1.0`（admin http unit）、`contrib/config v0.1.0`、`contrib/registry v0.2.0`、`contrib/registry-redis v0.1.0`。
+- 新增：`github.com/deeplooplabs/igniti v0.2.0`、`contrib/builtin v0.1.0`（admin http unit）、`contrib/config v0.1.0`、`contrib/registry v0.2.0`、`contrib/registry-redis v0.1.0`。
 - 转直接依赖：`go.uber.org/zap`、`github.com/samber/slog-zap/v2`（现为 indirect；PR-M3 直接构建 logger）。
 - 删除依赖：`spf13/pflag`、`spf13/viper`（envconfig 随 PR-M3 消失）。
 - 本地开发：仓库根 `go.work`（忽略入库）`use . / protocol / sdks/go / _examples/chatroom` + `replace` 五个 igniti 模块指向 clone——仅开发便利，CI 与构建走 tag。
@@ -156,7 +157,7 @@ func run(ctx context.Context) error {
 | --- | --- | --- |
 | node | `OnPreStart(node.Run)` + PreStop 内 `node.Shutdown()` | `igniti.NewUnit(node.Run, func(ctx) error { node.Shutdown(); return nil })`（`node.Run` 非阻塞返回 nil，见 `node.go:354-432`；broker 启动失败 → unit 失败 → 全应用关停，与 lynx 反应等价） |
 | ws/grpc×2/quic/kcp | `Name/Init(AppContext)/Start/Stop`，构造期已预绑 listener | `Run/Shutdown`；`Init` 删除（ws 的 `lx` 字段从未使用——盘点确认）；`var _ lynx.Service` 断言删；gRPC `Serve` 返回 `ErrServerStopped` 归一为 nil |
-| admin HTTP | `lynxhttp.NewServer(handler, WithAddr)` | 装配点 `net.Listen("tcp", adminAddr)` + `ignitihttp.New(&http.Server{Handler: handler, ReadHeaderTimeout: ...}, ln)`（`contrib/basics/http`） |
+| admin HTTP | `lynxhttp.NewServer(handler, WithAddr)` | 装配点 `net.Listen("tcp", adminAddr)` + `ignitihttp.New(&http.Server{Handler: handler, ReadHeaderTimeout: ...}, ln)`（`contrib/builtin/http`，D5 更名后路径） |
 
 **S1M-15 四步 drain 映射**（现状 `main.go:174-227` 注释与实现）：
 
@@ -189,7 +190,8 @@ func run(ctx context.Context) error {
 | --- | --- | --- | --- | --- |
 | I1 registry 扩展 | igniti | `contrib/registry/*` + COVERAGE/DESIGN 文档 | — | 与 I2、M1 并行 |
 | I2 registry-redis | igniti | `contrib/registry-redis/*`（新） | I1 的模型扩展（合入序 I1→I2，编写可并行） | 与 M1 并行 |
-| tag 发布 | igniti | refs | I1+I2 验收 | — |
+| I3 basics→builtin 更名 | igniti | `git mv contrib/basics contrib/builtin` + module path + go.work + 引用方（`contrib/web` 等，grep 全树）+ 全部 docs 提及 | I1+I2 验收（共享 go.work/文档面，串行） | — |
+| tag 发布 | igniti | refs | I1+I2+I3 验收 | — |
 | M1 log shim | messageloop | `internal/log/*`（新）+ 36 文件 import + ws 测试 | — | 与 igniti 侧并行 |
 | M2 registry 切换 | messageloop | `internal/{proxy,registryhttp,runtime/node.go}` + 测试 + main.go 类型行 | tag | M1 后（无文件冲突也可同刻，串行稳妥——node.go 重叠面小） |
 | M3 bootstrap | messageloop | `cmd/server/*`、`internal/config` env tags、`internal/buildinfo`（新）、Dockerfile、go.mod | M2 | — |
