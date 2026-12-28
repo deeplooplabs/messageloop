@@ -112,13 +112,13 @@ task lint  # golangci-lint run
 - `ts-sdk`：`actions/setup-node@v4`（Node 24.11.1）后在 `sdks/ts` 执行 `npm ci`、`npm run build`、`npx jest`。
 - `lint`：`golangci/golangci-lint-action@v7`（version 固定为 `v2.12.2`）。
 
-CI 会以钉版 buf 执行 `buf generate` 并校验零 diff；协议代码变更必须本地用同一版本（`task init` 安装）重新生成后随提交进入仓库。
+CI 会以钉版 buf 执行 `buf lint`、`buf generate` 并校验零 diff；协议代码变更必须本地用同一版本（`mise install` 安装）重新生成后随提交进入仓库。
 
 **docker-publish.yml**（镜像发布）：构建服务端镜像并发布到 `ghcr.io/deeplooplabs/messageloop`——push 到 `main` 产出 `latest`，`v*` 标签产出 semver 标签，每次运行附带 commit SHA 标签；PR 仅做构建门禁不推送。
 
 ## Protobuf 工作流
 
-协议源文件位于 `proto/messageloop/<domain>/<version>/`，目录结构镜像 `messageloop.*` proto 包命名空间；buf v2 配置（`buf.yaml`）的模块根是其上层 `proto/`：
+协议源文件位于 `proto/messageloop/<domain>/<version>/`，目录结构镜像 `messageloop.*` proto 包命名空间；buf v2 配置（`buf.yaml`）的模块根是其上层 `proto/`，并绑定 BSR 模块名 `buf.build/deeplooplabs/messageloop`：
 
 ```yaml
 version: v2
@@ -126,35 +126,72 @@ deps:
   - buf.build/googleapis/googleapis
   - buf.build/bufbuild/protovalidate
 modules:
-  - path: proto
+  - name: buf.build/deeplooplabs/messageloop
+    path: proto
 lint:
   use: [STANDARD]
 breaking:
-  use: [FILE]
+  use: [WIRE_JSON]
 ```
 
 依赖版本由 `buf.lock` 固定。`buf.gen.yaml` 定义了生成输出的映射：
 
 | 插件（远程） | 输出目录 | 选项 |
 | --- | --- | --- |
-| `buf.build/protocolbuffers/go:v1.36.10` | `shared/genproto` | `paths=source_relative` |
-| `buf.build/grpc/go:v1.6.0` | `shared/genproto` | `paths=source_relative` |
-| `buf.build/grpc-ecosystem/gateway:v2.27.4` | `shared/genproto` | `paths=source_relative` |
-| `buf.build/grpc-ecosystem/openapiv2:v2.27.3` | `shared/genproto` | 生成 `.swagger.json` |
+| `buf.build/protocolbuffers/go:v1.36.10` | `protocol/genproto` | `paths=source_relative` |
+| `buf.build/grpc-ecosystem/gateway:v2.27.4` | `protocol/genproto` | `paths=source_relative` |
+| `buf.build/grpc/go:v1.6.0` | `protocol/genproto` | `paths=source_relative` |
+| `buf.build/grpc-ecosystem/openapiv2:v2.27.3` | `protocol/genproto` | 生成 `.swagger.json` |
 | `buf.build/bufbuild/es:v2.10.0` | `sdks/ts/src/proto` | `target=ts`、`import_extension=none`、`include_imports=true` |
 
-执行 `task generate-protocol`（即 `buf generate`）后：
+执行 `mise run generate-protocol`（即 `buf generate`）后：
 
 - **Go 代码**生成在 `protocol/genproto/messageloop/<pkg>/<version>/`（`.pb.go`、`*_grpc.pb.go`、`.swagger.json`），如 `messageloop/client/v2`、`messageloop/proxy/v2`、`messageloop/server/v2`、`messageloop/shared/v2`。Go 侧导入路径为 `github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/<pkg>/<version>`，包别名见[代码风格与约定](#代码风格与约定)。
 - **TypeScript 代码**生成在 `sdks/ts/src/proto/messageloop/<pkg>/<version>/`，使用 bufbuild/es 远程插件（仓库未安装 `@bufbuild/protoc-gen-es`）。
 
+### 下游通过 BSR 引用
+
+proto schema 模块发布在 BSR：`buf.build/deeplooplabs/messageloop`。下游项目无需 vendor `.proto` 文件或引用 git 子目录，直接在下游 `buf.yaml` 的 `deps` 中登记（可追加 `:<label>` 或指定 commit 固定版本），再执行 `buf dep update`：
+
+```yaml
+version: v2
+deps:
+  - buf.build/deeplooplabs/messageloop
+```
+
+下游 proto 中即可 `import "messageloop/shared/v2/types.proto"`、`import "messageloop/client/v2/service.proto"` 等（本模块内部只 import `google/protobuf/struct.proto` 与自身文件，无额外 BSR 传递依赖需要下游声明）。
+
+注意 BSR 模块只分发 `.proto` schema，不含生成代码：
+
+- **Go 类型**仍由 Go module `github.com/deeplooplabs/messageloop/protocol` 提供（`go get github.com/deeplooplabs/messageloop/protocol@<protocol-tag>`）。下游 `buf.gen.yaml` 若只对本仓 proto 目录限定 `inputs` 或不开启 `include_imports`，不会对 BSR 依赖重复生成 Go 代码；请避免生成出与本仓 `go_package`（`.../protocol/genproto/...`）重复的本地副本。
+- **TypeScript 类型**本仓仍从本地 `proto/` 生成并入库到 `sdks/ts/src/proto/`（`include_imports: true`）。外部 TS 消费者若基于 BSR 自行生成，需自行处理依赖文件生成或裁剪。
+
+### 发布 proto 模块到 BSR
+
+本仓 proto 变更合入后，通过 `push-protocol` 任务发布（依次执行 `buf lint` 与 `buf push proto`，使用 `mise.toml` 钉版的 buf）：
+
+```bash
+mise run push-protocol
+```
+
+- 默认只更新模块的默认 label `main`；CI 会在 `generate-protocol` 漂移检查前执行 `mise exec -- buf lint` 做 schema 门禁。
+- **版本 label 与 Go tag 配对**：下游若按 label 固定版本（如 `buf.build/deeplooplabs/messageloop:<label>`），应在对应 git tag 上推送并显式指定 label：
+
+  ```bash
+  git checkout <tag>
+  mise exec -- buf push proto --label <tag>
+  ```
+
+  仅当推送的 `proto/` 内容与该 git tag 一致时才打同名 label；HEAD 有未打 tag 的 proto 改动时不要复用旧版本号 label。需要与 Go module 版本严格对齐时，下游也可在 `deps` 中直接用 BSR commit（`buf.lock` 默认即锁定具体 commit 与 digest）。
+
 ### 新增协议消息或字段的流程
 
-1. 编辑 `proto/messageloop/<domain>/<version>/xxx.proto`，保持字段编号向后兼容（`buf breaking` 按 `FILE` 级别检查）。
-2. 运行 `task generate-protocol`。
-3. 检查 `shared/genproto` 下 Git diff，确认 Go 生成代码与 Swagger 文件符合预期。
+1. 编辑 `proto/messageloop/<domain>/<version>/xxx.proto`，保持字段编号向后兼容（`buf breaking` 按 `WIRE_JSON` 级别检查，可按需执行 `mise exec -- buf breaking --against '.git#branch=main'`）。
+2. 运行 `mise run generate-protocol`。
+3. 检查 `protocol/genproto` 下 Git diff，确认 Go 生成代码与 Swagger 文件符合预期。
 4. 检查 `sdks/ts/src/proto` 下 TS 生成代码 diff；若 SDK 需暴露新类型，更新 `sdks/ts/src/` 中的手写封装并补充测试。
-5. `buf build` 本地通过 lint 校验（`buf lint`、`buf breaking --against .git` 可按需执行）。
+5. 运行 `mise exec -- buf lint` 与 `mise exec -- buf build` 做本地校验（CI 亦强制 `buf lint` 与生成物零 diff）。
+6. 需要对外发布 schema 时运行 `mise run push-protocol`（发版标签场景按上一节打 `--label`）。
 
 ## 代码风格与约定
 

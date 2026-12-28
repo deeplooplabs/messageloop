@@ -38,6 +38,9 @@ go test -v ./pkg/topics/... -run TestCSTrieMatcher
 # Generate protocol buffers (requires buf)
 mise run generate-protocol
 
+# Publish proto module to BSR (buf.build/deeplooplabs/messageloop)
+mise run push-protocol
+
 # Initialize dev environment (installs go / buf / node / golangci-lint)
 mise install
 

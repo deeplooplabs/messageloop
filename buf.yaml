@@ -5,7 +5,9 @@ deps:
   - buf.build/googleapis/googleapis
   - buf.build/bufbuild/protovalidate
 modules:
-  - path: proto
+  # 对外发布的 BSR 模块：buf.build/deeplooplabs/messageloop（mise run push-protocol / buf push proto）。
+  - name: buf.build/deeplooplabs/messageloop
+    path: proto
 lint:
   use:
     - STANDARD

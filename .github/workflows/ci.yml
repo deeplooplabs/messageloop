@@ -77,6 +77,9 @@ jobs:
         run: go vet ./...
 
       # buf 版本由 mise.toml 钉住（原 Taskfile init 与本文件内联的双处钉版已收敛）。
+      - name: Lint protobuf schemas
+        run: mise exec -- buf lint
+
       - name: Check generated protocol code is up to date
         run: |
           mise run generate-protocol
