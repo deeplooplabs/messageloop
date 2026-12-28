@@ -19,6 +19,13 @@ shell = "sh -o errexit -c"
 description = "buf generate（protocol/genproto + sdks/ts/src/proto）"
 run = "buf generate"
 
+[tasks."push-protocol"]
+description = "发布 proto 模块到 BSR（buf.build/deeplooplabs/messageloop，默认更新 main label）"
+run = [
+  "buf lint",
+  "buf push proto",
+]
+
 [tasks."upgrade-igniti"]
 description = "更新 igniti 框架与 contrib 依赖并 tidy"
 run = [

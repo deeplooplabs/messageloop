@@ -415,6 +415,28 @@ Generate code:
 mise run generate-protocol
 ```
 
+Proto schemas are also published to the Buf Schema Registry as
+`buf.build/deeplooplabs/messageloop`. Downstream proto modules can depend on it
+directly instead of vendoring files:
+
+```yaml
+version: v2
+deps:
+  - buf.build/deeplooplabs/messageloop # optionally pin :<label> or a commit
+```
+
+Then run `buf dep update` and import e.g. `messageloop/shared/v2/types.proto` or
+`messageloop/client/v2/service.proto`. The BSR module ships `.proto` schemas only:
+Go types are provided by `github.com/deeplooplabs/messageloop/protocol`
+(`protocol/genproto/...`).
+
+To publish local proto changes to BSR (runs `buf lint` then `buf push proto`,
+updating the `main` label):
+
+```bash
+mise run push-protocol
+```
+
 ### TypeScript SDK
 
 ```bash
