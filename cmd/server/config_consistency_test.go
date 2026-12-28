@@ -2,9 +2,10 @@ package main
 
 // The config consistency gate, rewritten for the env-tag configuration
 // (igniti contrib/config semantics): the `env:"MESSAGELOOP_..."` struct
-// tags in internal/config are the runtime's single source of env
-// visibility, and config.EnvConfigKeys is the documentation mirror. This
-// file pins the two together — bidirectional alignment plus the mechanical
+// tags in internal/config plus the explicit per-path TLS table in
+// internal/config/load.go are the runtime's source of env visibility, and
+// config.EnvConfigKeys is the documentation mirror. This file pins them
+// together — bidirectional alignment plus the mechanical
 // MESSAGELOOP_<UPPERCASE_PATH> naming rule — and walks every repository
 // config through config.Load so an unknown key (now a startup error) can
 // never ship.
@@ -12,6 +13,7 @@ package main
 import (
 	"os"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
@@ -30,11 +32,12 @@ func envPath(dotted string) string {
 }
 
 // walkEnvTags reflect-walks t starting at the dotted config path root. For
-// every field carrying an env tag it calls visit with the field's dotted
-// path, the raw tag, and whether the field was reached through a slice
-// element (list elements are config-file-only by design, so any tag there
-// is a bug). Untagged struct and pointer-to-struct fields are recursed
-// into; tagged fields terminate the recursion (the tag is the leaf).
+// every field carrying a binding env tag (non-empty, not "-") it calls visit
+// with the field's dotted path, the raw tag, and whether the field was
+// reached through a slice element (list elements are config-file-only by
+// design, so any tag there is a bug). Fields with env:"-" and untagged
+// struct / pointer-to-struct fields fall through to recursion (or nothing
+// for scalar leaves); tagged fields terminate the recursion.
 func walkEnvTags(t reflect.Type, path string, inSlice bool, visit func(dotted, tag string, inSlice bool)) {
 	for i := 0; i < t.NumField(); i++ {
 		field := t.Field(i)
@@ -47,7 +50,7 @@ func walkEnvTags(t reflect.Type, path string, inSlice bool, visit func(dotted, t
 		} else {
 			fieldPath += field.Name
 		}
-		if tag, ok := field.Tag.Lookup("env"); ok {
+		if tag, ok := field.Tag.Lookup("env"); ok && tag != "" && tag != "-" {
 			visit(fieldPath, tag, inSlice)
 			continue
 		}
@@ -70,26 +73,32 @@ func walkEnvTags(t reflect.Type, path string, inSlice bool, visit func(dotted, t
 	}
 }
 
-// TestEnvTagsMatchManifest pins the two-way alignment between the env tags
-// on internal/config's structs and the EnvConfigKeys manifest:
+// TestEnvTagsMatchManifest pins the two-way alignment between env bindings
+// and the EnvConfigKeys manifest:
 //
-//   - every tag name (TLSConfig's shared leaves carry a comma-separated
-//     alias list, one name per config path) appears exactly once in the
-//     manifest, and every manifest key except the two proxy entries (which
-//     are list-element keys consumed by ToProxyConfig, not tags) comes from
-//     exactly one tag;
-//   - every single-name tag equals MESSAGELOOP_ + the field's dotted YAML
-//     path upper-cased with underscores, and every alias list contains the
-//     derived name of each config path the field is reachable under;
-//   - no tag exists under the config-file-only structures (authorizer,
+//   - every binding name (from struct tags or from the explicit TLS table)
+//     appears exactly once in the manifest, and every manifest key except
+//     the two proxy entries (which are list-element keys consumed by
+//     ToProxyConfig, not tags) comes from exactly one binding;
+//   - every tag name equals MESSAGELOOP_ + the field's dotted YAML path
+//     upper-cased with underscores, and every TLS leaf carries env:"-" with
+//     its derived per-path name bound by the TLS table;
+//   - no binding exists under the config-file-only structures (authorizer,
 //     proxy list elements, cluster.cells, registry, server.presence).
 func TestEnvTagsMatchManifest(t *testing.T) {
 	proxyKeys := map[string]bool{
 		"proxy.auth_timeout":   true,
 		"proxy.auth_cache_ttl": true,
 	}
+	tlsBlocks := []string{
+		"server.api.tls",
+		"transport.websocket.tls",
+		"transport.grpc.tls",
+		"transport.quic.tls",
+		"transport.kcp.tls",
+	}
 
-	tagNames := map[string]bool{}     // every name appearing in any tag
+	tagNames := map[string]bool{}     // every bound env variable name
 	derivedNames := map[string]bool{} // every path's derived name
 	bindCount := map[string]int{}     // name → paths whose derived name it is
 	taggedDotted := map[string]bool{}
@@ -106,13 +115,8 @@ func TestEnvTagsMatchManifest(t *testing.T) {
 			names[i] = strings.TrimSpace(names[i])
 		}
 		derived := envPath(dotted)
-		if len(names) == 1 {
-			assert.Equal(t, derived, names[0],
-				"tag on %s must follow the MESSAGELOOP_<UPPERCASE_PATH> rule", dotted)
-		} else {
-			assert.Contains(t, names, derived,
-				"shared-struct field %s must list the derived name of every path it appears under", dotted)
-		}
+		assert.Equal(t, []string{derived}, names,
+			"tag on %s must be its single derived name (multi-name aliases are not supported by igniti)", dotted)
 		for _, name := range names {
 			tagNames[name] = true
 		}
@@ -121,6 +125,21 @@ func TestEnvTagsMatchManifest(t *testing.T) {
 	})
 	assert.Empty(t, taggedInSlice,
 		"list elements (proxy entries, cluster.cells) must not carry env tags — config-file only")
+
+	// TLS leaves must carry env:"-" so igniti's tag walker leaves them alone
+	// (a tag on the shared TLSConfig would be applied to all five blocks at
+	// once); their 10 derived per-path names are bound by applyTLSEnv.
+	assertTLSBlocks(t, tlsBlocks)
+	for _, block := range tlsBlocks {
+		for _, leaf := range []string{"cert_file", "key_file"} {
+			dotted := block + "." + leaf
+			assert.False(t, taggedDotted[dotted], "TLS leaf %s must not bind via env tag", dotted)
+			derived := envPath(dotted)
+			tagNames[derived] = true
+			derivedNames[derived] = true
+			bindCount[derived]++
+		}
+	}
 
 	// Every env name binds exactly one config path (the path that derives
 	// it): no two paths can fight over one variable, and no alias is dead.
@@ -150,7 +169,7 @@ func TestEnvTagsMatchManifest(t *testing.T) {
 			"manifest key %s has no env tag on the config structs — tag it or remove the entry", key)
 	}
 	assert.Len(t, config.EnvConfigKeys, len(tagNames)+len(proxyKeys),
-		"manifest size must be tags + the two proxy list-element keys")
+		"manifest size must be bound names + the two proxy list-element keys")
 
 	// The policy-bearing structures stay config-file-only: an env var can
 	// never conjure an authorization rule, a cell routing entry, a proxy
@@ -164,6 +183,53 @@ func TestEnvTagsMatchManifest(t *testing.T) {
 			"%s must stay config-file-only", dotted)
 		assert.NotEqual(t, "server.presence.cluster_emit", dotted)
 	}
+}
+
+// assertTLSBlocks asserts TLSConfig appears at exactly the expected five
+// dotted paths and each occurrence's CertFile / KeyFile carries env:"-".
+func assertTLSBlocks(t *testing.T, expected []string) {
+	t.Helper()
+	tlsType := reflect.TypeOf(config.TLSConfig{})
+	var found []string
+	var walk func(tp reflect.Type, path string)
+	walk = func(tp reflect.Type, path string) {
+		for i := 0; i < tp.NumField(); i++ {
+			f := tp.Field(i)
+			fp := f.Name
+			if name := f.Tag.Get("yaml"); name != "" && name != "-" {
+				fp = strings.Split(name, ",")[0]
+			}
+			if path != "" {
+				fp = path + "." + fp
+			}
+			ft := f.Type
+			if ft.Kind() == reflect.Pointer {
+				ft = ft.Elem()
+			}
+			if ft == tlsType {
+				found = append(found, fp)
+				for _, leaf := range []string{"CertFile", "KeyFile"} {
+					lf, ok := ft.FieldByName(leaf)
+					require.True(t, ok)
+					assert.Equal(t, "-", lf.Tag.Get("env"), "%s %s must carry env:\"-\"", fp, leaf)
+				}
+				continue
+			}
+			switch ft.Kind() {
+			case reflect.Struct:
+				walk(ft, fp)
+			case reflect.Slice:
+				if el := ft.Elem(); el.Kind() == reflect.Struct {
+					walk(el, fp)
+				}
+			}
+		}
+	}
+	walk(reflect.TypeOf(config.Config{}), "")
+	sort.Strings(found)
+	want := append([]string(nil), expected...)
+	sort.Strings(want)
+	assert.Equal(t, want, found, "TLSConfig must appear at exactly the five declared paths")
 }
 
 // TestLoadEnvOverridesFileAndEnvOnlyKey pins the Load-level contract the
@@ -204,8 +270,8 @@ broker:
 }
 
 // TestLoadEnvPointerKeys pins the two pointer admission keys (S1M-14): the
-// override must produce a set pointer, not silently stay on the default —
-// the shape igniti's own env walker cannot express (load.go extends it).
+// override must produce a set pointer, not silently stay on the default.
+// Native igniti contrib/config v0.2.0 behavior since §6.1b convergence.
 func TestLoadEnvPointerKeys(t *testing.T) {
 	t.Setenv("MESSAGELOOP_SERVER_LIMITS_MAX_PENDING_CONNECTIONS", "8000")
 	t.Setenv("MESSAGELOOP_SERVER_LIMITS_MAX_CONNECTS_PER_SECOND", "2000")
@@ -256,18 +322,60 @@ server:
 	assert.Nil(t, unseeded.Server.PresenceBatching, "the presence_batching block stays config-file-only")
 }
 
-// TestLoadEnvSharedTLSAliases pins the shared TLSConfig alias tags: each
-// transport's TLS env names land in its own config path.
+// TestLoadEnvSharedTLSAliases pins the per-path TLS table: each of the five
+// TLS blocks binds only its own variable pair, and never leaks into (or gets
+// overwritten from) the other four blocks sharing TLSConfig.
 func TestLoadEnvSharedTLSAliases(t *testing.T) {
-	t.Setenv("MESSAGELOOP_TRANSPORT_WEBSOCKET_TLS_CERT_FILE", "/p/ws.crt")
-	t.Setenv("MESSAGELOOP_TRANSPORT_WEBSOCKET_TLS_KEY_FILE", "/p/ws.key")
+	t.Run("websocket only leaves all siblings including server.api untouched", func(t *testing.T) {
+		t.Setenv("MESSAGELOOP_TRANSPORT_WEBSOCKET_TLS_CERT_FILE", "/p/ws.crt")
+		t.Setenv("MESSAGELOOP_TRANSPORT_WEBSOCKET_TLS_KEY_FILE", "/p/ws.key")
 
-	cfg := writeAndLoad(t, minimalBootstrapYAML)
-	assert.Equal(t, "/p/ws.crt", cfg.Transport.WebSocket.TLS.CertFile)
-	assert.Equal(t, "/p/ws.key", cfg.Transport.WebSocket.TLS.KeyFile)
-	// The sibling paths sharing the struct stay untouched.
-	assert.Empty(t, cfg.Transport.GRPC.TLS.CertFile)
-	assert.Empty(t, cfg.Server.API.TLS.CertFile)
+		cfg := writeAndLoad(t, minimalBootstrapYAML)
+		assert.Equal(t, "/p/ws.crt", cfg.Transport.WebSocket.TLS.CertFile)
+		assert.Equal(t, "/p/ws.key", cfg.Transport.WebSocket.TLS.KeyFile)
+		assert.Empty(t, cfg.Server.API.TLS.CertFile, "first-name tag leak into server.api")
+		assert.Empty(t, cfg.Transport.GRPC.TLS.CertFile)
+		assert.Empty(t, cfg.Transport.QUIC.TLS.CertFile)
+		assert.Empty(t, cfg.Transport.KCP.TLS.CertFile)
+	})
+
+	t.Run("server.api only leaves all four transports untouched", func(t *testing.T) {
+		t.Setenv("MESSAGELOOP_SERVER_API_TLS_CERT_FILE", "/p/api.crt")
+		t.Setenv("MESSAGELOOP_SERVER_API_TLS_KEY_FILE", "/p/api.key")
+
+		cfg := writeAndLoad(t, minimalBootstrapYAML)
+		assert.Equal(t, "/p/api.crt", cfg.Server.API.TLS.CertFile)
+		assert.Equal(t, "/p/api.key", cfg.Server.API.TLS.KeyFile)
+		assert.Empty(t, cfg.Transport.WebSocket.TLS.CertFile)
+		assert.Empty(t, cfg.Transport.GRPC.TLS.CertFile)
+		assert.Empty(t, cfg.Transport.QUIC.TLS.CertFile)
+		assert.Empty(t, cfg.Transport.KCP.TLS.CertFile)
+	})
+
+	t.Run("all ten bind independently", func(t *testing.T) {
+		t.Setenv("MESSAGELOOP_SERVER_API_TLS_CERT_FILE", "/p/api.crt")
+		t.Setenv("MESSAGELOOP_SERVER_API_TLS_KEY_FILE", "/p/api.key")
+		t.Setenv("MESSAGELOOP_TRANSPORT_WEBSOCKET_TLS_CERT_FILE", "/p/ws.crt")
+		t.Setenv("MESSAGELOOP_TRANSPORT_WEBSOCKET_TLS_KEY_FILE", "/p/ws.key")
+		t.Setenv("MESSAGELOOP_TRANSPORT_GRPC_TLS_CERT_FILE", "/p/grpc.crt")
+		t.Setenv("MESSAGELOOP_TRANSPORT_GRPC_TLS_KEY_FILE", "/p/grpc.key")
+		t.Setenv("MESSAGELOOP_TRANSPORT_QUIC_TLS_CERT_FILE", "/p/quic.crt")
+		t.Setenv("MESSAGELOOP_TRANSPORT_QUIC_TLS_KEY_FILE", "/p/quic.key")
+		t.Setenv("MESSAGELOOP_TRANSPORT_KCP_TLS_CERT_FILE", "/p/kcp.crt")
+		t.Setenv("MESSAGELOOP_TRANSPORT_KCP_TLS_KEY_FILE", "/p/kcp.key")
+
+		cfg := writeAndLoad(t, minimalBootstrapYAML)
+		assert.Equal(t, "/p/api.crt", cfg.Server.API.TLS.CertFile)
+		assert.Equal(t, "/p/api.key", cfg.Server.API.TLS.KeyFile)
+		assert.Equal(t, "/p/ws.crt", cfg.Transport.WebSocket.TLS.CertFile)
+		assert.Equal(t, "/p/ws.key", cfg.Transport.WebSocket.TLS.KeyFile)
+		assert.Equal(t, "/p/grpc.crt", cfg.Transport.GRPC.TLS.CertFile)
+		assert.Equal(t, "/p/grpc.key", cfg.Transport.GRPC.TLS.KeyFile)
+		assert.Equal(t, "/p/quic.crt", cfg.Transport.QUIC.TLS.CertFile)
+		assert.Equal(t, "/p/quic.key", cfg.Transport.QUIC.TLS.KeyFile)
+		assert.Equal(t, "/p/kcp.crt", cfg.Transport.KCP.TLS.CertFile)
+		assert.Equal(t, "/p/kcp.key", cfg.Transport.KCP.TLS.KeyFile)
+	})
 }
 
 // TestLoadNoFileIsDefaultsPlusEnv pins the flag behavior change: without
@@ -283,6 +391,37 @@ func TestLoadNoFileIsDefaultsPlusEnv(t *testing.T) {
 	assert.Equal(t, ":9099", cfg.Transport.WebSocket.Addr)
 	assert.Equal(t, "memory", cfg.Broker.Type)
 	assert.Empty(t, cfg.Server.Namespace, "defaults only — no file was read")
+}
+
+// TestLoadYAMLPlaceholder pins contrib/config v0.2.0's second env entry
+// point — ${VAR} / ${VAR:-default} placeholders in YAML values — which stays
+// enabled now that Load no longer passes WithoutEnv (migration doc §6.1b).
+func TestLoadYAMLPlaceholder(t *testing.T) {
+	t.Setenv("MESSAGELOOP_TEST_PH_WS_ADDR", "127.0.0.1:19080")
+	t.Setenv("MESSAGELOOP_TEST_PH_RPC_TIMEOUT", "45s")
+
+	cfg := writeAndLoad(t, `
+server:
+  namespace: dev
+  rpc_timeout: ${MESSAGELOOP_TEST_PH_RPC_TIMEOUT}
+transport:
+  websocket:
+    addr: ${MESSAGELOOP_TEST_PH_WS_ADDR}
+    path: ${MESSAGELOOP_TEST_PH_UNSET_PATH:-/ws}
+  grpc:
+    addr: ":9090"
+broker:
+  type: memory
+`)
+	assert.Equal(t, "127.0.0.1:19080", cfg.Transport.WebSocket.Addr)
+	assert.Equal(t, "45s", cfg.Server.RPCTimeout)
+	assert.Equal(t, "/ws", cfg.Transport.WebSocket.Path, "unset placeholder falls back to its default")
+
+	// A placeholder with neither env value nor default fails startup.
+	path := t.TempDir() + "/missing.yaml"
+	require.NoError(t, os.WriteFile(path, []byte("server:\n  namespace: ${MESSAGELOOP_TEST_PH_UNSET_REQUIRED}\n"), 0o600))
+	_, err := config.Load(config.Config{}, config.WithFile(path))
+	require.Error(t, err, "an unset ${VAR} placeholder without default must fail startup")
 }
 
 // TestLoadUnknownKeyRejected pins the igniti file semantics: a non-empty

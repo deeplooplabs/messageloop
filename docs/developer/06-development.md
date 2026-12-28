@@ -72,6 +72,8 @@ go test -v ./pkg/topics/... -run TestCSTrieMatcher
 
 `task test` 定义为 `go test -race ./...`，是 CI 之外最接近的门禁。shared 与 sdks/go 是独立模块，需在其目录内执行 `go test ./...`（shared 含 `marshaler_test.go`、`streamframe_test.go`；sdks/go 含 `client_test.go`、`message_test.go`、`proxy_test.go`、`subscribe_ack_test.go` 等）。
 
+非 Unix 开发机（如 Windows）可以直接 `go build ./...` / `go test ./...`：启动 `RLIMIT_NOFILE` 预检在非 Unix 下是只打一行跳过日志的 no-op（`cmd/server/fd_preflight_unix.go` / `fd_preflight_other.go`，Unix 下逻辑与测试不变），`loadgen` 的 `SIGUSR1` 时间线标记在非 Unix 下不订阅（`cmd/loadgen/annotate_unix.go` / `annotate_other.go`）。本机无 `127.0.0.1:6379` Redis 时 Redis 集成测试按上文规则跳过。
+
 ### 需要 Redis 的集成测试
 
 以下测试在启动时通过 Redis `Ping` 探测可用性，失败则调用 `t.Skipf` 自动跳过，无需 build tag 或环境变量开关。各测试族使用不同的 DB，避免 `go test ./...` 包间并发互清库：
@@ -252,7 +254,7 @@ npm test           # Jest 测试（ts-jest，测试位于 test/）
 - `task release-all`：依次为三个模块打 annotated tag 并推送：`v0.2.0`（根）、`shared/v0.2.0`（shared 模块）、`sdks/go/v0.2.0`（Go SDK）。标签格式为 `git tag -a <tag> -m <comment>` 后 `git push origin <tag>`，三组标签共享同一版本号，用目录前缀区分模块。
 - `task release-tag`：单独打一个标签并推送（`task release-tag Version=v0.2.0` 形式覆盖变量）。
 - `task release-sdk-ts`：在 `sdks/ts/` 下执行 `npm exec rimraf -- dist` 清理、`npm run build` 构建、`npm publish --access public --registry https://registry.npmjs.org/` 发布。注意 npm 包版本（`package.json` 的 `version`，当前 `1.2.0`）独立于 Go 侧标签，需要单独递增。
-- `mise run upgrade-igniti`：批量升级 `igniti` 框架及五个实际消费的 contrib 模块（`go get -u github.com/deeplooplabs/igniti` 与 `contrib/builtin`、`contrib/config`、`contrib/registry`、`contrib/registry-redis`）后 `go mod tidy`。igniti 依赖按 tag 发布消费（`go.mod` 固定版本）；需要本地联调时 clone igniti 仓库并用 `go.work` 把五个模块指到本地 clone（go.work 不入库，提交前确认未带上）。
+- `mise run upgrade-igniti`：批量升级 `igniti` 根模块及四个实际消费的 contrib 模块（`go get -u github.com/deeplooplabs/igniti` 与 `contrib/builtin`、`contrib/config`、`contrib/registry`、`contrib/registry-redis`）后 `go mod tidy`。`contrib/clock` 自 `contrib/builtin v0.2.0` 起已并入 `contrib/builtin`（包路径 `contrib/builtin/clock`），不再是独立依赖，升级后 `go mod tidy` 会自然摘除旧 `contrib/clock`。igniti 依赖按 tag 发布消费（`go.mod` 固定版本）；需要本地联调时 clone igniti 仓库并用 `go.work` 把根模块与相关 contrib 子模块指到本地 clone（go.work 不入库，提交前确认未带上）。
 
 自动化发布有两条路：Go 侧标签由 `task release-*` 手动打；容器镜像由 `docker-publish.yml` 在 push `main`（`latest`）与 `v*` 标签（semver）时自动发布到 GHCR。CI 在 push/PR 合并前自动执行构建、vet、带竞态与覆盖率的测试以及 golangci-lint。
 

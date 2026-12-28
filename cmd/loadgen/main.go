@@ -778,7 +778,7 @@ func run(cfg config) (*report, error) {
 	// the marker lands in the stdout stream (wall-clock aligned with the
 	// .log) and in the final report's event list.
 	annotateCh := make(chan os.Signal, 8)
-	signal.Notify(annotateCh, syscall.SIGUSR1)
+	notifyAnnotations(annotateCh)
 	defer func() { signal.Stop(annotateCh) }()
 	go func() {
 		for range annotateCh {

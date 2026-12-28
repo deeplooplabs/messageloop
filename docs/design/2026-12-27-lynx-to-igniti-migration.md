@@ -2,7 +2,7 @@
 
 | 字段 | 值 |
 | --- | --- |
-| 状态 | 已实现（2026-12-27 当日完成：igniti I1/I2/I3 已打 tag 发布（v0.2.0 系），messageloop M1 `d715e4d` / M2 `0df8f3d` / M3 `c124b12` / M4 `dd0f855` 已落 main；终验全绿、全仓 lynxland 零残留。遗留两笔在档技术债 §6.1/§6.1b 与若干观察项见 M4 报告） |
+| 状态 | 已实现（2026-12-27 当日完成：igniti I1/I2/I3 已打 tag 发布（v0.2.0 系），messageloop M1 `d715e4d` / M2 `0df8f3d` / M3 `c124b12` / M4 `dd0f855` 已落 main；终验全绿、全仓 lynxland 零残留。2026-12-28 跟进升级 contrib 至 `builtin v0.2.1` / `config v0.2.0` / `registry v0.3.0` / `registry-redis v0.2.0`（根 `v0.2.0` 不变，`contrib/clock` 并入 `builtin/clock` 移除独立依赖），§6.1b 指针 env 技术债已按预定路线收敛；仅余日志 shim §6.1 与若干观察项） |
 | 设计依据 | [igniti MIGRATION.md](../../../igniti/docs/MIGRATION.md)（官方 lynx→igniti 映射与桥接边界）、[COVERAGE.md](../../../igniti/docs/COVERAGE.md)（§8 模块落地状态：registry 外部后端与客户端 resolver/picker 未实现）、[CONFIG.md](../../../igniti/docs/CONFIG.md)（逐字段 `env:` tag）；lynx v1.21.0 源码（module cache）；本仓库 2026-12-27 全量盘点（45 文件 / 5 模块 / ~279 调用点 / ~90 env 键） |
 | 依赖 | igniti 本地 clone `~/workspace/deeplooplabs/igniti`（main，无 tag，未被消费过）；M0 前置 = S1M-22 与协议评审文档已落 main（2026-12-27 完成） |
 | 列车 | igniti 2 PR（I1/I2，可并行）+ 发布 tag；messageloop 4 PR（M1 可与 igniti 并行；M2 依赖 I1/I2+tag；M3 依赖 M2；M4 收尾） |
@@ -213,9 +213,11 @@ func run(ctx context.Context) error {
 
 `internal/log` 复刻了 igniti 刻意不提供的 logger-in-ctx（COVERAGE:95「不提供 logger-in-ctx」）。**后续路线（独立设计，不在本迁移）**：组件构造期注入 `*slog.Logger`（沿用仓库 `Set*` 注入习惯，~15 个构造点）+ 4 处 `client_id` 改 `ignitilog.WithAttrs` + 基础 handler 换 `NewAttrsHandler(StdlibJSON)`（届时日志字段名从 zap 风格变 slog 标准风格，需观测面同步）。在此之前：`ErrorContext` 的 err-as-string 怪癖、`"<nil>"` 噪声、ctx 藏 logger 全部保留。
 
-### 6.1b config 指针 env 的包装层（M3 偏差 1，记录在案）
+### 6.1b config 指针 env 的包装层（M3 偏差 1；已于 2026-12-28 收敛）
 
-igniti `contrib/config` 的 `applyEnv` 不支持指针字段（`*int`/`*bool` 叶子报 unsupported kind、指针结构块静默不生效）——而 messageloop 的 `server.broadcast.enabled`、`server.presence_batching` 三键、准入三键全是指针形态。M3 以 `internal/config.Load`（`load.go` tag 驱动 walker：指针叶子/指针块/TLS 多路径别名）承载 env 半（文件半仍走 igniti 引擎，未知键报错语义保留），键数对账 88 = 78 tag 字段 + 2 proxy `os.Getenv` 键，一致性测试双向钉死。**后续路线**：在 igniti `contrib/config` 补指针支持（新 tag 版本，如 v0.2.0），messageloop 删除本地 walker 收敛为裸 igniti Load；TLS 多路径别名属应用侧键表，保留在 messageloop 是终态（框架不认识别名表）。
+> **已收敛（2026-12-28）**：igniti `contrib/config v0.2.0` 已交付指针标量（`*int`/`*bool` 设置即新分配指针）与非 nil 指针块覆盖（nil 块不激活），与本应用 M3 walker 语义一致。messageloop 已按原「后续路线」删除 `load.go` 的 `applyEnv`/`parseEnvTag`/`setEnvField` 本地 walker，`Load` 直接调 `igcfg.Load`（不再传 `WithoutEnv()`）并仅保留 `applyTLSEnv` 显式 10 键表：`TLSConfig` 五个字段路径的两叶子标 `env:"-"`（因 igniti `parseEnvTag` 只取逗号前第一个名字，多别名 tag 直传 `igcfg` 会把 `SERVER_API_TLS_*` 串写进全部五个 TLS 块）。同时 `config v0.2.0` 新增的 YAML `${VAR}` / `${VAR:-默认值}` 占位符随之启用（原 `WithoutEnv()` 在新版会一并关闭占位符并对含 `${` 的文件报错，故必须去掉）；优先级仍为 `defaults < 文件（展开后）< env tag/TLS 键`。键数对账不变：88 = 76 非 TLS tag 字段 + 10 TLS 键表键 + 2 proxy `os.Getenv` 键，一致性测试钉死 tag / `env:"-"` / 清单三方对齐并补 TLS 双向隔离与占位符用例。
+
+历史背景（M3 当时状态，保留备查）：igniti `contrib/config v0.1.0` 的 `applyEnv` 不支持指针字段（`*int`/`*bool` 叶子报 unsupported kind、指针结构块静默不生效）——而 messageloop 的 `server.broadcast.enabled`、`server.presence_batching` 三键、准入两指针键全是指针形态，故 M3 以本地 tag 驱动 walker 承载 env 半。
 
 ### 6.2 其余风险
 

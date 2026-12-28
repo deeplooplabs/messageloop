@@ -1,3 +1,5 @@
+//go:build unix
+
 package main
 
 // S1M-04 tests: the startup fd preflight. The three branches (soft already

@@ -541,7 +541,7 @@ Occupancy 事件不是 Publication（走 broker 的实时 `occupancy` 消息类�
 | internal/serverapi/ | Server API gRPC API：`admin_server.go`、`api_handler.go`、`auth.go`（认证链：三凭证路径 + 缓存/去重/熔断）、`scope.go`（授权 scope 层：能力表 + 请求遍历改写） |
 | internal/metrics/ | Prometheus 指标定义（`metrics.go`） |
 | cmd/server/ | 可执行入口：`main.go`（装配、`igniti.Run` 与关停预算）、`runtime.go`（Unit 装配、gRPC 预绑定与启动顺序） |
-| internal/config/ | 配置结构（`config.go`）、校验与环境变量覆盖（`load.go`，按 `env:"MESSAGELOOP_..."` tag） |
+| internal/config/ | 配置结构与校验（`config.go`）、环境变量入口（`load.go`：igniti `contrib/config.Load` 原生 tag/占位符 + TLS 10 键表） |
 | protocol/ | 独立 Go 模块：marshaler 实现（`marshaler.go`）、流帧与 ALPN 常量（`streamframe.go`）、生成的 protobuf 代码（`protocol/genproto/`）与 proxyserver 后端框架 |
 | proto/ | buf module 根；protobuf 源定义在 `proto/messageloop/`（client/、server/、shared/、proxy/ 四域，目录镜像 `messageloop.*` 包命名空间） |
 | pkg/transport/ws/ | WebSocket 传输：`server.go`、`handler.go`、`transport.go` |

@@ -6,15 +6,19 @@
 
 服务器通过单个 YAML 文件配置，路径由 `--config`（短参 `-c`）启动参数指定。两个与旧版本的行为差异：**省略 `--config` 不再隐式搜索当前目录**——直接以「内置默认值 + 环境变量」启动，要加载文件必须显式给出路径；**未知配置键报错**——YAML 里拼错的键是启动失败，不是静默忽略。启动流程：
 
-1. igniti `contrib/config` 的 `config.Load` 读取 YAML 并反序列化为 `config.Config`（结构定义见 `internal/config/config.go`），随后 `internal/config` 按 `env:"MESSAGELOOP_..."` tag 应用环境变量覆盖（见下节）；
+1. igniti `contrib/config` 的 `config.Load` 读取 YAML（展开值里的 `${VAR}` 占位符、拒绝未知键）并应用 `env:"MESSAGELOOP_..."` tag 环境变量覆盖（结构定义见 `internal/config/config.go`），随后 `internal/config` 按显式键表应用 10 个 TLS 环境变量（见下节）；
 2. 调用 `Config.Validate()`，校验失败则启动中止并返回 `invalid config: ...`；
 3. 各组件构造时应用默认值（见下文各节"默认值"）。
 
-### 环境变量覆盖（internal/config 的 env tag）
+### 环境变量覆盖（env tag、TLS 键表与 YAML 占位符）
 
-容器部署可以不重打包就改配置：`MESSAGELOOP_` 前缀的环境变量覆盖配置文件中的同名键，映射规则为「前缀 + 点分路径，点换下划线」，如 `broker.redis.addr` → `MESSAGELOOP_BROKER_REDIS_ADDR`，环境变量优先于文件。可见性由 `internal/config` 各字段上的 `env:"MESSAGELOOP_..."` struct tag 决定——**带 tag 的键才可被环境变量覆盖**，tag 本身就是可覆盖键的单一事实来源（`EnvConfigKeys` 清单是它的测试/文档镜像，cmd/server 的一致性测试保证两者不漂移）。可用键面：
+容器部署可以不重打包就改配置。环境变量有三个入口，优先级统一为 **默认值 < 配置文件（含占位符展开）< 环境变量覆盖**（`env` tag 与 TLS 键表覆盖占位符展开后的文件值）。`MESSAGELOOP_` 覆盖键的映射规则为「前缀 + 点分路径，点换下划线」，如 `broker.redis.addr` → `MESSAGELOOP_BROKER_REDIS_ADDR`。可见性来源是 `internal/config` 各字段上的 `env:"MESSAGELOOP_..."` struct tag 加上 `load.go` 的 TLS 10 键表——**带 tag 的键与键表里的键才可被覆盖**，`EnvConfigKeys` 清单是文档镜像（cmd/server 的一致性测试钉死 tag、`env:"-"` TLS 字段与清单三方对齐）。可用键面：
 
-- **部署相关的标量键**：`server.http.*`、`server.api.*`、`server.heartbeat.*`、`server.rpc_timeout`、`server.require_auth`、`server.namespace`、`server.broadcast.enabled`、`server.presence_batching.max_delay` / `.max_events` / `.max_batch_bytes`（裸键仅在 YAML 播种了该 block 后才会生效——block 本身 config-file only）、`server.shutdown.drain_window`、`server.limits.*`（含准入三键 `max_connections` / `max_pending_connections` / `max_connects_per_second`）、四个传输的 addr/timeout/tls、`proxy.auth_timeout` / `proxy.auth_cache_ttl`、`broker.*`（含 `redis.live_connections`）、`cluster.*`（含 `cell_id` 与全部控制面时长/速率键）。文件里省略这些键时，仅带 tag 的键能凭环境变量出现；字符串数组接受逗号分隔值。
+- **部署相关的标量键**：`server.http.*`、`server.api.*`、`server.heartbeat.*`、`server.rpc_timeout`、`server.require_auth`、`server.namespace`、`server.broadcast.enabled`、`server.presence_batching.max_delay` / `.max_events` / `.max_batch_bytes`（裸键仅在 YAML 播种了该 block 后才会生效——block 本身 config-file only）、`server.shutdown.drain_window`、`server.limits.*`（含准入三键 `max_connections` / `max_pending_connections` / `max_connects_per_second`）、四个传输的 addr/timeout/tls、`proxy.auth_timeout` / `proxy.auth_cache_ttl`、`broker.*`（含 `redis.live_connections`）、`cluster.*`（含 `cell_id` 与全部控制面时长/速率键）。文件里省略这些键时，带 tag 的键与 TLS 键能凭环境变量出现；字符串数组接受逗号分隔值。
+
+两类指针键由 igniti `contrib/config`（`v0.2.0` 起）原生处理：**指针标量**（`*int` / `*bool`，如 `max_pending_connections` / `max_connects_per_second` / `server.broadcast.enabled`）在环境变量设置时新分配指针；**指针块**（`server.broadcast` / `server.presence_batching`）只在块已非 nil（文件或默认值种下）时覆盖块内带 tag 的叶子，nil 块不会被环境变量凭空激活。五处 TLS 的 `cert_file` / `key_file` 共用一个 `TLSConfig` struct、igniti `env` tag 只认单个变量名，因此这些字段标 `env:"-"`，由 `internal/config/load.go` 的 `applyTLSEnv` 按显式 10 键表逐路径绑定（`MESSAGELOOP_SERVER_API_TLS_*` 与四个传输各自的 `MESSAGELOOP_TRANSPORT_WEBSOCKET_TLS_*` / `..._GRPC_TLS_*` / `..._QUIC_TLS_*` / `..._KCP_TLS_*` 互不串扰）。
+
+除覆盖键外，YAML 文件值内还支持 igniti `contrib/config` 的 **`${VAR}` / `${VAR:-默认值}` 占位符**（例如 `password: ${REDIS_PASSWORD}`、`addr: ${WS_ADDR:-:9080}`）：在解析 YAML 后按值节点展开，变量值里的 `: `、`#` 不会被当成 YAML 语法；未设置且无默认值时报错并带行号；`$${VAR}` 转义为字面 `${VAR}`；仅 YAML 生效（JSON 文件不展开），流式数组/对象里的占位符需加引号（如 `["${A}"]`）。占位符引用的是任意变量名（不局限于 `MESSAGELOOP_` 前缀），且展开发生在文件层——同名 `env` tag 或 TLS 环境变量设置时仍然优先于占位符展开结果。
 
 复杂嵌套结构（`server.authorizer.rules`、`proxy` 后端数组、`cluster.cells` 条目列表）不支持环境变量，只能写配置文件；`registry.*` 整段无 env tag，同样只能写配置文件。
 

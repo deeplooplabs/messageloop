@@ -86,7 +86,7 @@ func run(ctx context.Context) error {
 	// RLIMIT_NOFILE to the hard limit when the configured connection
 	// ceiling needs it, refuse startup when even the hard limit falls
 	// short, and always log the effective limits with a GOMEMLIMIT
-	// sizing hint.
+	// sizing hint. Non-Unix platforms log that the check is skipped.
 	if err := preflightFileDescriptors(cfg.Server.Limits.MaxConnections); err != nil {
 		return err
 	}

@@ -8,10 +8,10 @@ replace github.com/deeplooplabs/messageloop/sdks/go => ./sdks/go
 
 require (
 	github.com/deeplooplabs/igniti v0.2.0
-	github.com/deeplooplabs/igniti/contrib/builtin v0.1.0
-	github.com/deeplooplabs/igniti/contrib/config v0.1.0
-	github.com/deeplooplabs/igniti/contrib/registry v0.2.0
-	github.com/deeplooplabs/igniti/contrib/registry-redis v0.1.0
+	github.com/deeplooplabs/igniti/contrib/builtin v0.2.1
+	github.com/deeplooplabs/igniti/contrib/config v0.2.0
+	github.com/deeplooplabs/igniti/contrib/registry v0.3.0
+	github.com/deeplooplabs/igniti/contrib/registry-redis v0.2.0
 	github.com/deeplooplabs/messageloop/protocol v1.0.0-rc.3
 	github.com/deeplooplabs/messageloop/sdks/go v0.0.0-00010101000000-000000000000
 	github.com/gobwas/glob v1.1.0
@@ -35,7 +35,6 @@ require (
 require (
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
-	github.com/deeplooplabs/igniti/contrib/clock v0.1.0 // indirect
 	github.com/emmansun/gmsm v0.45.3 // indirect
 	github.com/juju/ratelimit v1.0.2 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.1 // indirect

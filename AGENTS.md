@@ -120,6 +120,7 @@ import (
 - Helper functions in test files (e.g., `assertEqual`)
 - Include benchmarks: `BenchmarkXxx(b *testing.B)`
 - Redis-backed integration tests (`internal/runtime`, `pkg/redisbroker`, `sdks/go` e2e) probe 127.0.0.1:6379 and **silently skip when Redis is absent** — a local `go test ./...` green does not cover them. Run them with `docker run --rm -p 6379:6379 redis:7-alpine`. CI sets `MESSAGELOOP_TEST_REDIS_REQUIRED=1` so a missing Redis fails the build instead of faking green; helpers live in `internal/redistest` (root module).
+- Non-Unix hosts (e.g. Windows) build and test natively: `cmd/server`'s `RLIMIT_NOFILE` preflight lives in `fd_preflight_unix.go` with a logging no-op stub in `fd_preflight_other.go` (`//go:build !unix`), and `cmd/loadgen`'s `SIGUSR1` marker subscription is split in `annotate_unix.go` / `annotate_other.go`.
 - Use table-driven tests for multiple test cases
 
 Example test pattern:

@@ -885,12 +885,13 @@ type Transport struct {
 }
 
 // TLSConfig is shared by all five TLS-carrying config paths (server.api and
-// the four transports), so its env tags carry one alias per path — the first
-// variable present in the environment wins. The consistency test in
-// cmd/server pins the alias lists against the derived per-path names.
+// the four transports). igniti's env tag binds a single variable name, so
+// these leaves opt out with env:"-" and Load binds the 10 per-path variables
+// from an explicit application-side table (applyTLSEnv in load.go; migration
+// doc §6.1b). The consistency test in cmd/server pins both against EnvConfigKeys.
 type TLSConfig struct {
-	CertFile string `yaml:"cert_file" json:"cert_file" mapstructure:"cert_file" env:"MESSAGELOOP_SERVER_API_TLS_CERT_FILE,MESSAGELOOP_TRANSPORT_WEBSOCKET_TLS_CERT_FILE,MESSAGELOOP_TRANSPORT_GRPC_TLS_CERT_FILE,MESSAGELOOP_TRANSPORT_QUIC_TLS_CERT_FILE,MESSAGELOOP_TRANSPORT_KCP_TLS_CERT_FILE"`
-	KeyFile  string `yaml:"key_file" json:"key_file" mapstructure:"key_file" env:"MESSAGELOOP_SERVER_API_TLS_KEY_FILE,MESSAGELOOP_TRANSPORT_WEBSOCKET_TLS_KEY_FILE,MESSAGELOOP_TRANSPORT_GRPC_TLS_KEY_FILE,MESSAGELOOP_TRANSPORT_QUIC_TLS_KEY_FILE,MESSAGELOOP_TRANSPORT_KCP_TLS_KEY_FILE"`
+	CertFile string `yaml:"cert_file" json:"cert_file" mapstructure:"cert_file" env:"-"`
+	KeyFile  string `yaml:"key_file" json:"key_file" mapstructure:"key_file" env:"-"`
 }
 
 type WebSocketTransport struct {

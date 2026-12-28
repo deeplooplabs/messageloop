@@ -1,12 +1,7 @@
 package config
 
 import (
-	"fmt"
 	"os"
-	"reflect"
-	"strconv"
-	"strings"
-	"time"
 
 	igcfg "github.com/deeplooplabs/igniti/contrib/config"
 )
@@ -26,48 +21,63 @@ func WithFile(path string) Option { return igcfg.WithFile(path) }
 // one Config value. The precedence is a single sentence: defaults < file <
 // environment.
 //
-// The file half (existence, format by extension, unknown-key rejection) is
-// delegated to igniti contrib/config unchanged. The environment half is
-// applied here against the `env:"MESSAGELOOP_..."` struct tags — one tag per
-// env-visible field, greppable as the single source of env visibility (the
-// EnvConfigKeys manifest below mirrors it for tests and docs). The walker
-// extends igniti's with the two shapes igniti deliberately leaves out:
-// pointer scalar leaves (*int / *bool — the value allocates the pointer) and
-// pointer struct blocks (server.broadcast / server.presence_batching — an
-// env var may override the leaves of a file-seeded block but can never
+// File decoding (existence, format by extension, unknown-key rejection and
+// YAML ${VAR} / ${VAR:-default} value placeholders) and env-tag overrides are
+// delegated to igniti contrib/config unchanged (v0.2.0+). That includes
+// pointer scalar leaves (*int / *bool — the value allocates a fresh pointer)
+// and pointer struct blocks (server.broadcast / server.presence_batching —
+// an env var may override the leaves of a file-seeded block but can never
 // conjure the block itself; nil stays nil, which is the blocks' documented
 // config-file-only switch).
 //
-// The two exceptions share TLSConfig: its leaves sit under five config
-// paths, so their tags carry the five alias names and each struct value
-// binds only the alias of its own derived path.
+// The only env bindings kept in this package are the 10 TLS variables
+// (applyTLSEnv): TLSConfig is shared across five config paths and igniti's
+// env tag names a single variable, so TLS bindings live in an explicit
+// per-path table (migration doc §6.1b).
 //
 // Structures without any env tag (server.authorizer, proxy backends,
 // cluster.cells, registry.*) stay config-file-only: an env var cannot
 // conjure policy the config file never defines.
 func Load(defaults Config, opts ...Option) (Config, error) {
-	// defaults + file via igniti; the framework's own env pass is switched
-	// off — this package's walker replaces it (see the function comment).
-	all := append(opts[:len(opts):len(opts)], igcfg.WithoutEnv())
-	cfg, err := igcfg.Load(defaults, all...)
+	cfg, err := igcfg.Load(defaults, opts...)
 	if err != nil {
 		return cfg, err
 	}
-	if err := applyEnv(reflect.ValueOf(&cfg).Elem(), ""); err != nil {
-		return cfg, err
-	}
+	applyTLSEnv(&cfg)
 	return cfg, nil
+}
+
+// applyTLSEnv applies the 10 per-path TLS environment variables. Every name
+// follows the same MESSAGELOOP_<UPPERCASE_PATH> rule as the struct tags and
+// is mirrored in EnvConfigKeys; each variable writes only its own TLS block.
+func applyTLSEnv(cfg *Config) {
+	bindEnv("MESSAGELOOP_SERVER_API_TLS_CERT_FILE", &cfg.Server.API.TLS.CertFile)
+	bindEnv("MESSAGELOOP_SERVER_API_TLS_KEY_FILE", &cfg.Server.API.TLS.KeyFile)
+	bindEnv("MESSAGELOOP_TRANSPORT_WEBSOCKET_TLS_CERT_FILE", &cfg.Transport.WebSocket.TLS.CertFile)
+	bindEnv("MESSAGELOOP_TRANSPORT_WEBSOCKET_TLS_KEY_FILE", &cfg.Transport.WebSocket.TLS.KeyFile)
+	bindEnv("MESSAGELOOP_TRANSPORT_GRPC_TLS_CERT_FILE", &cfg.Transport.GRPC.TLS.CertFile)
+	bindEnv("MESSAGELOOP_TRANSPORT_GRPC_TLS_KEY_FILE", &cfg.Transport.GRPC.TLS.KeyFile)
+	bindEnv("MESSAGELOOP_TRANSPORT_QUIC_TLS_CERT_FILE", &cfg.Transport.QUIC.TLS.CertFile)
+	bindEnv("MESSAGELOOP_TRANSPORT_QUIC_TLS_KEY_FILE", &cfg.Transport.QUIC.TLS.KeyFile)
+	bindEnv("MESSAGELOOP_TRANSPORT_KCP_TLS_CERT_FILE", &cfg.Transport.KCP.TLS.CertFile)
+	bindEnv("MESSAGELOOP_TRANSPORT_KCP_TLS_KEY_FILE", &cfg.Transport.KCP.TLS.KeyFile)
+}
+
+func bindEnv(name string, dst *string) {
+	if raw, ok := os.LookupEnv(name); ok {
+		*dst = raw
+	}
 }
 
 // EnvConfigKeys lists every deployment-relevant config path that is visible
 // to the environment, i.e. every key a MESSAGELOOP_-prefixed variable can
 // override. It is the documentation mirror of the `env:"..."` struct tags in
-// this package (config.go) — cmd/server's consistency test asserts the two
-// stay aligned, so a tag added without a manifest entry (or vice versa) is a
-// test failure, not a silent drift. The mapping is prefix + dotted path with
-// dots replaced by underscores: broker.redis.addr → MESSAGELOOP_BROKER_REDIS_
-// ADDR. String slices take comma-separated values; environment values win
-// over the file.
+// this package plus the TLS table above (config.go's TLSConfig leaves carry
+// env:"-") — cmd/server's consistency test asserts the three stay aligned,
+// so a key added without a manifest entry (or vice versa) is a test failure,
+// not a silent drift. The mapping is prefix + dotted path with dots replaced
+// by underscores: broker.redis.addr → MESSAGELOOP_BROKER_REDIS_ADDR. String
+// slices take comma-separated values; environment values win over the file.
 //
 // The two proxy.* entries are the deliberate exceptions without a struct
 // tag: the proxy section is a list of structs the env layer cannot merge
@@ -182,167 +192,4 @@ var EnvConfigKeys = []string{
 	"cluster.cell_id",
 	"cluster.hmac_key",
 	"cluster.hmac_key_file",
-}
-
-var durationType = reflect.TypeOf(time.Duration(0))
-
-// applyEnv walks v and overrides every `env:"MESSAGELOOP_..."`-tagged field
-// with the matching environment variable. Untagged struct fields are
-// recursed into; untagged pointer-to-struct blocks are recursed into only
-// when the file seeded them (non-nil) — see the Load comment for why.
-// Untagged slices, maps and nil pointer blocks are skipped.
-//
-// path is the field's dotted config path: single-name tags are applied as
-// named, while a multi-name alias tag (the shared TLSConfig leaves) binds
-// only the alias equal to this occurrence's derived name — a shared struct
-// value at several paths must pick up its own path's variable, never a
-// sibling path's.
-func applyEnv(v reflect.Value, path string) error {
-	t := v.Type()
-	for i := 0; i < t.NumField(); i++ {
-		field := t.Field(i)
-		fv := v.Field(i)
-		if !fv.CanSet() {
-			continue
-		}
-		fieldPath := path
-		if fieldPath != "" {
-			fieldPath += "."
-		}
-		if name := field.Tag.Get("yaml"); name != "" && name != "-" {
-			fieldPath += strings.Split(name, ",")[0]
-		} else {
-			fieldPath += field.Name
-		}
-		tag := field.Tag.Get("env")
-		if tag == "" {
-			switch fv.Kind() {
-			case reflect.Struct:
-				if fv.Type() != durationType {
-					if err := applyEnv(fv, fieldPath); err != nil {
-						return err
-					}
-				}
-			case reflect.Pointer:
-				if fv.Type().Elem().Kind() == reflect.Struct && !fv.IsNil() {
-					if err := applyEnv(fv.Elem(), fieldPath); err != nil {
-						return err
-					}
-				}
-			}
-			continue
-		}
-		names, required := parseEnvTag(tag)
-		if len(names) == 0 {
-			continue
-		}
-		name := names[0]
-		if len(names) > 1 {
-			derived := "MESSAGELOOP_" + strings.ToUpper(strings.ReplaceAll(fieldPath, ".", "_"))
-			for _, candidate := range names {
-				if candidate == derived {
-					name = candidate
-					break
-				}
-			}
-		}
-		found := false
-		if raw, ok := os.LookupEnv(name); ok {
-			if err := setEnvField(fv, raw); err != nil {
-				return fmt.Errorf("config: env %s: %w", name, err)
-			}
-			found = true
-		}
-		if required && !found {
-			return fmt.Errorf("config: env %s is required", name)
-		}
-	}
-	return nil
-}
-
-// parseEnvTag splits an env tag into its variable names. A single tag names
-// one variable; TLSConfig's shared leaves carry a comma-separated alias list
-// (one name per config path the struct appears under — the first variable
-// present in the environment wins). The trailing ",required" option is
-// accepted for shape parity with igniti contrib/config; messageloop tags no
-// field as required.
-func parseEnvTag(tag string) (names []string, required bool) {
-	for _, part := range strings.Split(tag, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		if part == "required" {
-			required = true
-			continue
-		}
-		names = append(names, part)
-	}
-	return names, required
-}
-
-// setEnvField decodes one environment value into fv. Mirrors igniti
-// contrib/config's setFromString (string/bool/int/uint/float/[]string with
-// comma separation) and adds pointer leaves: a nil *int / *bool is allocated
-// so the override produces a set pointer, not a silently dropped value.
-func setEnvField(fv reflect.Value, raw string) error {
-	if fv.Kind() == reflect.Pointer {
-		if fv.IsNil() {
-			fv.Set(reflect.New(fv.Type().Elem()))
-		}
-		return setEnvField(fv.Elem(), raw)
-	}
-	switch fv.Kind() {
-	case reflect.String:
-		fv.SetString(raw)
-	case reflect.Bool:
-		b, err := strconv.ParseBool(raw)
-		if err != nil {
-			return err
-		}
-		fv.SetBool(b)
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		if fv.Type() == durationType {
-			d, err := time.ParseDuration(raw)
-			if err != nil {
-				return err
-			}
-			fv.SetInt(int64(d))
-			return nil
-		}
-		n, err := strconv.ParseInt(raw, 10, fv.Type().Bits())
-		if err != nil {
-			return err
-		}
-		fv.SetInt(n)
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		n, err := strconv.ParseUint(raw, 10, fv.Type().Bits())
-		if err != nil {
-			return err
-		}
-		fv.SetUint(n)
-	case reflect.Float32, reflect.Float64:
-		f, err := strconv.ParseFloat(raw, fv.Type().Bits())
-		if err != nil {
-			return err
-		}
-		fv.SetFloat(f)
-	case reflect.Slice:
-		if fv.Type().Elem().Kind() != reflect.String {
-			return fmt.Errorf("config: unsupported slice element kind %s", fv.Type().Elem().Kind())
-		}
-		parts := strings.Split(raw, ",")
-		out := reflect.MakeSlice(fv.Type(), 0, len(parts))
-		for _, p := range parts {
-			p = strings.TrimSpace(p)
-			if p == "" {
-				continue
-			}
-			out = reflect.Append(out, reflect.ValueOf(p).Convert(fv.Type().Elem()))
-		}
-		fv.Set(out)
-	default:
-		return fmt.Errorf("config: unsupported kind %s", fv.Kind())
-	}
-	return nil
 }
