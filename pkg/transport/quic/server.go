@@ -98,9 +98,9 @@ func (s *Server) Addr() string {
 	return s.ln.Addr().String()
 }
 
-// Run accepts QUIC connections until Close/Shutdown releases the listener
-// (an igniti.Unit-compatible pair with Shutdown — no framework import
-// needed). A stop-induced accept error is normalized to nil.
+// Run accepts QUIC connections until Close/Shutdown releases the listener.
+// Up/Down expose igniti's current Unit contract without a framework import.
+// A stop-induced accept error is normalized to nil.
 func (s *Server) Run(ctx context.Context) error {
 	if s.opts.Insecure && s.opts.TLSCertFile == "" {
 		log.InfoContext(ctx, "starting quic server with self-signed certificate (insecure)", "addr", s.Addr())
@@ -128,6 +128,12 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	log.InfoContext(ctx, "stopping quic server", "addr", s.Addr())
 	return s.Close()
 }
+
+// Up adapts the server to igniti's current Unit contract.
+func (s *Server) Up(ctx context.Context) error { return s.Run(ctx) }
+
+// Down adapts the server to igniti's current Unit contract.
+func (s *Server) Down(ctx context.Context) error { return s.Shutdown(ctx) }
 
 // Close releases the pre-bound QUIC listener.
 func (s *Server) Close() error {

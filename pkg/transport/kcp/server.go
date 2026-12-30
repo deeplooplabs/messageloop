@@ -93,8 +93,8 @@ func (s *Server) Addr() string {
 	return s.ln.Addr().String()
 }
 
-// Run accepts KCP sessions until Close/Shutdown releases the listener (an
-// igniti.Unit-compatible pair with Shutdown — no framework import needed).
+// Run accepts KCP sessions until Close/Shutdown releases the listener.
+// Up/Down expose igniti's current Unit contract without a framework import.
 // A stop-induced accept error is normalized to nil.
 func (s *Server) Run(ctx context.Context) error {
 	if s.opts.Insecure && s.opts.TLSCertFile == "" {
@@ -123,6 +123,12 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	log.InfoContext(ctx, "stopping kcp server", "addr", s.Addr())
 	return s.Close()
 }
+
+// Up adapts the server to igniti's current Unit contract.
+func (s *Server) Up(ctx context.Context) error { return s.Run(ctx) }
+
+// Down adapts the server to igniti's current Unit contract.
+func (s *Server) Down(ctx context.Context) error { return s.Shutdown(ctx) }
 
 // Close releases the pre-bound KCP listener.
 func (s *Server) Close() error {

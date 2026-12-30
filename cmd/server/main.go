@@ -212,7 +212,7 @@ func run(ctx context.Context) error {
 		return err
 	}
 
-	// The units. Run/Shutdown satisfy igniti.Unit structurally — the
+	// The units. Up/Down satisfy igniti v0.4's Unit structurally — the
 	// transport packages import no framework.
 	nodeUnit := igniti.NewUnit(node.Run, func(context.Context) error {
 		// Step 4 of the drain protocol runs here (the lifecycle shutdown

@@ -19,8 +19,8 @@ type preparedGRPCServers struct {
 }
 
 // Units exposes both gRPC servers as igniti units. The grpc.Server's
-// Run/Shutdown pair satisfies igniti.Unit structurally (the transport
-// package itself imports no framework).
+// Up/Down pair satisfies igniti.Unit structurally (the transport package
+// itself imports no framework); Run/Shutdown remain available for compatibility.
 func (s *preparedGRPCServers) Units() []igniti.Unit {
 	if s == nil {
 		return nil

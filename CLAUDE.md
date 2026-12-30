@@ -144,7 +144,7 @@ The system abstracts connection handling via the **Transport** interface (`inter
 
 **WebSocket** (`pkg/transport/ws/`) - HTTP-upgraded WebSocket connections:
 - Handler detects encoding from WebSocket subprotocol (`messageloop`, `messageloop+json`, `messageloop+proto`)
-- Managed as an `igniti` Unit (Run/Shutdown) for lifecycle
+- Managed as an `igniti` Unit (Up/Down; Run/Shutdown remain available) for lifecycle
 
 **QUIC** (`pkg/transport/quic/`) - Optional UDP/QUIC client listener:
 - One QUIC connection per client, one bidirectional stream

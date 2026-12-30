@@ -64,8 +64,8 @@ func NewServer(
 	}
 }
 
-// Run serves the WebSocket listener until Shutdown is called (an
-// igniti.Unit-compatible pair with Shutdown — no framework import needed).
+// Run serves the WebSocket listener until Shutdown is called.
+// Up/Down expose igniti's current Unit contract without a framework import.
 // The http.ErrServerClosed exit of a graceful shutdown is normalized to nil.
 func (s *Server) Run(ctx context.Context) error {
 	var err error
@@ -81,6 +81,12 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	return err
 }
+
+// Up adapts the server to igniti's current Unit contract.
+func (s *Server) Up(ctx context.Context) error { return s.Run(ctx) }
+
+// Down adapts the server to igniti's current Unit contract.
+func (s *Server) Down(ctx context.Context) error { return s.Shutdown(ctx) }
 
 // Shutdown closes the listener and drains the in-flight HTTP requests. It is
 // idempotent: the drain sequence calls it once and the lifecycle shutdown
