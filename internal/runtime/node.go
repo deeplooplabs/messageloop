@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/deeplooplabs/igniti/contrib/registry"
+	"github.com/deeplooplabs/orbit/contrib/registry"
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/time/rate"

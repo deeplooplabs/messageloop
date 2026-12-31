@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deeplooplabs/igniti/contrib/registry"
-	registryredis "github.com/deeplooplabs/igniti/contrib/registry-redis"
+	"github.com/deeplooplabs/orbit/contrib/registry"
+	registryredis "github.com/deeplooplabs/orbit/contrib/registry/redis"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/redis/go-redis/v9"
@@ -321,7 +321,7 @@ func TestServiceProxyRedis_MetadataFallbackCounter(t *testing.T) {
 // (skip locally, hard-fail when MESSAGELOOP_TEST_REDIS_REQUIRED is set),
 // then flush before and after. The TTL is raised to a minute to stand in for
 // the heartbeat loop the test does not run — instances are written once via
-// Register (the same SET EX + SADD + PUBLISH pipeline the igniti Registrar
+// Register (the same SET EX + SADD + PUBLISH pipeline the orbit Registrar
 // issues) and must outlive the scenario.
 func newRedisRegistryBackend(t *testing.T) (*redis.Client, *registryredis.Client) {
 	t.Helper()

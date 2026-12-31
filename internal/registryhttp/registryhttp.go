@@ -20,7 +20,7 @@ import (
 	"net"
 	"net/http"
 
-	"github.com/deeplooplabs/igniti/contrib/registry"
+	"github.com/deeplooplabs/orbit/contrib/registry"
 )
 
 // maxBodyBytes bounds a register request body. Instances carry small
@@ -29,7 +29,7 @@ const maxBodyBytes = 64 << 10
 
 // New returns a handler serving the /registry/v1 API. reg and disc are
 // normally the same backend (the registry-redis client implements both the
-// igniti Backend and Discovery contracts); they are two parameters so tests
+// orbit Backend and Discovery contracts); they are two parameters so tests
 // can fake the read and write sides separately.
 func New(reg registry.Backend, disc registry.Discovery) http.Handler {
 	h := &handler{reg: reg, disc: disc}
@@ -49,7 +49,7 @@ type handler struct {
 // registerRequest is the wire shape of POST .../instances. protocol/registrant
 // mirrors it; the closed-loop test in this package pins both sides to the
 // same JSON. version and tags stay accepted wire fields (protocol/registrant
-// still sends them) but the igniti registry.Instance model has no such
+// still sends them) but the orbit registry.Instance model has no such
 // attributes, so they are parsed and dropped; meta lands in Instance.Metadata.
 type registerRequest struct {
 	ID      string            `json:"id"`
@@ -62,7 +62,7 @@ type registerRequest struct {
 // instanceView is one entry of the service listing. address is the grpc
 // endpoint address (empty when the filtered instance carries none); endpoints
 // mirrors the stored protocol-tagged endpoint list; meta is Instance.Metadata.
-// The pre-igniti version/tags fields are gone — the igniti Instance carries
+// The pre-orbit version/tags fields are gone — the orbit Instance carries
 // neither.
 type instanceView struct {
 	ID        string            `json:"id"`
@@ -109,7 +109,7 @@ func (h *handler) register(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) heartbeat(w http.ResponseWriter, r *http.Request) {
-	// The igniti Backend contract carries the whole Instance; the directory
+	// The orbit Backend contract carries the whole Instance; the directory
 	// only addresses (service, id) on the wire, so the rest of the record
 	// stays empty on purpose.
 	err := h.reg.Heartbeat(r.Context(), registry.Instance{Name: r.PathValue("service"), ID: r.PathValue("id")})
@@ -135,7 +135,7 @@ func (h *handler) deregister(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) list(w http.ResponseWriter, r *http.Request) {
-	// Discovery.List has no filter parameter under the igniti contract, so
+	// Discovery.List has no filter parameter under the orbit contract, so
 	// the grpc filtering the directory advertises happens here with the same
 	// MatchFilter semantics the Resolver read path applies.
 	instances, err := h.disc.List(r.Context(), r.PathValue("service"))
@@ -149,7 +149,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		if !registry.MatchFilter(filter, inst) {
 			continue
 		}
-		// EndpointOf never falls back to Instance.Addr (igniti ruling A), but
+		// EndpointOf never falls back to Instance.Addr (orbit ruling A), but
 		// MatchFilter just guaranteed a grpc endpoint, so the error path is
 		// unreachable for a passing instance.
 		address := ""

@@ -24,7 +24,7 @@
 | `internal/channel/`、`internal/occupancy/`、`internal/survey/`、`internal/wire/`、`internal/authz/`、`internal/metrics/` | 叶子契约：频道策略与 Interest 编译、在线状态、Survey、断连码/版本门、授权器、指标 |
 | `internal/cluster/` | 集群控制面契约（`contracts.go`、`epoch.go`、`user_index.go`）与 `hmac/`、`sim/` |
 | `internal/serverapi/` | Server API（`server.go`、`api_handler.go`） |
-| `cmd/server/` | 服务端入口：`main.go`（plain `main` + `igniti.Run` 装配与三段关停预算）、`runtime.go`（Unit 装配、gRPC 启动预检）；基于 `igniti` 框架 |
+| `cmd/server/` | 服务端入口：`main.go`（plain `main` + `orbit.Run` 装配与三段关停预算）、`runtime.go`（Unit 装配、gRPC 启动预检）；基于 `orbit` 框架 |
 | `internal/config/` | 配置结构体定义与校验（`config.go`） |
 | `proto/messageloop/` | Protobuf 源文件（单一 buf module），下分 `shared/v2/`、`client/v2/`、`server/v2/`、`proxy/v2/` |
 | `protocol/` | 独立 Go 模块 `github.com/deeplooplabs/messageloop/protocol`；`genproto/` 为生成代码，`marshaler.go` 为 JSON/Protobuf 序列化器，`streamframe.go` 为 QUIC/KCP 的流帧与 ALPN 常量，`proxyserver/` 为 Proxy 后端实现框架 |
@@ -291,7 +291,7 @@ npm test           # Jest 测试（ts-jest，测试位于 test/）
 - `task release-all`：依次为三个模块打 annotated tag 并推送：`v0.2.0`（根）、`shared/v0.2.0`（shared 模块）、`sdks/go/v0.2.0`（Go SDK）。标签格式为 `git tag -a <tag> -m <comment>` 后 `git push origin <tag>`，三组标签共享同一版本号，用目录前缀区分模块。
 - `task release-tag`：单独打一个标签并推送（`task release-tag Version=v0.2.0` 形式覆盖变量）。
 - `task release-sdk-ts`：在 `sdks/ts/` 下执行 `npm exec rimraf -- dist` 清理、`npm run build` 构建、`npm publish --access public --registry https://registry.npmjs.org/` 发布。注意 npm 包版本（`package.json` 的 `version`，当前 `1.2.0`）独立于 Go 侧标签，需要单独递增。
-- `mise run upgrade-igniti`：批量升级 `igniti` 根模块及四个实际消费的 contrib 模块（`go get -u github.com/deeplooplabs/igniti` 与 `contrib/builtin`、`contrib/config`、`contrib/registry`、`contrib/registry-redis`）后 `go mod tidy`。`contrib/clock` 自 `contrib/builtin v0.2.0` 起已并入 `contrib/builtin`（包路径 `contrib/builtin/clock`），不再是独立依赖，升级后 `go mod tidy` 会自然摘除旧 `contrib/clock`。igniti 依赖按 tag 发布消费（`go.mod` 固定版本）；需要本地联调时 clone igniti 仓库并用 `go.work` 把根模块与相关 contrib 子模块指到本地 clone（go.work 不入库，提交前确认未带上）。
+- `mise run upgrade-orbit`：批量升级 `orbit` 根模块及四个实际消费的 contrib 模块（`go get -u github.com/deeplooplabs/orbit` 与 `contrib/builtin`、`contrib/config`、`contrib/registry`、`contrib/registry-redis`）后 `go mod tidy`。`contrib/clock` 自 `contrib/builtin v0.2.0` 起已并入 `contrib/builtin`（包路径 `contrib/builtin/clock`），不再是独立依赖，升级后 `go mod tidy` 会自然摘除旧 `contrib/clock`。orbit 依赖按 tag 发布消费（`go.mod` 固定版本）；需要本地联调时 clone orbit 仓库并用 `go.work` 把根模块与相关 contrib 子模块指到本地 clone（go.work 不入库，提交前确认未带上）。
 
 自动化发布有两条路：Go 侧标签由 `task release-*` 手动打；容器镜像由 `docker-publish.yml` 在 push `main`（`latest`）与 `v*` 标签（semver）时自动发布到 GHCR。CI 在 push/PR 合并前自动执行构建、vet、带竞态与覆盖率的测试以及 golangci-lint。
 

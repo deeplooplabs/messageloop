@@ -1,7 +1,7 @@
 package main
 
 // The config consistency gate, rewritten for the env-tag configuration
-// (igniti contrib/config semantics): the `env:"MESSAGELOOP_..."` struct
+// (orbit contrib/config semantics): the `env:"MESSAGELOOP_..."` struct
 // tags in internal/config plus the explicit per-path TLS table in
 // internal/config/load.go are the runtime's source of env visibility, and
 // config.EnvConfigKeys is the documentation mirror. This file pins them
@@ -116,7 +116,7 @@ func TestEnvTagsMatchManifest(t *testing.T) {
 		}
 		derived := envPath(dotted)
 		assert.Equal(t, []string{derived}, names,
-			"tag on %s must be its single derived name (multi-name aliases are not supported by igniti)", dotted)
+			"tag on %s must be its single derived name (multi-name aliases are not supported by orbit)", dotted)
 		for _, name := range names {
 			tagNames[name] = true
 		}
@@ -126,7 +126,7 @@ func TestEnvTagsMatchManifest(t *testing.T) {
 	assert.Empty(t, taggedInSlice,
 		"list elements (proxy entries, cluster.cells) must not carry env tags — config-file only")
 
-	// TLS leaves must carry env:"-" so igniti's tag walker leaves them alone
+	// TLS leaves must carry env:"-" so orbit's tag walker leaves them alone
 	// (a tag on the shared TLSConfig would be applied to all five blocks at
 	// once); their 10 derived per-path names are bound by applyTLSEnv.
 	assertTLSBlocks(t, tlsBlocks)
@@ -271,7 +271,7 @@ broker:
 
 // TestLoadEnvPointerKeys pins the two pointer admission keys (S1M-14): the
 // override must produce a set pointer, not silently stay on the default.
-// Native igniti contrib/config v0.2.0 behavior since §6.1b convergence.
+// Native orbit contrib/config v0.2.0 behavior since §6.1b convergence.
 func TestLoadEnvPointerKeys(t *testing.T) {
 	t.Setenv("MESSAGELOOP_SERVER_LIMITS_MAX_PENDING_CONNECTIONS", "8000")
 	t.Setenv("MESSAGELOOP_SERVER_LIMITS_MAX_CONNECTS_PER_SECOND", "2000")
@@ -424,7 +424,7 @@ broker:
 	require.Error(t, err, "an unset ${VAR} placeholder without default must fail startup")
 }
 
-// TestLoadUnknownKeyRejected pins the igniti file semantics: a non-empty
+// TestLoadUnknownKeyRejected pins the orbit file semantics: a non-empty
 // config path with an unknown key is a startup error (the former viper
 // loader silently ignored typos).
 func TestLoadUnknownKeyRejected(t *testing.T) {
@@ -436,7 +436,7 @@ func TestLoadUnknownKeyRejected(t *testing.T) {
 
 // TestRepositoryConfigsValidateAndPrebind loads every YAML config shipped in
 // the repository through config.Load — the same path startup takes, so an
-// unknown key (a startup error since the igniti migration) or a Validate
+// unknown key (a startup error since the orbit migration) or a Validate
 // regression fails here — and asserts both gRPC listeners (client + admin)
 // can be pre-bound on ephemeral ports. This guards against a regression
 // where the default config cannot start the server (e.g. a missing

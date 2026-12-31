@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deeplooplabs/igniti/contrib/registry"
+	"github.com/deeplooplabs/orbit/contrib/registry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -19,7 +19,7 @@ import (
 	sharedv2 "github.com/deeplooplabs/messageloop/protocol/genproto/messageloop/shared/v2"
 )
 
-// frozenKeyedVector is the same frozen Rendezvous mapping the upstream igniti
+// frozenKeyedVector is the same frozen Rendezvous mapping the upstream orbit
 // contrib/registry pins in its picker_test.go (frozenKeyedVector, carried over
 // unchanged from the lynx lineage). Holding one copy here as well keeps an
 // upstream hash-encoding change (key concatenation, separator, hash function,
@@ -266,7 +266,7 @@ func TestServiceProxy_ConsistentHashVertical(t *testing.T) {
 
 	// Deregister the owner: the snapshot converges to the survivor, its
 	// connection is the only one left (stale one pruned), and traffic lands
-	// there. The igniti Backend contract carries the whole Instance; the
+	// there. The orbit Backend contract carries the whole Instance; the
 	// memory backend keys on (Name, ID).
 	require.NoError(t, mem.Deregister(context.Background(), registry.Instance{Name: service, ID: owner.ID}))
 	snapshot = waitForSnapshot(t, p, 1)
@@ -419,8 +419,8 @@ func TestServiceProxy_NoHealthyInstance(t *testing.T) {
 	assert.NotErrorIs(t, err, ErrNoProxyFound, "no-instance must stay distinct from no-route")
 }
 
-// TestServiceProxy_GrpcSnapshotNeedsEndpoints pins the two igniti model
-// semantics the service-type proxy leans on (v1.1 design §4.1, igniti ruling
+// TestServiceProxy_GrpcSnapshotNeedsEndpoints pins the two orbit model
+// semantics the service-type proxy leans on (v1.1 design §4.1, orbit ruling
 // A): an instance whose grpc endpoint lives only in Instance.Addr and not in
 // Endpoints is invisible to the grpc-filtered snapshot — the default Filter
 // requires a matching protocol endpoint, and EndpointOf never falls back to

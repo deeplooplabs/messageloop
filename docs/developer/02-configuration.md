@@ -6,7 +6,7 @@
 
 服务器通过单个 YAML 文件配置，路径由 `--config`（短参 `-c`）启动参数指定。两个与旧版本的行为差异：**省略 `--config` 不再隐式搜索当前目录**——直接以「内置默认值 + 环境变量」启动，要加载文件必须显式给出路径；**未知配置键报错**——YAML 里拼错的键是启动失败，不是静默忽略。启动流程：
 
-1. igniti `contrib/config` 的 `config.Load` 读取 YAML（展开值里的 `${VAR}` 占位符、拒绝未知键）并应用 `env:"MESSAGELOOP_..."` tag 环境变量覆盖（结构定义见 `internal/config/config.go`），随后 `internal/config` 按显式键表应用 10 个 TLS 环境变量（见下节）；
+1. orbit `contrib/config` 的 `config.Load` 读取 YAML（展开值里的 `${VAR}` 占位符、拒绝未知键）并应用 `env:"MESSAGELOOP_..."` tag 环境变量覆盖（结构定义见 `internal/config/config.go`），随后 `internal/config` 按显式键表应用 10 个 TLS 环境变量（见下节）；
 2. 调用 `Config.Validate()`，校验失败则启动中止并返回 `invalid config: ...`；
 3. 各组件构造时应用默认值（见下文各节"默认值"）。
 
@@ -16,9 +16,9 @@
 
 - **部署相关的标量键**：`server.http.*`、`server.api.*`、`server.heartbeat.*`、`server.rpc_timeout`、`server.require_auth`、`server.namespace`、`server.broadcast.enabled`、`server.presence_batching.max_delay` / `.max_events` / `.max_batch_bytes`（裸键仅在 YAML 播种了该 block 后才会生效——block 本身 config-file only）、`server.shutdown.drain_window`、`server.limits.*`（含准入三键 `max_connections` / `max_pending_connections` / `max_connects_per_second`）、四个传输的 addr/timeout/tls、`proxy.auth_timeout` / `proxy.auth_cache_ttl`、`broker.*`（含 `redis.live_connections`）、`cluster.*`（含 `cell_id` 与全部控制面时长/速率键）。文件里省略这些键时，带 tag 的键与 TLS 键能凭环境变量出现；字符串数组接受逗号分隔值。
 
-两类指针键由 igniti `contrib/config`（`v0.2.0` 起）原生处理：**指针标量**（`*int` / `*bool`，如 `max_pending_connections` / `max_connects_per_second` / `server.broadcast.enabled`）在环境变量设置时新分配指针；**指针块**（`server.broadcast` / `server.presence_batching`）只在块已非 nil（文件或默认值种下）时覆盖块内带 tag 的叶子，nil 块不会被环境变量凭空激活。五处 TLS 的 `cert_file` / `key_file` 共用一个 `TLSConfig` struct、igniti `env` tag 只认单个变量名，因此这些字段标 `env:"-"`，由 `internal/config/load.go` 的 `applyTLSEnv` 按显式 10 键表逐路径绑定（`MESSAGELOOP_SERVER_API_TLS_*` 与四个传输各自的 `MESSAGELOOP_TRANSPORT_WEBSOCKET_TLS_*` / `..._GRPC_TLS_*` / `..._QUIC_TLS_*` / `..._KCP_TLS_*` 互不串扰）。
+两类指针键由 orbit `contrib/config`（`v0.2.0` 起）原生处理：**指针标量**（`*int` / `*bool`，如 `max_pending_connections` / `max_connects_per_second` / `server.broadcast.enabled`）在环境变量设置时新分配指针；**指针块**（`server.broadcast` / `server.presence_batching`）只在块已非 nil（文件或默认值种下）时覆盖块内带 tag 的叶子，nil 块不会被环境变量凭空激活。五处 TLS 的 `cert_file` / `key_file` 共用一个 `TLSConfig` struct、orbit `env` tag 只认单个变量名，因此这些字段标 `env:"-"`，由 `internal/config/load.go` 的 `applyTLSEnv` 按显式 10 键表逐路径绑定（`MESSAGELOOP_SERVER_API_TLS_*` 与四个传输各自的 `MESSAGELOOP_TRANSPORT_WEBSOCKET_TLS_*` / `..._GRPC_TLS_*` / `..._QUIC_TLS_*` / `..._KCP_TLS_*` 互不串扰）。
 
-除覆盖键外，YAML 文件值内还支持 igniti `contrib/config` 的 **`${VAR}` / `${VAR:-默认值}` 占位符**（例如 `password: ${REDIS_PASSWORD}`、`addr: ${WS_ADDR:-:9080}`）：在解析 YAML 后按值节点展开，变量值里的 `: `、`#` 不会被当成 YAML 语法；未设置且无默认值时报错并带行号；`$${VAR}` 转义为字面 `${VAR}`；仅 YAML 生效（JSON 文件不展开），流式数组/对象里的占位符需加引号（如 `["${A}"]`）。占位符引用的是任意变量名（不局限于 `MESSAGELOOP_` 前缀），且展开发生在文件层——同名 `env` tag 或 TLS 环境变量设置时仍然优先于占位符展开结果。
+除覆盖键外，YAML 文件值内还支持 orbit `contrib/config` 的 **`${VAR}` / `${VAR:-默认值}` 占位符**（例如 `password: ${REDIS_PASSWORD}`、`addr: ${WS_ADDR:-:9080}`）：在解析 YAML 后按值节点展开，变量值里的 `: `、`#` 不会被当成 YAML 语法；未设置且无默认值时报错并带行号；`$${VAR}` 转义为字面 `${VAR}`；仅 YAML 生效（JSON 文件不展开），流式数组/对象里的占位符需加引号（如 `["${A}"]`）。占位符引用的是任意变量名（不局限于 `MESSAGELOOP_` 前缀），且展开发生在文件层——同名 `env` tag 或 TLS 环境变量设置时仍然优先于占位符展开结果。
 
 复杂嵌套结构（`server.authorizer.rules`、`proxy` 后端数组、`cluster.cells` 条目列表）不支持环境变量，只能写配置文件；`registry.*` 整段无 env tag，同样只能写配置文件。
 
@@ -46,7 +46,7 @@
 3. **写超时必须为正**：四个传输的 `write_timeout` 显式配置 `<= 0` 一律拒绝（省略字段则用默认值；0 会让一个卡住的对端无限拖住投递）。
 4. **心跳取值约束**：`idle_timeout` / `ping_interval` / `ping_timeout` 非 0 值必须 ≥1s；`ping_timeout` 显式 `"0s"` 仅在 `ping_interval > 0` 时被拒绝。`idle_timeout < ping_interval + ping_timeout` 时打印警告（探测窗口大于空闲超时，配置可疑但不阻断启动）。
 5. **准入键下限**（S1M-14）：`server.limits.max_connections` 显式值必须 ≥ 0（0 = 不限）；`max_pending_connections` / `max_connects_per_second` 是 pointer 键——**省略与显式 0 语义不同**：省略取活跃默认（5000 / 1000），显式值必须 ≥ 0 且 0 = 不限（三个准入键共用同一 0 语义）。
-6. **排空窗口约束**（S1M-15）：`server.shutdown.drain_window` 非空时必须是合法 duration 且 > 0（省略取默认 10s）；并要求 `drain_window + 10s ≤ 30s`（`ProcessShutdownBudget`，与 cmd/server 传给 igniti 的 drain 函数预算 `WithDrainFuncTimeout` 同源）——排空一旦开始就不允许被进程的终止宽限期中途截断。它是进程三段关停预算的第一段（drain 函数 30s / Shutdown 10s / Close 5s，端到端 worst case 45s，现实路径不变）；部署侧 termination grace 建议 ≥ 45s。
+6. **排空窗口约束**（S1M-15）：`server.shutdown.drain_window` 非空时必须是合法 duration 且 > 0（省略取默认 10s）；并要求 `drain_window + 10s ≤ 30s`（`ProcessShutdownBudget`，与 cmd/server 传给 orbit 的 drain 函数预算 `WithDrainFuncTimeout` 同源）——排空一旦开始就不允许被进程的终止宽限期中途截断。它是进程三段关停预算的第一段（drain 函数 30s / Shutdown 10s / Close 5s，端到端 worst case 45s，现实路径不变）；部署侧 termination grace 建议 ≥ 45s。
 7. **TLS 证书/密钥成对**：以下五处的 `cert_file` 与 `key_file` 必须同时设置或同时为空：`server.api.tls`、`transport.websocket.tls`、`transport.grpc.tls`、`transport.quic.tls`、`transport.kcp.tls`。
 8. **Server API 鉴权**（`validateAPIAuth`）：`server.api.addr` 非空时必须至少配置一种凭证路径——`auth_tokens`、`proxy[].api_auth: true` 指派或 `allow_insecure: true`，否则 Validate 失败；每把 `auth_tokens` ≥ 20 字符；`auth_cache_ttl` 非空时必须是合法且为正的 Go duration；`proxy[].api_auth` 至多一个条目可指派且该条目必须带 `name`（G3）；`allow_insecure` 只允许搭配回环 `server.api.addr`（G5，非 loopback 即 Validate 错误）；`server.http.addr` 非 loopback 时必须配置 `server.http.auth_token`（admin HTTP 同规则对齐）。
 9. **broker 校验**：`broker.type` 必须为 `memory` 或 `redis`（空等价于 `memory`）；为 `redis` 时 `broker.redis.addr` 必填；`broker.redis.consumer_group` 非空直接拒绝（字段声明但未实现）；`broker.redis.stream_approximate` 非 true（含显式 false 与省略）直接拒绝（只实现了近似截断，必须显式确认）；`broker.redis.live_connections` 显式值必须在 1–64（0 取默认 4，S1M-16）。
@@ -193,7 +193,7 @@ server:
 | `server.presence_batching.max_delay` | duration | `100ms` | 攒批窗口。显式值必须在 (0, 1s]（比 broadcast 的 500ms 上限宽——窗口倒数即每订阅者帧率上限） |
 | `server.presence_batching.max_events` | int | `64` | 单批事件数上限；显式值必须 ≥ 2 |
 | `server.presence_batching.max_batch_bytes` | int | `16384`（16 KiB） | 单批累计事件字节预算；显式值必须 ≥ 1KiB。单条超预算事件绕过缓冲逐帧发送。Validate 帧膨胀门同 broadcast（块存在时恒生效，校验规则 16）。闲置 accumulator 回收固定 30s，**不是配置键** |
-| `server.shutdown.drain_window` | duration | `10s` | SIGTERM 排空窗口（S1M-15）：既是每会话 `Redirect{DRAIN}` 的 `retry_after` 取值上界（每会话在 [0, drain_window) 内均匀取值），也是等待连接自行关闭的时长（其后 +5s 关停宽限再兜底 `DrainAll(3516)`）。显式值必须 > 0 且满足 `drain_window + 10s ≤ 30s`（进程三段关停预算的第一段 `ProcessShutdownBudget`（30s，igniti `WithDrainFuncTimeout`），校验规则 6——排空不会被终止宽限期中途截断；三段总预算 worst case 45s，部署侧 grace 建议 ≥ 45s）。四步排空语义见[《部署指南》](../deployment.md#graceful-shutdown) |
+| `server.shutdown.drain_window` | duration | `10s` | SIGTERM 排空窗口（S1M-15）：既是每会话 `Redirect{DRAIN}` 的 `retry_after` 取值上界（每会话在 [0, drain_window) 内均匀取值），也是等待连接自行关闭的时长（其后 +5s 关停宽限再兜底 `DrainAll(3516)`）。显式值必须 > 0 且满足 `drain_window + 10s ≤ 30s`（进程三段关停预算的第一段 `ProcessShutdownBudget`（30s，orbit `WithDrainFuncTimeout`），校验规则 6——排空不会被终止宽限期中途截断；三段总预算 worst case 45s，部署侧 grace 建议 ≥ 45s）。四步排空语义见[《部署指南》](../deployment.md#graceful-shutdown) |
 
 ### Authorizer 求值语义
 
@@ -522,7 +522,7 @@ registry:
 | `registry.redis.dial_timeout` | string | 继承 `broker.redis.dial_timeout` | 建立连接超时。非空必须是合法 Go duration——**与 `broker.redis` 自身不同，这里校验而非静默忽略**，且校验发生在继承之后（从 `broker.redis` 继承来的非法值同样拒绝启动） |
 | `registry.redis.read_timeout` | string | 继承 `broker.redis.read_timeout` | 读操作超时。校验规则同上 |
 | `registry.redis.write_timeout` | string | 继承 `broker.redis.write_timeout` | 写操作超时。校验规则同上 |
-| `registry.redis.key_prefix` | string | `ml:registry/`（`DefaultRegistryKeyPrefix`） | 实例键（`instance/{service}/{id}`）、服务索引（`service/{service}`）与事件频道（`events/{service}`）的前缀；空值由 `Validate()` 回填默认。注册方必须使用相同前缀（igniti `registry-redis` 后端的 `WithKeyPrefix`，或直写键布局，见[《Server API 参考》](03-server-api.md)「Proxy 后端(服务发现)」） |
+| `registry.redis.key_prefix` | string | `ml:registry/`（`DefaultRegistryKeyPrefix`） | 实例键（`instance/{service}/{id}`）、服务索引（`service/{service}`）与事件频道（`events/{service}`）的前缀；空值由 `Validate()` 回填默认。注册方必须使用相同前缀（orbit `registry-redis` 后端的 `WithKeyPrefix`，或直写键布局，见[《Server API 参考》](03-server-api.md)「Proxy 后端(服务发现)」） |
 
 补充事实：
 

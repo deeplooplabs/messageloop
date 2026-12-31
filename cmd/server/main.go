@@ -13,10 +13,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deeplooplabs/igniti"
-	ignitihttp "github.com/deeplooplabs/igniti/contrib/builtin/http"
-	"github.com/deeplooplabs/igniti/contrib/registry"
-	registryredis "github.com/deeplooplabs/igniti/contrib/registry-redis"
+	"github.com/deeplooplabs/orbit"
+	orbithttp "github.com/deeplooplabs/orbit/contrib/builtin/http"
+	"github.com/deeplooplabs/orbit/contrib/registry"
+	registryredis "github.com/deeplooplabs/orbit/contrib/registry/redis"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -212,9 +212,9 @@ func run(ctx context.Context) error {
 		return err
 	}
 
-	// The units. Up/Down satisfy igniti v0.4's Unit structurally — the
+	// The units. Up/Down satisfy orbit v0.5's Unit structurally — the
 	// transport packages import no framework.
-	nodeUnit := igniti.NewUnit(node.Run, func(context.Context) error {
+	nodeUnit := orbit.NewUnit(node.Run, func(context.Context) error {
 		// Step 4 of the drain protocol runs here (the lifecycle shutdown
 		// phase, after the drain function): the existing cluster shutdown
 		// flow (cluster teardown, proxy router close, and a final no-op
@@ -223,21 +223,21 @@ func run(ctx context.Context) error {
 		node.Shutdown()
 		return nil
 	})
-	units := []igniti.Unit{
-		igniti.Named("node", nodeUnit),
+	units := []orbit.Unit{
+		orbit.Named("node", nodeUnit),
 		// The admin listener stays up through the whole drain (its Shutdown
 		// only runs in the shutdown phase) so the draining state stays
 		// observable via /health 503 and /metrics.
-		igniti.Named("admin-http", adminServer),
-		igniti.Named("websocket", wsServer),
-		igniti.Named("grpc-client", grpcServers.client),
-		igniti.Named("grpc-api", grpcServers.admin),
+		orbit.Named("admin-http", adminServer),
+		orbit.Named("websocket", wsServer),
+		orbit.Named("grpc-client", grpcServers.client),
+		orbit.Named("grpc-api", grpcServers.admin),
 	}
 	if quicServer != nil {
-		units = append(units, igniti.Named("quic", quicServer))
+		units = append(units, orbit.Named("quic", quicServer))
 	}
 	if kcpServer != nil {
-		units = append(units, igniti.Named("kcp", kcpServer))
+		units = append(units, orbit.Named("kcp", kcpServer))
 	}
 
 	// S1M-15 drain protocol (design §3.3:304-313): SIGTERM always drains —
@@ -287,24 +287,24 @@ func run(ctx context.Context) error {
 	// the registration order below. registryredis.New received a
 	// caller-built client, so its Close does not close it — each layer is
 	// torn down explicitly (design §4.7).
-	var registryClosers []igniti.Closer
+	var registryClosers []orbit.Closer
 	if registryRedisClient != nil {
-		registryClosers = append(registryClosers, igniti.CloseFunc(func(context.Context) error {
+		registryClosers = append(registryClosers, orbit.CloseFunc(func(context.Context) error {
 			return registryRedisClient.Close()
 		}))
 	}
 	if registryDisc != nil {
-		registryClosers = append(registryClosers, igniti.CloseFunc(func(context.Context) error {
+		registryClosers = append(registryClosers, orbit.CloseFunc(func(context.Context) error {
 			return registryDisc.Close()
 		}))
 	}
 	if registryResolver != nil {
-		registryClosers = append(registryClosers, igniti.CloseFunc(func(context.Context) error {
+		registryClosers = append(registryClosers, orbit.CloseFunc(func(context.Context) error {
 			return registryResolver.Close()
 		}))
 	}
 
-	// The termination budgets, in three segments since the igniti migration
+	// The termination budgets, in three segments since the orbit migration
 	// (the ProcessShutdownBudget doc comment in internal/config carries the
 	// same story):
 	//  - drain-func budget (30s): the four-step drain's steps 1-3 —
@@ -312,13 +312,13 @@ func run(ctx context.Context) error {
 	//  - shutdown budget (10s): node.Shutdown bounds itself at
 	//    runtime.DefaultShutdownTimeout (10s); already-stopped listeners
 	//    are immediate.
-	//  - close budget (5s, igniti's default): the registry teardown LIFO.
-	return igniti.Run(ctx, units,
-		igniti.WithLogger(logger),
-		igniti.WithDrainFuncTimeout(config.ProcessShutdownBudget),
-		igniti.WithShutdownTimeout(10*time.Second),
-		igniti.WithDrain(drainFn),
-		igniti.WithClosers(registryClosers...),
+	//  - close budget (5s, orbit's default): the registry teardown LIFO.
+	return orbit.Run(ctx, units,
+		orbit.WithLogger(logger),
+		orbit.WithDrainFuncTimeout(config.ProcessShutdownBudget),
+		orbit.WithShutdownTimeout(10*time.Second),
+		orbit.WithDrain(drainFn),
+		orbit.WithClosers(registryClosers...),
 	)
 }
 
@@ -587,7 +587,7 @@ func newRegistryResolver(cfg *config.Config) (*registry.Resolver, *registryredis
 		})
 	}
 	disc := registryredis.New(client, registryredis.WithKeyPrefix(rcfg.KeyPrefix))
-	// igniti NewResolver reports construction errors (nil discovery, illegal
+	// orbit NewResolver reports construction errors (nil discovery, illegal
 	// options); on failure the layers built here are torn down before the
 	// caller ever sees the error.
 	resolver, err := registry.NewResolver(disc)
@@ -740,7 +740,7 @@ func newKCPServer(cfg *config.Config, node *runtime.Node) (*kcp.Server, error) {
 // config.Validate error (G5 fail-closed startup gate), so no
 // unauthenticated non-loopback bind can reach runtime — the registry
 // mutation endpoints lean on that same guard.
-func newAdminServer(cfg *config.Config, node *runtime.Node, reg *prometheus.Registry, registryDisc *registryredis.Client) (*ignitihttp.Unit, error) {
+func newAdminServer(cfg *config.Config, node *runtime.Node, reg *prometheus.Registry, registryDisc *registryredis.Client) (*orbithttp.Unit, error) {
 	adminAddr := cfg.Server.Http.Addr
 	if adminAddr == "" {
 		adminAddr = "127.0.0.1:8080"
@@ -772,7 +772,7 @@ func newAdminServer(cfg *config.Config, node *runtime.Node, reg *prometheus.Regi
 	// The returned unit serves the pre-bound listener; its Shutdown
 	// (graceful, budget-bounded) runs in the lifecycle shutdown phase —
 	// after the drain function has kept it up for observability.
-	return ignitihttp.New(srv, ln), nil
+	return orbithttp.New(srv, ln), nil
 }
 
 // warnPlaceholderCredentials logs a startup warning when a shipped

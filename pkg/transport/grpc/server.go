@@ -121,7 +121,7 @@ func (s *Server) Addr() string {
 }
 
 // Run serves the pre-bound listener until Stop or GracefulStop is called.
-// Up/Down expose igniti's current Unit contract without a framework import.
+// Up/Down expose orbit's current Unit contract without a framework import.
 // grpc.ErrServerStopped — the exit of a Serve that raced a stop, or of a
 // Serve on an already-stopped server — is normalized to nil: a graceful
 // shutdown is not a failure.
@@ -142,10 +142,10 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return s.close(true)
 }
 
-// Up adapts the server to igniti's current Unit contract.
+// Up adapts the server to orbit's current Unit contract.
 func (s *Server) Up(ctx context.Context) error { return s.Run(ctx) }
 
-// Down adapts the server to igniti's current Unit contract.
+// Down adapts the server to orbit's current Unit contract.
 func (s *Server) Down(ctx context.Context) error { return s.Shutdown(ctx) }
 
 // Close releases the pre-bound listener immediately (hard stop). Idempotent

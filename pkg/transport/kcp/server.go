@@ -41,7 +41,7 @@ const DefaultWriteTimeout = 10 * time.Second
 const DefaultWindowSize = 256
 
 // Server accepts TLS-secured KCP client sessions. Run/Shutdown satisfy the
-// igniti.Unit interface structurally (no framework import needed).
+// orbit.Unit interface structurally (no framework import needed).
 type Server struct {
 	node    *runtime.Node
 	opts    Options
@@ -94,7 +94,7 @@ func (s *Server) Addr() string {
 }
 
 // Run accepts KCP sessions until Close/Shutdown releases the listener.
-// Up/Down expose igniti's current Unit contract without a framework import.
+// Up/Down expose orbit's current Unit contract without a framework import.
 // A stop-induced accept error is normalized to nil.
 func (s *Server) Run(ctx context.Context) error {
 	if s.opts.Insecure && s.opts.TLSCertFile == "" {
@@ -124,10 +124,10 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return s.Close()
 }
 
-// Up adapts the server to igniti's current Unit contract.
+// Up adapts the server to orbit's current Unit contract.
 func (s *Server) Up(ctx context.Context) error { return s.Run(ctx) }
 
-// Down adapts the server to igniti's current Unit contract.
+// Down adapts the server to orbit's current Unit contract.
 func (s *Server) Down(ctx context.Context) error { return s.Shutdown(ctx) }
 
 // Close releases the pre-bound KCP listener.

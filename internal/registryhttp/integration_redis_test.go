@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deeplooplabs/igniti/contrib/registry"
-	registryredis "github.com/deeplooplabs/igniti/contrib/registry-redis"
+	"github.com/deeplooplabs/orbit/contrib/registry"
+	registryredis "github.com/deeplooplabs/orbit/contrib/registry/redis"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -58,7 +58,7 @@ func TestClosedLoopWithRedis(t *testing.T) {
 
 	// The routing view sees the instance with its grpc endpoint; the first
 	// Get fills the snapshot synchronously. The registrant's version/tags
-	// have no igniti Instance counterpart and are not persisted; the
+	// have no orbit Instance counterpart and are not persisted; the
 	// directory's StatusPassing marking survives the real round-trip.
 	instances, err := resolver.GetAll(ctx, "e2e-battle", registry.Filter{Protocol: registry.ProtocolGRPC})
 	require.NoError(t, err)

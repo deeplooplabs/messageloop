@@ -453,7 +453,7 @@ service 型 proxy 的 `consistent_hash` 策略下,路由决策是纯函数 `f(se
 
 ## 15. 排空协议、稳定应答链与 auth 缓存（S1M-15）
 
-**排空协议（SIGTERM 四步，cmd/server 装配进 igniti 的 drain 函数（`WithDrain`），串起全部四步）**：
+**排空协议（SIGTERM 四步，cmd/server 装配进 orbit 的 drain 函数（`WithDrain`），串起全部四步）**：
 
 1. **readiness 归零**：`Node.BeginDrain` 置位，`/health` 从此刻起回答 503、`status: "draining"`（负载均衡停止导入新流量）；随后按 WebSocket → 预绑定 gRPC → QUIC/KCP 的顺序关闭全部客户端监听器（admin HTTP 的 Shutdown 留到后续各 Unit 的 Shutdown 阶段，让 draining 状态仍可观测）。
 2. **逐会话 DRAIN**：`Node.DrainSessions` 对每个会话先发 `Redirect{DRAIN, retry_after_ms}`（**每会话在 [0, drain_window) 内均匀取值**——错峰由客户端的 retry_after 完成，服务端不再自己错峰），随即以 **3516（`DisconnectServerDraining`）** 关闭。Redirect 帧恒先于断连码（internal/wire/redirect.go 的固定纪律）。

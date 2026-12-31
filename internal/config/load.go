@@ -3,17 +3,17 @@ package config
 import (
 	"os"
 
-	igcfg "github.com/deeplooplabs/igniti/contrib/config"
+	igcfg "github.com/deeplooplabs/orbit/contrib/config"
 )
 
-// Option configures Load. It aliases igniti contrib/config's Option so the
+// Option configures Load. It aliases orbit contrib/config's Option so the
 // call site reads exactly like the framework documentation
 // (config.Load(config.Config{}, config.WithFile(path))).
 type Option = igcfg.Option
 
 // WithFile declares the config file path. A non-empty path must exist and is
 // decoded with unknown-key rejection (a typo'd key is a startup error, never
-// a silent no-op — igniti contrib/config semantics); an empty path means
+// a silent no-op — orbit contrib/config semantics); an empty path means
 // pure defaults + environment (no implicit "." search).
 func WithFile(path string) Option { return igcfg.WithFile(path) }
 
@@ -23,7 +23,7 @@ func WithFile(path string) Option { return igcfg.WithFile(path) }
 //
 // File decoding (existence, format by extension, unknown-key rejection and
 // YAML ${VAR} / ${VAR:-default} value placeholders) and env-tag overrides are
-// delegated to igniti contrib/config unchanged (v0.2.0+). That includes
+// delegated to orbit contrib/config unchanged (v0.2.0+). That includes
 // pointer scalar leaves (*int / *bool — the value allocates a fresh pointer)
 // and pointer struct blocks (server.broadcast / server.presence_batching —
 // an env var may override the leaves of a file-seeded block but can never
@@ -31,7 +31,7 @@ func WithFile(path string) Option { return igcfg.WithFile(path) }
 // config-file-only switch).
 //
 // The only env bindings kept in this package are the 10 TLS variables
-// (applyTLSEnv): TLSConfig is shared across five config paths and igniti's
+// (applyTLSEnv): TLSConfig is shared across five config paths and orbit's
 // env tag names a single variable, so TLS bindings live in an explicit
 // per-path table (migration doc §6.1b).
 //

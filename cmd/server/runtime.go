@@ -3,7 +3,7 @@ package main
 import (
 	"time"
 
-	"github.com/deeplooplabs/igniti"
+	"github.com/deeplooplabs/orbit"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/deeplooplabs/messageloop/internal/config"
@@ -18,14 +18,14 @@ type preparedGRPCServers struct {
 	admin  *grpc.Server
 }
 
-// Units exposes both gRPC servers as igniti units. The grpc.Server's
-// Up/Down pair satisfies igniti.Unit structurally (the transport package
+// Units exposes both gRPC servers as orbit units. The grpc.Server's
+// Up/Down pair satisfies orbit.Unit structurally (the transport package
 // itself imports no framework); Run/Shutdown remain available for compatibility.
-func (s *preparedGRPCServers) Units() []igniti.Unit {
+func (s *preparedGRPCServers) Units() []orbit.Unit {
 	if s == nil {
 		return nil
 	}
-	return []igniti.Unit{s.client, s.admin}
+	return []orbit.Unit{s.client, s.admin}
 }
 
 // Close releases both pre-bound gRPC listeners. It is invoked from the drain

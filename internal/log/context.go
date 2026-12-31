@@ -1,10 +1,10 @@
-// Package log is a bridge shim for the lynx-to-igniti migration (decision D2:
+// Package log is a bridge shim for the lynx-to-orbit migration (decision D2:
 // shim first, zero behavior change). It replicates the context.go of
 // github.com/lynxland/x/log@v0.2.0 byte-for-byte, so call sites keep identical
 // semantics while the repository swaps its imports from the external package
 // to this one. The recorded tech debt and the follow-up constructor-injection
 // design are described in
-// docs/design/2026-12-27-lynx-to-igniti-migration.md §6.1.
+// docs/design/2026-12-27-lynx-to-orbit-migration.md §6.1.
 package log
 
 import (

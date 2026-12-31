@@ -11,13 +11,13 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/deeplooplabs/igniti/contrib/registry"
+	"github.com/deeplooplabs/orbit/contrib/registry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 // fakeDirectory is an in-memory Backend+Discovery for handler tests, shaped
-// after the igniti contracts (Backend carries the whole Instance; Discovery
+// after the orbit contracts (Backend carries the whole Instance; Discovery
 // List has no filter — filtering is the caller's job).
 type fakeDirectory struct {
 	mu      sync.Mutex
@@ -132,7 +132,7 @@ func TestRegisterAndList(t *testing.T) {
 	assert.Equal(t, registry.StatusPassing, inst.Status)
 	assert.Equal(t, map[string]string{"rack": "r1"}, inst.Meta)
 	// version/tags remain accepted register wire fields but are no longer
-	// persisted — the igniti Instance model carries neither.
+	// persisted — the orbit Instance model carries neither.
 	assert.NotContains(t, body, `"version"`)
 	assert.NotContains(t, body, `"tags"`)
 	require.Len(t, inst.Endpoints, 1)

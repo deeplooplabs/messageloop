@@ -181,11 +181,11 @@ proxy:
 
 ### 注册方契约(战斗服)
 
-registry.enabled 时,messageloop 在 admin HTTP listener(`server.http.addr`)上内建目录 API `/registry/v1/`——**注册方与 messageloop 对话即可**,不需要访问 Redis、不需要依赖 igniti。鉴权沿用 admin listener 的 `server.http.auth_token`(G5 门保证非 loopback 绑定必带 token)。messageloop 只消费 `StatusPassing` 且带 `grpc` Endpoint 的实例:
+registry.enabled 时,messageloop 在 admin HTTP listener(`server.http.addr`)上内建目录 API `/registry/v1/`——**注册方与 messageloop 对话即可**,不需要访问 Redis、不需要依赖 orbit。鉴权沿用 admin listener 的 `server.http.auth_token`(G5 门保证非 loopback 绑定必带 token)。messageloop 只消费 `StatusPassing` 且带 `grpc` Endpoint 的实例:
 
 | 方法与路径 | 语义 |
 | --- | --- |
-| `POST /registry/v1/services/{service}/instances` | 注册(last-write-wins upsert);body `{"id","address","meta"}` → 204。请求体里的 `version` / `tags` 仍接受但被丢弃(igniti Instance 模型无此属性,兼容 protocol/registrant 既有 wire 形状) |
+| `POST /registry/v1/services/{service}/instances` | 注册(last-write-wins upsert);body `{"id","address","meta"}` → 204。请求体里的 `version` / `tags` 仍接受但被丢弃(orbit Instance 模型无此属性,兼容 protocol/registrant 既有 wire 形状) |
 | `PUT /registry/v1/services/{service}/instances/{id}/heartbeat` | 续期 → 204;键过期 → 404(注册方应重注册) |
 | `DELETE /registry/v1/services/{service}/instances/{id}` | 注销(幂等) → 204 |
 | `GET /registry/v1/services/{service}` | 实例列表(观测) → `{"instances":[{"id","address","status","endpoints":[{"protocol","addr"}],"meta"}]}`。`status` 即实例健康语义(注册即 `passing`);`endpoints` 逐条 `{protocol, addr}`,grpc 端点地址同时镜像在顶层 `address` |
@@ -195,7 +195,7 @@ registry.enabled 时,messageloop 在 admin HTTP listener(`server.http.addr`)上�
 | `service` | 必须与 `proxy[].service` 配置一致;建议单段 DNS 标签(1-63 字符,不强制) |
 | `id` | **稳定实例标识**(pod 名 / 启动时生成的 UUID)。ID 参与 hash,变更即换属主,**运行期不得变更** |
 | `address` | `host:port`,禁止裸 `":8080"`,必须携带主机名或 IP——即 messageloop 拨号的 grpc 地址 |
-| `meta` | 自由属性(k/v),进实例列表;本期路由不消费。`version` / `tags` 已随 igniti registry 模型从实例列表删除(请求体仍接受但丢弃) |
+| `meta` | 自由属性(k/v),进实例列表;本期路由不消费。`version` / `tags` 已随 orbit registry 模型从实例列表删除(请求体仍接受但丢弃) |
 | 心跳 | 注册方缺省每 10s 心跳;服务端 TTL 30s,心跳经 `PEXPIRE` 续期 |
 | 过期重注册 | 心跳遇 404(键过期)自动同 id 重注册——`protocol/registrant` 缺省行为,可关闭 |
 | 排水注销 | graceful shutdown 先摘流量排干再 `DELETE`(目录删除);SIGKILL 兜底 = TTL 过期,实例最迟 30s 后被摘除 |
@@ -233,7 +233,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
   http://messageloop-admin:8080/registry/v1/services/acme-battle/instances
 ```
 
-igniti 原生应用仍可直接用 `contrib/registry` 的 `registry.NewRegistrar` 装配注册器——它本身是 Unit(`Run`/`Shutdown`,挂进 `igniti.Run` 的 units 即托管注册与心跳),摘流阶段显式 `igniti.WithDrain(reg.Deregister)`(写同一目录);键前缀须与 `registry.redis.key_prefix` 一致(`registry-redis` 后端的 `WithKeyPrefix`)。
+orbit 原生应用仍可直接用 `contrib/registry` 的 `registry.NewRegistrar` 装配注册器——它本身是 Unit(`Run`/`Shutdown`,挂进 `orbit.Run` 的 units 即托管注册与心跳),摘流阶段显式 `orbit.WithDrain(reg.Deregister)`(写同一目录);键前缀须与 `registry.redis.key_prefix` 一致(`registry-redis` 后端的 `WithKeyPrefix`)。
 
 ### 运维注记:目录存储(排查用)
 

@@ -8,9 +8,9 @@
 
 [tools]
 go = "1.26.5"              # go.mod / go.work 的 `go 1.26.5`
-buf = "1.65.0"             # 全家族统一（与 igniti 家族仓库同版本）
-node = "24.19.0"           # 全家族统一（与 igniti 家族仓库同版本）
-golangci-lint = "2.12.2"   # 全家族统一（与 igniti 家族仓库同版本）
+buf = "1.65.0"             # 全家族统一（与 orbit 家族仓库同版本）
+node = "24.19.0"           # 全家族统一（与 orbit 家族仓库同版本）
+golangci-lint = "2.12.2"   # 全家族统一（与 orbit 家族仓库同版本）
 
 [task_config]
 shell = "sh -o errexit -c"
@@ -26,14 +26,14 @@ run = [
   "buf push proto",
 ]
 
-[tasks."upgrade-igniti"]
-description = "更新 igniti 框架与 contrib 依赖并 tidy"
+[tasks."upgrade-orbit"]
+description = "更新 orbit 框架与 contrib 依赖并 tidy"
 run = [
-  "go get -u github.com/deeplooplabs/igniti",
-  "go get -u github.com/deeplooplabs/igniti/contrib/builtin",
-  "go get -u github.com/deeplooplabs/igniti/contrib/config",
-  "go get -u github.com/deeplooplabs/igniti/contrib/registry",
-  "go get -u github.com/deeplooplabs/igniti/contrib/registry-redis",
+  "go get -u github.com/deeplooplabs/orbit",
+  "go get -u github.com/deeplooplabs/orbit/contrib/builtin",
+  "go get -u github.com/deeplooplabs/orbit/contrib/config",
+  "go get -u github.com/deeplooplabs/orbit/contrib/registry",
+  "go get -u github.com/deeplooplabs/orbit/contrib/registry/redis",
   "go mod tidy",
 ]
 

@@ -7,7 +7,7 @@ MessageLoop 服务器在进程内提供三类可观测性出口：
 - **管理面 HTTP 服务器**：监听 `server.http.addr`（默认 `127.0.0.1:8080`，为空时回退到该值，见[《配置参考》](02-configuration.md)的 server 节），只挂载两个端点：
   - `GET /health` —— 健康检查，返回 JSON 状态；
   - `GET /metrics` —— Prometheus 指标，文本格式。
-- **结构化日志**：应用自建（非框架提供）：cmd/server 在装配点以 slog-zap 直接构建 logger（后端 zap，`slog.SetDefault` 设为默认），核心包通过仓库内 `internal/log` shim 写入带上下文的键值对日志（构造期注入是记录在案的技术债，见 docs/design/2026-12-27-lynx-to-igniti-migration.md §6.1）。
+- **结构化日志**：应用自建（非框架提供）：cmd/server 在装配点以 slog-zap 直接构建 logger（后端 zap，`slog.SetDefault` 设为默认），核心包通过仓库内 `internal/log` shim 写入带上下文的键值对日志（构造期注入是记录在案的技术债，见 docs/design/2026-12-27-lynx-to-orbit-migration.md §6.1）。
 - **客户端可见的断连码（disconnect codes）**：连接被服务端关闭时，传输层把数值代码与原因文本交给客户端（见[《客户端协议参考》](../protocol.md)），是客户端侧可观测性的主要来源。
 
 管理面 HTTP 服务器与面向客户端的监听器相互独立，不承载任何业务流量。

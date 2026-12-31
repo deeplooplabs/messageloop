@@ -7,13 +7,13 @@ replace github.com/deeplooplabs/messageloop/protocol => ./protocol
 replace github.com/deeplooplabs/messageloop/sdks/go => ./sdks/go
 
 require (
-	github.com/deeplooplabs/igniti v0.4.0
-	github.com/deeplooplabs/igniti/contrib/builtin v0.4.0
-	github.com/deeplooplabs/igniti/contrib/config v0.4.0
-	github.com/deeplooplabs/igniti/contrib/registry v0.4.0
-	github.com/deeplooplabs/igniti/contrib/registry-redis v0.4.0
 	github.com/deeplooplabs/messageloop/protocol v1.0.0-rc.3
 	github.com/deeplooplabs/messageloop/sdks/go v0.0.0-00010101000000-000000000000
+	github.com/deeplooplabs/orbit v0.5.0
+	github.com/deeplooplabs/orbit/contrib/builtin v0.5.0
+	github.com/deeplooplabs/orbit/contrib/config v0.5.0
+	github.com/deeplooplabs/orbit/contrib/registry v0.5.0
+	github.com/deeplooplabs/orbit/contrib/registry/redis v0.5.0
 	github.com/gobwas/glob v1.1.0
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.3

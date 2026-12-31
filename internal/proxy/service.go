@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/deeplooplabs/igniti/contrib/registry"
+	"github.com/deeplooplabs/orbit/contrib/registry"
 	"google.golang.org/grpc"
 
 	"github.com/deeplooplabs/messageloop/internal/log"

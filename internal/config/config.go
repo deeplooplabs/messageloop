@@ -455,7 +455,7 @@ type ShutdownConfig struct {
 }
 
 // S1M-15 drain constants (design §3.3:304-313, :440, :716). They live in the
-// config package so the Validate rule and cmd/server's igniti drain-func
+// config package so the Validate rule and cmd/server's orbit drain-func
 // budget read one source and cannot drift.
 const (
 	// DefaultShutdownDrainWindow is the server.shutdown.drain_window default:
@@ -470,7 +470,7 @@ const (
 	// shutdown that runs after the drain.
 	ShutdownDrainValidationHeadroom = 10 * time.Second
 	// ProcessShutdownBudget is the drain-func budget cmd/server passes to
-	// igniti.WithDrainFuncTimeout: it must cover the drain's steps 1-3
+	// orbit.WithDrainFuncTimeout: it must cover the drain's steps 1-3
 	// (readiness flip + listener close, Redirect{DRAIN}+3516, drain_window +
 	// close grace + DrainAll fallback). The node shutdown and the registry
 	// closers run afterwards under their own budgets (10s shutdown timeout,
@@ -885,7 +885,7 @@ type Transport struct {
 }
 
 // TLSConfig is shared by all five TLS-carrying config paths (server.api and
-// the four transports). igniti's env tag binds a single variable name, so
+// the four transports). orbit's env tag binds a single variable name, so
 // these leaves opt out with env:"-" and Load binds the 10 per-path variables
 // from an explicit application-side table (applyTLSEnv in load.go; migration
 // doc §6.1b). The consistency test in cmd/server pins both against EnvConfigKeys.
@@ -1316,7 +1316,7 @@ func (c *Config) Validate() error {
 	// no drain protocol at all (design :716), so Validate refuses the
 	// configuration up front instead of truncating the sequence at runtime.
 	// The budget is ProcessShutdownBudget, the same value cmd/server passes
-	// to igniti.WithDrainFuncTimeout: it covers the drain's steps 1-3, while
+	// to orbit.WithDrainFuncTimeout: it covers the drain's steps 1-3, while
 	// the node shutdown and the registry closers run afterwards under their
 	// own 10s / 5s budgets (end-to-end worst case 30s+10s+5s = 45s; the
 	// realistic path stays within the drain-func budget).
